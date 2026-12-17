@@ -40,16 +40,19 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   stale work dropped on navigation) — heat budget.
 - **One poster frame per video.** No storyboard/sampling database.
 - **Imagus hover**: dwell on an image/video → full preview anchored to cursor,
-  scaled to fit screen. Video literally plays (libmpv, hardware decode when
-  available, **no audio track by default** for exact seeks). Wheel = scrub
-  (Shift = 30s steps), drag progress bar, Space pause, M unmute,
-  ←/→ step to prev/next media, Esc closes.
+  scaled to fit screen. The preview never takes mouse input — sweep across
+  items and previews swap instantly; it vanishes when the mouse leaves.
+  Video literally plays (libmpv, hardware decode when available, **no audio
+  track by default** for exact seeks). Wheel = scrub relative to duration
+  (~1% per notch, Shift ~6%), Space pause, M unmute, ←/→ step to prev/next
+  media, Esc closes.
 - **Fuzzy filter** (Ctrl+I, like Dolphin but smarter): filters the current
   folder as you type. Words match in any order — `fruit apple` finds
   `apple fruit.jpg` and `fruit_2323_apple.mp4` — with fuzzy subsequence
   fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
-  `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
-  Esc clears. Also works over search results.
+  `type:video|image|audio|text|dir|file`, `ext:mkv`, `size:>100mb`. Best
+  matches first. Esc clears. Also works over search results. Filter, search
+  and the 🎨 colour button live in an always-visible bottom line.
 - **Sound toggle** in the menu bar (🔇 Muted / 🔊 Sound, remembered): ON loads
   and plays preview audio — hover music/SFX to audition (waveform thumbnails,
   wheel scrub, Space pause); OFF never loads the audio track, snappier previews.
@@ -60,8 +63,11 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   `tag:dark`, `tag:calm`. No model — colour/texture heuristics over the
   thumbnail, ranked by strength. Combines with text/colour/search.
 - **Folder + text previews**: folders show a 2×2 mini-grid montage of their
-  first image/video contents (hover: 3×3), text files show a monospace
-  rendering of their first lines (hover: full-page readable preview).
+  first image/video contents clipped into a folder silhouette (hover: 3×3),
+  and show their recursive file count instead of "folder". Text files show a
+  monospace rendering of their first lines (hover: full-page readable
+  preview). View toggles (remembered): show/hide size + folder count, and
+  hide file extensions — both give the filename more room.
 - **Colour filter/search** (🎨 button): palette picker + hue strip + "at
   least N%" amount slider. Works over the current folder, the Ctrl+I filter,
   and Ctrl+F search results (colours read from sidecar thumbnails, so search
@@ -80,12 +86,15 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
 ```sh
 ./build/photon --bench-search <dir> apple   # index build + ranked query time
 ./build/photon --bench-folder <dir>         # listing + sidecar scan time
+./build/photon --bench-filter <dir> "fruit apple"
+./build/photon --bench-color <dir> red
 ./build/photon <dir> --screenshot out.png
 ```
 
 ## Known v1 limits
 
-- Search results don't generate thumbnails (no cross-directory sidecar writes yet).
+- Search results read thumbnails from each result folder's sidecar pack but
+  don't generate new ones (no cross-directory sidecar writes yet).
 - Terminal panel strips ANSI; full-screen TUI apps (vim/top) won't render properly.
 - No split view, no network protocols, no Baloo/tags — Dolphin stays as fallback.
 - HEVC/VP9/AV1 decode is software on R9 270X (no hardware path); H.264 is VAAPI.
