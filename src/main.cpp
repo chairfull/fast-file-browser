@@ -1878,19 +1878,19 @@ public:
         clipPack.load(m_dir, ".embeddings-clip.pack");
         quint64 gen = ++m_embGen;
         QString dir = m_dir;
-        m_embDone = 0; m_embTotal = 0;
+        m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
         for (auto &e : m_baseEntries) {
             if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
             if (e.dinoEmb.isEmpty())
                 e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
             if (e.clipEmb.isEmpty())
                 e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
+            ++m_embTotal;
             bool needDino = g_indexingEnabled && e.dinoEmb.isEmpty() &&
                             Embed::modelAvailable(Embed::Model::Dino);
             bool needClip = g_indexingEnabled && e.clipEmb.isEmpty() &&
                             Embed::modelAvailable(Embed::Model::Clip);
-            if (!needDino && !needClip) continue;
-            ++m_embTotal;
+            if (!needDino && !needClip) { ++m_embDone; continue; }
             QString path = e.path, name = e.name;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
@@ -3494,8 +3494,7 @@ public:
             if (v != view()) return;
             if (total == -2) m_embLabel->setText("🧠 indexing off");
             else if (total < 0) m_embLabel->setText("🧠 no models");
-            else if (total == 0) m_embLabel->setText("🧠 indexed");
-            else if (done >= total) m_embLabel->setText("🧠 indexed");
+            else if (total == 0) m_embLabel->clear();
             else m_embLabel->setText(QString("🧠 %1/%2").arg(done).arg(total));
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
