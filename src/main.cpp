@@ -73,6 +73,7 @@
 #include <sys/ioctl.h>
 #include <signal.h>
 #include "mpvwidget.h"
+#include "embed.h"
 
 static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
@@ -112,11 +113,12 @@ static QString humanSize(qint64 n) {
 struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; };
 struct PreviewPack {
     QString dir;
+    QString packFile = kPackName;
     QHash<QString, PackRecord> index;
     bool loaded = false;
-    QString filePath() const { return dir + "/" + kPackName; }
-    void load(const QString &d) {
-        dir = d; index.clear(); loaded = true;
+    QString filePath() const { return dir + "/" + packFile; }
+    void load(const QString &d, const QString &file = kPackName) {
+        dir = d; packFile = file; index.clear(); loaded = true;
         QFile f(filePath());
         if (!f.open(QIODevice::ReadOnly)) return;
         QDataStream in(&f);
@@ -1078,6 +1080,8 @@ struct Entry {
     ImageStats stats;
     qint64 dirCount = -1; // recursive file count for folders, -1 unknown
     bool countRequested = false;
+    QVector<float> dinoEmb, clipEmb;
+    bool embRequested = false;
 };
 // ---- safe transfer engine: the only code allowed to move/copy files.
 // Rules: never overwrite; never move a folder into itself; same-device move
@@ -1128,22 +1132,31 @@ static QString autoRename(const QString &dst) {
 }
 // Cached preview data follows the file: copy its pack record into the
 // destination folder's pack (folders carry their whole pack inside them).
-static QByteArray cachedDataFor(const QString &src) {
+static const char *kCachePacks[] = {".previews.pack", ".embeddings-dino.pack",
+                                    ".embeddings-clip.pack"};
+struct CachedData { QByteArray payloads[3]; };
+static CachedData cachedDataFor(const QString &src) {
+    CachedData out;
     QFileInfo sfi(src);
-    if (sfi.isDir()) return {};
-    PreviewPack srcPack;
-    srcPack.load(sfi.absolutePath());
-    return srcPack.readRaw(sfi.fileName(), sfi.lastModified().toSecsSinceEpoch(),
-                           sfi.size());
+    if (sfi.isDir()) return out;
+    for (int i = 0; i < 3; ++i) {
+        PreviewPack pack;
+        pack.load(sfi.absolutePath(), kCachePacks[i]);
+        out.payloads[i] = pack.readRaw(sfi.fileName(),
+                                       sfi.lastModified().toSecsSinceEpoch(), sfi.size());
+    }
+    return out;
 }
-static void storeCachedData(const QString &dst, const QByteArray &jpeg) {
-    if (jpeg.isEmpty()) return;
+static void storeCachedData(const QString &dst, const CachedData &data) {
     QFileInfo dfi(dst);
     if (!dfi.exists() || dfi.isDir()) return;
-    PreviewPack dstPack;
-    dstPack.load(dfi.absolutePath());
-    dstPack.append(dfi.fileName(), dfi.lastModified().toSecsSinceEpoch(),
-                   dfi.size(), jpeg);
+    for (int i = 0; i < 3; ++i) {
+        if (data.payloads[i].isEmpty()) continue;
+        PreviewPack pack;
+        pack.load(dfi.absolutePath(), kCachePacks[i]);
+        pack.append(dfi.fileName(), dfi.lastModified().toSecsSinceEpoch(),
+                    dfi.size(), data.payloads[i]);
+    }
 }
 static QPair<int, int> transferPaths(const QStringList &paths, const QString &destDir,
                                      bool copy, QVector<UndoOp> *undo = nullptr,
@@ -1174,7 +1187,7 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         }
         if (sfi.isDir() && !sfi.isSymLink() &&
             (dest == src || dest.startsWith(src + "/"))) { ++skipped; continue; } // into itself
-        QByteArray cached = cachedDataFor(src); // before src moves away
+        CachedData cached = cachedDataFor(src); // before src moves away
         bool ok = false;
         if (!copy && !forceCopyPath && QFile::rename(src, dst)) {
             ok = true; // atomic same-device move
@@ -1452,6 +1465,7 @@ public:
         });
         m_pool.setMaxThreadCount(2);
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
+        m_embPool.setMaxThreadCount(1);
         m_pulseClock.start();
         m_pulseTimer.setInterval(60);
         connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
@@ -1599,6 +1613,7 @@ public:
         updateScroll();
         update();
         requestVisibleThumbs();
+        queueEmbeddings();
         emit pathChanged(m_dir);
         emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
                         .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
@@ -1688,15 +1703,22 @@ public:
             if (it != prev.end()) {
                 if (e.thumb.isNull()) e.thumb = it->thumb;
                 if (!e.colorKnown && it->colorKnown) { e.colorHist = it->colorHist; e.colorKnown = true; }
+                if (e.dinoEmb.isEmpty()) e.dinoEmb = it->dinoEmb;
+                if (e.clipEmb.isEmpty()) e.clipEmb = it->clipEmb;
             }
         }
         struct Scored { float score; Entry e; };
         QVector<Scored> hits;
         QStringList tokens, tagTokens;
+        QString semQuery;
         for (const QString &t : m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts)) {
             if (t.startsWith("tag:")) tagTokens.push_back(t.mid(4));
+            else if (t.startsWith("sem:"))
+                semQuery = QString(t.mid(4)).replace('_', ' ');
             else tokens.push_back(t);
         }
+        QVector<float> semEmb;
+        if (!semQuery.isEmpty()) semEmb = Embed::text(semQuery);
         for (Entry e : m_baseEntries) {
             float score = 1.0f;
             if (!tokens.isEmpty()) {
@@ -1714,11 +1736,23 @@ public:
             if (score < 0) continue;
             if (m_simActive) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                if (!ensureColor(e) || e.thumb.isNull()) continue;
-                float dist = simDistance(m_simDesc,
-                                         simDescriptor(e.thumb.toImage(), e.colorHist));
-                if (dist > 0.42f && e.path != m_simRefPath) continue;
-                score = (1.0f - dist) * 1000.0f;
+                if (!m_simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
+                    float cos = Embed::cosine(m_simDino, e.dinoEmb);
+                    if (cos < 0.45f && e.path != m_simRefPath) continue;
+                    score = cos * 1000.0f;
+                } else {
+                    if (!ensureColor(e) || e.thumb.isNull()) continue;
+                    float dist = simDistance(m_simDesc,
+                                             simDescriptor(e.thumb.toImage(), e.colorHist));
+                    if (dist > 0.42f && e.path != m_simRefPath) continue;
+                    score = (1.0f - dist) * 1000.0f;
+                }
+            }
+            if (!semEmb.isEmpty()) {
+                if (e.clipEmb.isEmpty()) continue;
+                float cos = Embed::cosine(semEmb, e.clipEmb);
+                if (cos < 0.16f) continue;
+                score = cos * 1000.0f;
             }
             if (m_colorBucket >= 0) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
@@ -1729,7 +1763,8 @@ public:
             }
             hits.push_back({score, e});
         }
-        if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty())
+        if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty() ||
+            m_simActive || !semEmb.isEmpty())
             std::sort(hits.begin(), hits.end(),
                       [](const Scored &a, const Scored &b) { return a.score > b.score; });
         m_entries.clear();
@@ -1783,11 +1818,81 @@ public:
         return true;
     }
 
+    static QVector<float> embFromBytes(const QByteArray &b) {
+        QVector<float> v(b.size() / int(sizeof(float)));
+        if (!v.isEmpty()) memcpy(v.data(), b.constData(), v.size() * sizeof(float));
+        return v;
+    }
+    static QByteArray embToBytes(const QVector<float> &v) {
+        return QByteArray(reinterpret_cast<const char *>(v.constData()),
+                          v.size() * int(sizeof(float)));
+    }
+    void queueEmbeddings() {
+        if (m_searchMode || !Embed::available()) return;
+        PreviewPack dinoPack, clipPack;
+        dinoPack.load(m_dir, ".embeddings-dino.pack");
+        clipPack.load(m_dir, ".embeddings-clip.pack");
+        quint64 gen = m_generation;
+        QString dir = m_dir;
+        m_embDone = 0; m_embTotal = 0;
+        for (auto &e : m_baseEntries) {
+            if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+            if (e.dinoEmb.isEmpty())
+                e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
+            if (e.clipEmb.isEmpty())
+                e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
+            bool needDino = e.dinoEmb.isEmpty() && Embed::modelAvailable(Embed::Model::Dino);
+            bool needClip = e.clipEmb.isEmpty() && Embed::modelAvailable(Embed::Model::Clip);
+            if (!needDino && !needClip) continue;
+            ++m_embTotal;
+            QString path = e.path, name = e.name;
+            qint64 mtime = e.mtime, size = e.size;
+            Kind kind = e.kind;
+            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip] {
+                if (gen != m_generation) return;
+                QImage img = kind == Kind::Image ? decodeImage(path, 512)
+                                                 : makeVideoPoster(path);
+                QVector<float> dino, clip;
+                if (!img.isNull()) {
+                    if (needDino) dino = Embed::image(img, Embed::Model::Dino);
+                    if (needClip) clip = Embed::image(img, Embed::Model::Clip);
+                }
+                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip] {
+                    if (gen != m_generation) return;
+                    if (!dino.isEmpty()) {
+                        PreviewPack p; p.load(dir, ".embeddings-dino.pack");
+                        p.append(name, mtime, size, embToBytes(dino));
+                    }
+                    if (!clip.isEmpty()) {
+                        PreviewPack p; p.load(dir, ".embeddings-clip.pack");
+                        p.append(name, mtime, size, embToBytes(clip));
+                    }
+                    for (auto *list : {&m_entries, &m_baseEntries})
+                        for (auto &e : *list)
+                            if (e.path == path) {
+                                if (!dino.isEmpty()) e.dinoEmb = dino;
+                                if (!clip.isEmpty()) e.clipEmb = clip;
+                            }
+                    ++m_embDone;
+                    emit embedProgress(m_embDone, m_embTotal);
+                    if ((m_simActive || m_filterQuery.contains("sem:")) &&
+                        (m_embDone == m_embTotal || m_embDone % 20 == 0))
+                        applyFilters();
+                }, Qt::QueuedConnection);
+            });
+        }
+        // Mirror loaded embeddings into visible entries.
+        for (auto &e : m_entries)
+            for (const auto &b : m_baseEntries)
+                if (e.path == b.path) { e.dinoEmb = b.dinoEmb; e.clipEmb = b.clipEmb; break; }
+        emit embedProgress(m_embDone, m_embTotal);
+    }
 signals:
     void pathChanged(const QString &path);
     void status(const QString &text);
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
+    void embedProgress(int done, int total);
 
 protected:
     // ---- layout helpers
@@ -2525,7 +2630,7 @@ protected:
         if (!ok || name.isEmpty() || name.contains('/')) return;
         QString dest = QFileInfo(e.path).absolutePath() + "/" + name;
         if (QFile::exists(dest)) { emit status("Rename failed: target exists"); return; }
-        QByteArray cached = cachedDataFor(e.path);
+        CachedData cached = cachedDataFor(e.path);
         if (QFile::rename(e.path, dest)) {
             storeCachedData(dest, cached);
             invalidateIndex(); refresh();
@@ -2647,6 +2752,7 @@ private:
     int m_colorBucket = -1;
     QString m_simRefPath;
     SimDesc m_simDesc;
+    QVector<float> m_simDino;
     bool m_simActive = false;
 public:
     void setSimilarityRef(const QString &path) {
@@ -2655,6 +2761,7 @@ public:
         if (img.isNull()) { emit status("No preview for similarity reference"); return; }
         m_simRefPath = path;
         m_simDesc = simDescriptor(img, colorHistogram(img));
+        m_simDino = Embed::image(img, Embed::Model::Dino);
         m_simActive = true;
         emit similarityChanged(path, QPixmap::fromImage(img));
         applyFilters();
@@ -2726,6 +2833,8 @@ private:
     PreviewPack m_pack;
     QThreadPool m_pool;
     QThreadPool m_countPool;
+    QThreadPool m_embPool;
+    int m_embDone = 0, m_embTotal = 0;
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
@@ -3140,6 +3249,9 @@ public:
         connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
         statusBar()->addPermanentWidget(m_simChip, 0);
         statusBar()->addPermanentWidget(m_colorBtn, 0);
+        m_embLabel = new QLabel(this);
+        m_embLabel->setToolTip("Embedding indexing progress for this folder");
+        statusBar()->addPermanentWidget(m_embLabel, 0);
         buildMenus();
         qApp->installEventFilter(this);
         addTab(startDir);
@@ -3307,6 +3419,12 @@ public:
             }
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
+        connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
+            if (v != view()) return;
+            if (total <= 0) m_embLabel->clear();
+            else if (done >= total) m_embLabel->setText("🧠 indexed");
+            else m_embLabel->setText(QString("🧠 %1/%2").arg(done).arg(total));
+        });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
         connect(v, &FileView::similarityChanged, this,
                 [this](const QString &p, const QPixmap &thumb) {
@@ -3325,6 +3443,13 @@ private:
     void syncChrome() {
         if (!view()) return;
         QString path = view()->dir();
+        QStringList dirs;
+        for (QTabWidget *tw : {m_tabs, m_tabs2}) {
+            if (!tw || !tw->isVisible()) continue;
+            if (auto *v = static_cast<FileView *>(tw->currentWidget()))
+                dirs << v->dir();
+        }
+        setWindowTitle(dirs.isEmpty() ? "Photon" : dirs.join(", ") + " — Photon");
         m_pathEdit->setText(path);
         if (m_places) m_places->highlight(path);
         while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
@@ -3406,6 +3531,27 @@ private:
         });
         debug->addAction("Regenerate All Previews in Folder", this, [this] {
             if (view()) view()->regeneratePreviews(false);
+        });
+        debug->addAction("Download Embedding Models (~200 MB)", this, [this] {
+            QString dir = Embed::modelsDir();
+            QDir().mkpath(dir);
+            statusBar()->showMessage("Downloading embedding models to " + dir + " …");
+            QString script =
+                "cd '" + dir + "' && "
+                "curl -sL -o dino.onnx https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx && "
+                "curl -sL -o clip-vision.onnx https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/vision_model.onnx && "
+                "curl -sL -o clip-text.onnx https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/text_model_quantized.onnx && "
+                "curl -sL -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
+                "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
+                "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1";
+            auto *proc = new QProcess(this);
+            connect(proc, &QProcess::finished, this, [this, proc](int code) {
+                statusBar()->showMessage(code == 0
+                    ? "Embedding models ready — reopen folder to index"
+                    : "Model download failed (curl/tar needed)");
+                proc->deleteLater();
+            });
+            proc->start("sh", {"-c", script});
         });
         QMenu *viewMenu = menuBar()->addMenu("&View");
         auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
@@ -3513,6 +3659,7 @@ private:
     PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
     QPushButton *m_simChip = nullptr;
+    QLabel *m_embLabel = nullptr;
     ColorPopup *m_colorPopup = nullptr;
     int m_colorBucket = -1;
     QString m_colorName;
