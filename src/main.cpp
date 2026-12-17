@@ -76,6 +76,7 @@
 static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
+static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Other };
 static Kind kindOf(const QString &name, bool isDir) {
@@ -466,15 +467,31 @@ public:
         hide();
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+    // Preview is locked inside the Photon window, never outside it.
+    QRect bounds() const {
+        if (m_anchor.isValid() && m_anchor.width() > 100) return m_anchor;
+        return QGuiApplication::primaryScreen()->availableGeometry();
+    }
+    QSize capSize(int barH = 0) const {
+        QRect b = bounds();
+        double f = g_previewFill ? 0.98 : 0.88;
+        return QSize(int(b.width() * f), int(b.height() * f) - barH);
+    }
+    QSize fitSize(QSize natural, QSize cap) const {
+        if (natural.isEmpty()) return cap;
+        QSize s = natural.scaled(cap, Qt::KeepAspectRatio);
+        if (!g_previewFill && s.width() > natural.width()) s = natural;
+        return s;
+    }
     void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
-        QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
-        QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88));
+        QSize cap = capSize();
         m_image->setPixmap(QPixmap()); // never show the previous file's preview
         m_image->setText(m_name);
         if (!placeholder.isNull()) {
-            QPixmap pm = placeholder.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = placeholder.scaled(fitSize(placeholder.size(), cap),
+                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             setFixedSize(pm.size());
         }
@@ -487,7 +504,8 @@ public:
             QImage img = watcher->result();
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
-            QPixmap pm = QPixmap::fromImage(img).scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = QPixmap::fromImage(img).scaled(fitSize(img.size(), cap),
+                                                        Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             setFixedSize(pm.size());
             placeAt(cursor);
@@ -499,8 +517,8 @@ public:
     void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
-        QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
-        QSize cap(qMin(760, int(avail.width() * 0.88)), int(avail.height() * 0.88));
+        QSize cap = capSize();
+        if (!g_previewFill) cap.setWidth(qMin(760, cap.width()));
         m_image->setPixmap(QPixmap()); // clear previous preview immediately
         m_image->setText(m_name);
         setFixedSize(cap.width() / 2, cap.height() / 2);
@@ -536,7 +554,8 @@ public:
         if (!thumb.isNull())
             m_image->setPixmap(thumb.scaled(600, 300, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
         else { m_image->setPixmap(QPixmap()); m_image->setText("♪ " + m_name); }
-        setFixedSize(600, 300 + 18);
+        int aw = qMin(600, capSize().width());
+        setFixedSize(aw, aw / 2 + 18);
         m_bar->show();
         placeAt(cursor);
         show(); raise();
@@ -615,11 +634,9 @@ protected:
     }
 private:
     void resizeToFit(int w, int h) {
-        QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
-        QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88) - 18);
-        QSize s = QSize(w, h).scaled(cap, Qt::KeepAspectRatio);
-        // Upscale small/tall videos a bit, but never past the cap.
-        if (s.width() < 280) {
+        QSize cap = capSize(18);
+        QSize s = fitSize(QSize(w, h), cap);
+        if (!g_previewFill && s.width() < 280) {
             QSize up = QSize(280, 280 * h / qMax(1, w));
             if (up.height() <= cap.height()) s = up;
         }
@@ -629,9 +646,7 @@ private:
     }
     void placeAt(const QPoint &cursor) {
         m_anchorCursor = cursor;
-        QScreen *screen = QGuiApplication::screenAt(cursor);
-        if (!screen) screen = QGuiApplication::primaryScreen();
-        QRect avail = screen->availableGeometry();
+        QRect avail = bounds(); // locked inside the Photon window
         QPoint pos = cursor + QPoint(28, 20);
         if (pos.x() + width() > avail.right())
             pos.setX(cursor.x() - width() - 28); // flip to left of cursor
@@ -1741,7 +1756,7 @@ protected:
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
         QRect cell = cellRect(m_hover);
-        m_preview->setAnchor(QRect(mapToGlobal(cell.topLeft()), cell.size()));
+        m_preview->setAnchor(window()->frameGeometry());
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
@@ -2429,6 +2444,7 @@ public:
         QSettings settings("photon", "photon");
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
+        g_previewFill = settings.value("previewFill", true).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
         m_showSize = settings.value("showSize", true).toBool();
@@ -2807,6 +2823,13 @@ private:
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
+        QAction *fillAct = viewMenu->addAction("Preview Fills Window");
+        fillAct->setCheckable(true);
+        fillAct->setChecked(g_previewFill);
+        connect(fillAct, &QAction::toggled, this, [](bool on) {
+            g_previewFill = on;
+            QSettings().setValue("previewFill", on);
+        });
         viewMenu->addAction("Places Sidebar", QKeySequence("F9"), this, [this] {
             m_places->setVisible(!m_places->isVisible());
             if (m_places->isVisible()) m_places->refresh();
