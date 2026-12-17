@@ -25,6 +25,10 @@
 #include <QBuffer>
 #include <QProcess>
 #include <QProgressDialog>
+#include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <QThreadPool>
 #include <QRunnable>
 #include <QTimer>
@@ -1561,6 +1565,95 @@ static float simDistance(const SimDesc &a, const SimDesc &b) {
     return 0.35f * ph + 0.35f * layout + 0.15f * hist + 0.15f * edges;
 }
 
+// Pinboards: plain JSON in ~/.local/share/photon/pinboards/<name>.json
+// Agent-accessible by design. Entries track path + sha256 + size so moves
+// (Photon updates path; other tools -> hash relink search) survive.
+static QString pinboardDir() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+           "/photon/pinboards";
+}
+static QString fileSha256(const QString &path) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    if (!h.addData(&f)) return {};
+    return QString::fromLatin1(h.result().toHex());
+}
+static QJsonArray loadPinboard(const QString &name = "default") {
+    QFile f(pinboardDir() + "/" + name + ".json");
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object()["items"].toArray();
+}
+static void savePinboard(const QJsonArray &items, const QString &name = "default") {
+    QDir().mkpath(pinboardDir());
+    QJsonObject root;
+    root["name"] = name;
+    root["items"] = items;
+    QFile f(pinboardDir() + "/" + name + ".json");
+    if (f.open(QIODevice::WriteOnly))
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+}
+static void pinboardAdd(const QString &path) {
+    QJsonArray items = loadPinboard();
+    QString abs = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    for (const QJsonValue &v : items)
+        if (v.toObject()["path"].toString() == abs) return;
+    QJsonObject o;
+    o["path"] = abs;
+    o["sha256"] = fileSha256(abs);
+    o["size"] = QFileInfo(abs).size();
+    o["added"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    items.append(o);
+    savePinboard(items);
+}
+static void pinboardMoved(const QString &from, const QString &to) {
+    QJsonArray items = loadPinboard();
+    bool changed = false;
+    for (int i = 0; i < items.size(); ++i) {
+        QJsonObject o = items[i].toObject();
+        if (o["path"].toString() == QDir::cleanPath(from)) {
+            o["path"] = QDir::cleanPath(to);
+            items[i] = o;
+            changed = true;
+        }
+    }
+    if (changed) savePinboard(items);
+}
+class CropLabel : public QLabel {
+    Q_OBJECT
+public:
+    explicit CropLabel(const QImage &img, QWidget *p = nullptr) : QLabel(p), m_img(img) {
+        QImage scaled = img.scaled(900, 700, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        m_scale = double(img.width()) / scaled.width();
+        setPixmap(QPixmap::fromImage(scaled));
+        setFixedSize(scaled.size());
+        setCursor(Qt::CrossCursor);
+    }
+signals:
+    void cropped(const QImage &crop);
+protected:
+    void mousePressEvent(QMouseEvent *e) override { m_start = e->pos(); m_cur = e->pos(); }
+    void mouseMoveEvent(QMouseEvent *e) override { m_cur = e->pos(); update(); }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        QRect r = QRect(m_start, e->pos()).normalized();
+        if (r.width() < 8 || r.height() < 8) return;
+        QRect src(int(r.x() * m_scale), int(r.y() * m_scale),
+                  int(r.width() * m_scale), int(r.height() * m_scale));
+        emit cropped(m_img.copy(src.intersected(m_img.rect())));
+    }
+    void paintEvent(QPaintEvent *e) override {
+        QLabel::paintEvent(e);
+        if (!m_start.isNull()) {
+            QPainter p(this);
+            p.setPen(QPen(QColor(80, 200, 255), 2));
+            p.drawRect(QRect(m_start, m_cur).normalized());
+        }
+    }
+private:
+    QImage m_img;
+    double m_scale = 1;
+    QPoint m_start, m_cur;
+};
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
@@ -2819,7 +2912,13 @@ protected:
         QMenu menu(this);
         menu.addAction("Open", this, [this] { openEntry(m_selected); });
         if (e.kind == Kind::Image || e.kind == Kind::Video)
+            menu.addAction("📌 Pin to Board", this, [this, e] {
+                pinboardAdd(e.path);
+                emit status("Pinned: " + e.name);
+            });
             menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+            if (e.kind == Kind::Image)
+                menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
         if (m_simActive)
             menu.addAction("Clear Similarity Filter", this, [this] { clearSimilarity(); });
         if (e.isDir) menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
@@ -2952,6 +3051,8 @@ protected:
             }
         }
         if (!undo.isEmpty()) undoStack().push_back(undo);
+        for (const UndoOp &op : undo)
+            if (!op.wasCopy) pinboardMoved(op.src, op.dst);
         invalidateIndex();
         refresh();
         emit status(QString("%1 %2, skipped %3 — Ctrl+Z undoes")
@@ -3004,6 +3105,31 @@ private:
     QVector<float> m_simDino, m_simClip;
     bool m_simActive = false;
 public:
+    void setSimilarityImage(const QImage &img, const QString &path) {
+        m_simRefPath = path;
+        m_simDesc = simDescriptor(img, colorHistogram(img));
+        m_simDino = Embed::image(img, Embed::Model::Dino);
+        m_simClip = Embed::image(img, Embed::Model::Clip);
+        m_simActive = true;
+        emit similarityChanged(path, QPixmap::fromImage(img));
+        applyFilters();
+    }
+    void searchByCrop(const QString &path) {
+        QImage img = decodeImage(path, 1024);
+        if (img.isNull()) { emit status("No image for crop search"); return; }
+        QDialog dlg(this);
+        dlg.setWindowTitle("Drag a region — search by crop");
+        auto *label = new CropLabel(img, &dlg);
+        auto *lay = new QVBoxLayout(&dlg);
+        lay->addWidget(label);
+        auto *hint = new QLabel("Drag a rectangle around the thing you want more of.", &dlg);
+        lay->addWidget(hint);
+        connect(label, &CropLabel::cropped, &dlg, [&](const QImage &crop) {
+            setSimilarityImage(crop, path);
+            dlg.accept();
+        });
+        dlg.exec();
+    }
     void setSimilarityRef(const QString &path) {
         QImage img = decodeImage(path, 512);
         if (img.isNull()) img = makeVideoPoster(path);
@@ -3095,6 +3221,34 @@ public:
             return QString("Tree indexed: %1 folders, %2 files processed, %3 already done")
                 .arg(folders).arg(done).arg(skipped);
         }));
+    }
+    void openPinboard() {
+        QJsonArray items = loadPinboard();
+        m_entries.clear();
+        int missing = 0;
+        for (const QJsonValue &v : items) {
+            QJsonObject o = v.toObject();
+            QString path = o["path"].toString();
+            if (!QFile::exists(path)) { ++missing; continue; }
+            QFileInfo fi(path);
+            Entry e;
+            e.path = path; e.name = fi.fileName(); e.isDir = fi.isDir();
+            e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
+            e.kind = kindOf(e.name, e.isDir);
+            m_entries.push_back(e);
+        }
+        m_baseEntries = m_entries;
+        m_searchMode = true; // virtual listing, no sidecar writes
+        m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_selection.clear();
+        if (m_selected >= 0) m_selection.insert(0);
+        m_offset = 0;
+        updateScroll(); update();
+        requestVisibleThumbs();
+        emit status(QString("Pinboard: %1 items%2 — %3")
+                        .arg(m_entries.size())
+                        .arg(missing ? QString(", %1 missing (hash relink pending)").arg(missing) : "")
+                        .arg(pinboardDir() + "/default.json"));
     }
     void findDuplicates() {
         // Group by DINO embedding cosine; works for videos too (poster frame).
@@ -3987,6 +4141,9 @@ private:
             }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        edit->addAction("Open Pinboard", QKeySequence("Ctrl+B"), this, [this] {
+            if (view()) view()->openPinboard();
+        });
         edit->addAction("Index This Tree (recursive)", this, [this] {
             if (view()) view()->indexTree();
         });
