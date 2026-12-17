@@ -303,7 +303,12 @@ public:
     explicit HoverPreview(QWidget *p = nullptr)
         : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
         setAttribute(Qt::WA_ShowWithoutActivating);
-        setMouseTracking(true);
+        // The preview must never take mouseover events: the grid underneath
+        // keeps receiving moves, so sweeping left/right swaps previews and
+        // leaving the item/window simply hides it. Wheel scrub is handled
+        // by the view; the progress bar is display-only.
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setFocusPolicy(Qt::NoFocus);
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(0);
@@ -330,14 +335,6 @@ public:
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             if (w > 0 && h > 0 && m_isVideo) resizeToFit(w, h);
         });
-        m_watchdog.setInterval(60);
-        connect(&m_watchdog, &QTimer::timeout, this, [this] {
-            // Never get stuck: if the cursor is neither on the preview nor on
-            // the cell that spawned it, close. Covers leaving the window,
-            // Alt-Tab, and the preview covering the cursor then moving away.
-            QPoint pos = QCursor::pos();
-            if (!geometry().contains(pos) && !m_anchor.contains(pos)) closePreview();
-        });
         hide();
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
@@ -352,7 +349,7 @@ public:
             resize(pm.size());
         }
         placeAt(cursor);
-        show(); raise(); m_watchdog.start();
+        show(); raise();
         // Decode full image scaled to fit, off the UI thread.
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
@@ -379,11 +376,11 @@ public:
         m_bar->label = m_name;
         resizeToFit(854, 480);
         placeAt(cursor);
-        show(); raise(); m_watchdog.start();
+        show(); raise();
         m_mpv->setMuted(true);
         m_mpv->playFile(path);
     }
-    void closePreview() { m_watchdog.stop(); m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
+    void closePreview() { m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
     bool isVideo() const { return m_isVideo; }
     QString path() const { return m_path; }
     MpvWidget *mpv() { return m_mpv; }
@@ -391,9 +388,6 @@ signals:
     void stepFile(int delta);
     void closed();
 protected:
-    void mousePressEvent(QMouseEvent *e) override {
-        if (e->button() == Qt::RightButton || e->button() == Qt::MiddleButton) closePreview();
-    }
     void wheelEvent(QWheelEvent *e) override {
         if (!m_isVideo) return;
         double step = (e->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
@@ -433,7 +427,6 @@ private:
     bool m_isVideo = false;
     QString m_path, m_name;
     QRect m_anchor;
-    QTimer m_watchdog;
 };
 
 // --------------------------------------------------------------- F4 terminal
@@ -952,7 +945,6 @@ protected:
         m_preview->setAnchor(QRect(mapToGlobal(cell.topLeft()), cell.size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
-        if (m_preview->isVisible()) m_preview->setFocus();
     }
     void stepHover(int delta) {
         int i = m_hover;
@@ -981,15 +973,18 @@ protected:
             m_hover = i;
             update();
             m_hoverTimer.stop();
-            if (m_preview->isVisible()) {
-                // Keep preview while cursor is on the same item or inside preview.
+            bool wasPreviewing = m_preview->isVisible();
+            if (wasPreviewing) {
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
-                if (!sameItem && !m_preview->geometry().contains(ev->globalPosition().toPoint()))
-                    m_preview->closePreview();
+                if (!sameItem) m_preview->closePreview();
             }
             if (i >= 0 && (m_entries[i].kind == Kind::Image || m_entries[i].kind == Kind::Video)
-                && !m_preview->isVisible())
-                m_hoverTimer.start();
+                && !m_preview->isVisible()) {
+                // Sweeping across items while previewing swaps instantly;
+                // first hover still needs the dwell so it doesn't flash.
+                if (wasPreviewing) showHover();
+                else m_hoverTimer.start();
+            }
         }
         if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
             (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging) {
@@ -1027,9 +1022,7 @@ protected:
     }
     void leaveEvent(QEvent *) override {
         m_hoverTimer.stop();
-        if (m_preview->isVisible() &&
-            !m_preview->geometry().contains(QCursor::pos()))
-            m_preview->closePreview();
+        m_preview->closePreview();
         m_hover = -1;
         update();
     }
@@ -1055,6 +1048,15 @@ protected:
             update();
             requestVisibleThumbs();
         };
+        if (m_preview->isVisible()) {
+            if (ev->key() == Qt::Key_Escape) { m_preview->closePreview(); return; }
+            if (ev->key() == Qt::Key_Space && m_preview->isVideo()) { m_preview->mpv()->togglePause(); return; }
+            if (ev->key() == Qt::Key_M && m_preview->isVideo()) {
+                m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return;
+            }
+            if (ev->key() == Qt::Key_Right) { stepHover(1); return; }
+            if (ev->key() == Qt::Key_Left) { stepHover(-1); return; }
+        }
         switch (ev->key()) {
         case Qt::Key_Left: moveSel(-1); break;
         case Qt::Key_Right: moveSel(1); break;
@@ -1235,7 +1237,8 @@ class PlacesPanel : public QListWidget {
     Q_OBJECT
 public:
     explicit PlacesPanel(QWidget *p = nullptr) : QListWidget(p) {
-        setFixedWidth(210);
+        setMinimumWidth(110);
+        setMaximumWidth(420);
         setFrameShape(QFrame::NoFrame);
         setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         connect(this, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
@@ -1439,10 +1442,18 @@ public:
         });
         connect(m_places, &PlacesPanel::openInNewTab, this, [this](const QString &p) { addTab(p); });
         auto *hsplit = new QSplitter(Qt::Horizontal, this);
+        hsplit->setHandleWidth(3);
+        vsplit->setHandleWidth(3);
         hsplit->addWidget(m_places);
         hsplit->addWidget(vsplit);
+        hsplit->setStretchFactor(0, 0);
         hsplit->setStretchFactor(1, 1);
         hsplit->setCollapsible(0, false);
+        int placesW = QSettings().value("placesWidth", 185).toInt();
+        hsplit->setSizes({placesW, 1100});
+        connect(hsplit, &QSplitter::splitterMoved, this, [hsplit] {
+            QSettings().setValue("placesWidth", hsplit->sizes().value(0));
+        });
         setCentralWidget(hsplit);
 
         buildMenus();
