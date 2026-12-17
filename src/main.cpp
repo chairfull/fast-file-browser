@@ -1828,7 +1828,8 @@ public:
                           v.size() * int(sizeof(float)));
     }
     void queueEmbeddings() {
-        if (m_searchMode || !Embed::available()) return;
+        if (m_searchMode) return;
+        if (!Embed::available()) { emit embedProgress(-1, -1); return; }
         PreviewPack dinoPack, clipPack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
         clipPack.load(m_dir, ".embeddings-clip.pack");
@@ -3421,7 +3422,8 @@ public:
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
             if (v != view()) return;
-            if (total <= 0) m_embLabel->clear();
+            if (total < 0) m_embLabel->setText("🧠 no models");
+            else if (total == 0) m_embLabel->setText("🧠 indexed");
             else if (done >= total) m_embLabel->setText("🧠 indexed");
             else m_embLabel->setText(QString("🧠 %1/%2").arg(done).arg(total));
         });
@@ -3545,7 +3547,18 @@ private:
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1";
             auto *proc = new QProcess(this);
-            connect(proc, &QProcess::finished, this, [this, proc](int code) {
+            auto *poll = new QTimer(this);
+            connect(poll, &QTimer::timeout, this, [this, dir] {
+                qint64 bytes = 0;
+                for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files))
+                    bytes += fi.size();
+                m_embLabel->setText(QString("🧠 downloading %1 MB")
+                                        .arg(bytes / (1024 * 1024)));
+            });
+            poll->start(1000);
+            connect(proc, &QProcess::finished, this, [this, proc, poll](int code) {
+                poll->stop(); poll->deleteLater();
+                m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
                 statusBar()->showMessage(code == 0
                     ? "Embedding models ready — reopen folder to index"
                     : "Model download failed (curl/tar needed)");
