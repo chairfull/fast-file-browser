@@ -1797,6 +1797,7 @@ public:
     // Ctrl+I fuzzy filter + colour filter over the current listing
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
+        if (query.trimmed().isEmpty()) m_dupGroup.clear();
         m_filterQuery = query.trimmed();
         applyFilters();
     }
@@ -1888,6 +1889,11 @@ public:
                 for (const QString &t : tokens)
                     if (!e.ocrText.contains(t)) { all = false; break; }
                 if (all) score = 500.0f; // text inside the image matches
+            }
+            if (!m_dupGroup.isEmpty()) {
+                auto it = m_dupGroup.constFind(e.path);
+                if (it == m_dupGroup.constEnd()) continue;
+                score = 100000.0f - it.value() * 1000.0f + score;
             }
             if (score <= 0) continue;
             hits.push_back({score, e});
@@ -2939,6 +2945,36 @@ public:
         m_embDone = m_embTotal = 0;
         emit embedProgress(-2, -2);
     }
+    void findDuplicates() {
+        // Group by DINO embedding cosine; works for videos too (poster frame).
+        QVector<int> idx;
+        for (int i = 0; i < m_baseEntries.size(); ++i)
+            if (!m_baseEntries[i].dinoEmb.isEmpty()) idx.push_back(i);
+        QVector<int> groupOf(m_baseEntries.size(), -1);
+        int groups = 0;
+        for (int a = 0; a < idx.size(); ++a) {
+            if (groupOf[idx[a]] >= 0) continue;
+            QVector<int> members{idx[a]};
+            for (int b = a + 1; b < idx.size(); ++b) {
+                if (groupOf[idx[b]] >= 0) continue;
+                if (Embed::cosine(m_baseEntries[idx[a]].dinoEmb,
+                                  m_baseEntries[idx[b]].dinoEmb) > 0.92f)
+                    members.push_back(idx[b]);
+            }
+            if (members.size() > 1) {
+                for (int m : members) groupOf[m] = groups;
+                ++groups;
+            }
+        }
+        m_dupGroup.clear();
+        int dupFiles = 0;
+        for (int i = 0; i < m_baseEntries.size(); ++i)
+            if (groupOf[i] >= 0) { m_dupGroup[m_baseEntries[i].path] = groupOf[i]; ++dupFiles; }
+        emit status(groups ? QString("Duplicates: %1 groups, %2 files (clear filter to exit)")
+                                 .arg(groups).arg(dupFiles)
+                           : "No duplicates found (folder must be indexed)");
+        applyFilters();
+    }
     void compactPack() {
         // Rewrite .photon.pack keeping only the latest record per key.
         QString path = m_dir + "/" + kPackName;
@@ -3082,6 +3118,7 @@ private:
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
     QTimer m_scrollAnim, m_dragScroll;
     QSet<QString> m_forceRegen;
+    QHash<QString, int> m_dupGroup;
     double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
@@ -3799,6 +3836,9 @@ private:
             }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        edit->addAction("Find Duplicates in Folder", this, [this] {
+            if (view()) view()->findDuplicates();
+        });
         QMenu *debug = edit->addMenu("Debug");
         debug->addAction("Regenerate Text Previews", this, [this] {
             if (view()) view()->regeneratePreviews(true);
