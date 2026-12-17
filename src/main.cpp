@@ -49,6 +49,7 @@
 #include <QRegularExpression>
 #include <QSlider>
 #include <QLibrary>
+#include <QActionGroup>
 #include <QPushButton>
 #include <QGridLayout>
 #include <clocale>
@@ -737,6 +738,64 @@ static int bucketForColor(const QColor &c) {
     return qBound(0, int(h * 12), 11);
 }
 
+
+// Cheap content stats from the thumbnail: no model, just colour/texture
+// heuristics. skin=face-ish, green=plants, sky=blue upper half,
+// edge=busy/detailed (buildings, crowds), bright/dark overall.
+struct ImageStats {
+    float skin = 0, green = 0, sky = 0, edge = 0, bright = 0;
+    bool known = false;
+};
+static ImageStats imageStats(const QImage &img) {
+    ImageStats st;
+    if (img.isNull()) return st;
+    QImage small = img.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                       .convertToFormat(QImage::Format_RGB32);
+    int total = 0, skin = 0, green = 0, sky = 0, skyTotal = 0;
+    double brightSum = 0;
+    QVector<float> lum(64 * 64, 0);
+    for (int y = 0; y < 64; ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
+        for (int x = 0; x < 64; ++x) {
+            QColor c = QColor::fromRgb(line[x]);
+            float h, sat, v;
+            c.getHsvF(&h, &sat, &v);
+            float hueDeg = h * 360.0f;
+            if (hueDeg >= 5 && hueDeg <= 45 && sat >= 0.15f && sat <= 0.65f && v >= 0.35f) ++skin;
+            if (hueDeg >= 60 && hueDeg <= 170 && sat > 0.25f && v > 0.15f) ++green;
+            if (y < 32) { ++skyTotal; if (hueDeg >= 185 && hueDeg <= 255 && sat > 0.2f && v > 0.3f) ++sky; }
+            brightSum += v;
+            lum[y * 64 + x] = v;
+            ++total;
+        }
+    }
+    int edges = 0;
+    for (int y = 0; y < 63; ++y)
+        for (int x = 0; x < 63; ++x) {
+            float d = qAbs(lum[y * 64 + x] - lum[y * 64 + x + 1]) +
+                      qAbs(lum[y * 64 + x] - lum[(y + 1) * 64 + x]);
+            if (d > 0.35f) ++edges;
+        }
+    st.skin = float(skin) / total;
+    st.green = float(green) / total;
+    st.sky = skyTotal ? float(sky) / skyTotal : 0;
+    st.edge = float(edges) / (63 * 63);
+    st.bright = float(brightSum / total);
+    st.known = true;
+    return st;
+}
+static float tagScore(const ImageStats &st, const QString &tag) {
+    if (!st.known) return 0;
+    if (tag == "face" || tag == "people" || tag == "skin") return st.skin;
+    if (tag == "plants" || tag == "nature" || tag == "green") return st.green;
+    if (tag == "sky") return st.sky;
+    if (tag == "busy" || tag == "buildings" || tag == "city" || tag == "detail") return st.edge;
+    if (tag == "bright") return st.bright;
+    if (tag == "dark") return 1.0f - st.bright;
+    if (tag == "calm" || tag == "minimal") return 1.0f - st.edge;
+    return -1; // unknown tag
+}
+
 struct Entry {
     QString name, path;
     bool isDir = false;
@@ -746,9 +805,11 @@ struct Entry {
     bool thumbRequested = false;
     QVector<float> colorHist;
     bool colorKnown = false;
+    ImageStats stats;
 };
 class FileView : public QWidget {
     Q_OBJECT
+    friend class MainWindow;
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
         setMouseTracking(true);
@@ -949,7 +1010,11 @@ public:
         }
         struct Scored { float score; Entry e; };
         QVector<Scored> hits;
-        QStringList tokens = m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts);
+        QStringList tokens, tagTokens;
+        for (const QString &t : m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts)) {
+            if (t.startsWith("tag:")) tagTokens.push_back(t.mid(4));
+            else tokens.push_back(t);
+        }
         for (Entry e : m_baseEntries) {
             float score = 1.0f;
             if (!tokens.isEmpty()) {
@@ -957,6 +1022,14 @@ public:
                 if (sc == 0) continue;
                 score = float(sc);
             }
+            for (const QString &tag : tagTokens) {
+                if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
+                if (!ensureColor(e)) { score = -1; break; }
+                float ts = tagScore(e.stats, tag);
+                if (ts < 0.08f) { score = -1; break; } // unknown tag or too weak
+                score = tokens.isEmpty() && m_colorBucket < 0 ? ts * 1000.0f : score + ts * 500.0f;
+            }
+            if (score < 0) continue;
             if (m_colorBucket >= 0) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
                 if (!ensureColor(e)) continue; // no preview yet: colour unknown
@@ -966,7 +1039,7 @@ public:
             }
             hits.push_back({score, e});
         }
-        if (!tokens.isEmpty() || m_colorBucket >= 0)
+        if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty())
             std::sort(hits.begin(), hits.end(),
                       [](const Scored &a, const Scored &b) { return a.score > b.score; });
         m_entries.clear();
@@ -986,7 +1059,9 @@ public:
     bool ensureColor(Entry &e) {
         if (e.colorKnown) return true;
         if (!e.thumb.isNull()) {
-            e.colorHist = colorHistogram(e.thumb.toImage());
+            QImage img = e.thumb.toImage();
+            e.colorHist = colorHistogram(img);
+            e.stats = imageStats(img);
             e.colorKnown = true;
             return true;
         }
@@ -1001,6 +1076,7 @@ public:
         QImage img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
         if (img.isNull()) return false;
         e.colorHist = colorHistogram(img);
+        e.stats = imageStats(img);
         e.colorKnown = true;
         return true;
     }
@@ -1040,13 +1116,38 @@ protected:
         }
         return -1;
     }
+    enum class SortMode { Name, NameDesc, ModifiedNew, ModifiedOld, SizeBig, SizeSmall, Type };
+    void setSortMode(SortMode mode, bool dirsFirst) {
+        m_sortMode = mode;
+        m_dirsFirst = dirsFirst;
+        if (!m_searchMode) loadDir(m_dir, false);
+    }
+    SortMode sortMode() const { return m_sortMode; }
+    bool dirsFirst() const { return m_dirsFirst; }
     void sortEntries() {
         QCollator coll;
         coll.setNumericMode(true);
         coll.setCaseSensitivity(Qt::CaseInsensitive);
         std::sort(m_entries.begin(), m_entries.end(), [&](const Entry &a, const Entry &b) {
-            if (a.isDir != b.isDir) return a.isDir;
-            return coll.compare(a.name, b.name) < 0;
+            if (m_dirsFirst && a.isDir != b.isDir) return a.isDir;
+            switch (m_sortMode) {
+            case SortMode::Name: return coll.compare(a.name, b.name) < 0;
+            case SortMode::NameDesc: return coll.compare(a.name, b.name) > 0;
+            case SortMode::ModifiedNew: return a.mtime != b.mtime ? a.mtime > b.mtime
+                                                                   : coll.compare(a.name, b.name) < 0;
+            case SortMode::ModifiedOld: return a.mtime != b.mtime ? a.mtime < b.mtime
+                                                                   : coll.compare(a.name, b.name) < 0;
+            case SortMode::SizeBig: return a.size != b.size ? a.size > b.size
+                                                             : coll.compare(a.name, b.name) < 0;
+            case SortMode::SizeSmall: return a.size != b.size ? a.size < b.size
+                                                               : coll.compare(a.name, b.name) < 0;
+            case SortMode::Type: {
+                QString ea = QFileInfo(a.name).suffix().toLower();
+                QString eb = QFileInfo(b.name).suffix().toLower();
+                return ea != eb ? ea < eb : coll.compare(a.name, b.name) < 0;
+            }
+            }
+            return false;
         });
     }
 
@@ -1505,6 +1606,8 @@ private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
     QHash<QString, PreviewPack> m_packCache;
+    SortMode m_sortMode = SortMode::Name;
+    bool m_dirsFirst = true;
     PreviewPack m_pack;
     QThreadPool m_pool;
     std::atomic<quint64> m_generation{0};
@@ -1844,6 +1947,41 @@ public:
         m_tabs = new QTabWidget(this);
         m_tabs->setTabsClosable(true);
         m_tabs->setMovable(true);
+        m_tabs->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(m_tabs->tabBar(), &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+            int idx = m_tabs->tabBar()->tabAt(pos);
+            if (idx < 0) return;
+            auto *v = static_cast<FileView *>(m_tabs->widget(idx));
+            QMenu menu(this);
+            menu.addSection("Sort by");
+            auto *group = new QActionGroup(&menu);
+            const QVector<QPair<QString, FileView::SortMode>> modes = {
+                {"Name (A→Z)", FileView::SortMode::Name},
+                {"Name (Z→A)", FileView::SortMode::NameDesc},
+                {"Last modified (newest)", FileView::SortMode::ModifiedNew},
+                {"Last modified (oldest)", FileView::SortMode::ModifiedOld},
+                {"Size (largest)", FileView::SortMode::SizeBig},
+                {"Size (smallest)", FileView::SortMode::SizeSmall},
+                {"Type / extension", FileView::SortMode::Type},
+            };
+            for (auto &m : modes) {
+                QAction *a = menu.addAction(m.first);
+                a->setCheckable(true);
+                a->setChecked(v->sortMode() == m.second);
+                group->addAction(a);
+                connect(a, &QAction::triggered, this, [v, m] { v->setSortMode(m.second, v->dirsFirst()); });
+            }
+            menu.addSeparator();
+            QAction *dirs = menu.addAction("Folders first");
+            dirs->setCheckable(true);
+            dirs->setChecked(v->dirsFirst());
+            connect(dirs, &QAction::toggled, this, [v](bool on) { v->setSortMode(v->sortMode(), on); });
+            menu.addSeparator();
+            menu.addAction("Close tab", this, [this, idx] {
+                if (m_tabs->count() > 1) { QWidget *w = m_tabs->widget(idx); m_tabs->removeTab(idx); delete w; }
+            });
+            menu.exec(m_tabs->tabBar()->mapToGlobal(pos));
+        });
         connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int i) {
             if (m_tabs->count() > 1) { QWidget *w = m_tabs->widget(i); m_tabs->removeTab(i); delete w; }
         });
@@ -2074,6 +2212,16 @@ int main(int argc, char **argv) {
             if (kindOf(fi.fileName(), false) != Kind::Image) continue;
             QImage img = makeImageThumb(fi.absoluteFilePath());
             float score = colorMatchScore(colorHistogram(img), bucket);
+            printf("  %.2f  %s\n", score, qPrintable(fi.fileName()));
+        }
+        return 0;
+    }
+    if (args.contains("--bench-tag")) {
+        int i = args.indexOf("--bench-tag");
+        QString dir = args.value(i + 1), tag = args.value(i + 2).toLower();
+        for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files)) {
+            if (kindOf(fi.fileName(), false) != Kind::Image) continue;
+            float score = tagScore(imageStats(makeImageThumb(fi.absoluteFilePath())), tag);
             printf("  %.2f  %s\n", score, qPrintable(fi.fileName()));
         }
         return 0;

@@ -50,6 +50,12 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
   `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
   Esc clears. Also works over search results.
+- **Sorting**: right-click a tab for sort by name/modified/size/type +
+  folders-first toggle (per tab).
+- **Cheap content tags** in the filter: `tag:face` (skin tones), `tag:plants`,
+  `tag:sky`, `tag:busy`/`tag:buildings` (edge density), `tag:bright`,
+  `tag:dark`, `tag:calm`. No model — colour/texture heuristics over the
+  thumbnail, ranked by strength. Combines with text/colour/search.
 - **Folder + text previews**: folders show a 2×2 mini-grid montage of their
   first image/video contents (hover: 3×3), text files show a monospace
   rendering of their first lines (hover: full-page readable preview).
