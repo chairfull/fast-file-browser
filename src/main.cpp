@@ -1284,15 +1284,15 @@ public:
         });
         connect(&m_scrollAnim, &QTimer::timeout, this, [this] {
             double diff = m_scrollTarget - m_offset;
-            if (qAbs(diff) < 1.0) {
-                m_scroll->setValue(int(m_scrollTarget));
+            if (qAbs(diff) <= 2.0) {
+                m_scroll->setValue(int(qRound(m_scrollTarget)));
                 m_scrollAnim.stop();
-                m_scrollVel = 0;
                 return;
             }
             double step = qBound(-90.0, diff * 0.22, 90.0);
             if (qAbs(step) < 2.0) step = diff > 0 ? 2.0 : -2.0;
-            m_scroll->setValue(qBound(0, int(m_offset + step),
+            if (qAbs(step) > qAbs(diff)) step = diff; // never overshoot/bounce
+            m_scroll->setValue(qBound(0, int(qRound(m_offset + step)),
                                       m_scroll->maximum()));
         });
         connect(&m_dragScroll, &QTimer::timeout, this, [this] {
