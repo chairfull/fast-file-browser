@@ -291,7 +291,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
             if (pass == 1 && k != Kind::Video) continue;
             QImage img;
             if (k == Kind::Image) {
-                img = makeImageThumb(fi.absoluteFilePath());
+                int cellDim = qMax(size.width(), size.height()) / cells;
+                img = decodeImage(fi.absoluteFilePath(), qMax(168, cellDim));
             } else {
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
                 // Pack posters only: generating video posters just for a
@@ -302,6 +303,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
         }
     }
     if (thumbs.isEmpty()) return {};
+    int rowsUsed = (int(thumbs.size()) + cells - 1) / cells;
+    if (rowsUsed < cells) size.setHeight(size.height() * rowsUsed / cells);
     QImage out(size, QImage::Format_RGB32);
     out.fill(QColor(30, 30, 34));
     QPainter p(&out);
@@ -650,7 +653,7 @@ public:
             placeAt(cursor);
         });
         watcher->setFuture(QtConcurrent::run([p, cap, mode] {
-            return mode == 1 ? makeFolderThumb(p, 3, QSize(cap.width(), cap.width() * 3 / 4))
+            return mode == 1 ? makeFolderThumb(p, 4, QSize(cap.width() / 2, cap.height() / 2))
                  : mode == 2 ? makePdfThumb(p, cap.width())
                              : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
@@ -1759,7 +1762,6 @@ protected:
                     p.save();
                     p.setClipPath(shape);
                     p.drawPixmap(tr, e.thumb);
-                    p.setBrush(QColor(240, 190, 80, 70)); // folder tint
                     p.drawRect(box);
                     p.restore();
                     p.setPen(QPen(QColor(240, 190, 80), 2));
