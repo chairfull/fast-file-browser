@@ -79,6 +79,7 @@ static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
+static bool g_indexingEnabled = true; // View toggle: background embedding indexing
 static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Other };
@@ -1789,7 +1790,7 @@ public:
             if (!semEmb.isEmpty()) {
                 if (e.clipEmb.isEmpty()) continue;
                 float cos = Embed::cosine(semEmb, e.clipEmb);
-                if (cos < 0.16f) continue;
+                if (cos < 0.12f) continue;
                 score = cos * 1000.0f;
             }
             if (m_colorBucket >= 0) {
@@ -1866,6 +1867,7 @@ public:
                           v.size() * int(sizeof(float)));
     }
     void queueEmbeddings() {
+        if (!g_indexingEnabled) { emit embedProgress(-2, -2); return; }
         if (m_searchMode || !isVisible()) return;
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         if (!Embed::available()) { emit embedProgress(-1, -1); return; }
@@ -2822,6 +2824,12 @@ public:
         applyFilters();
     }
     bool similarityActive() const { return m_simActive; }
+    void stopIndexing() {
+        ++m_embGen;
+        m_embPool.clear();
+        m_embDone = m_embTotal = 0;
+        emit embedProgress(-2, -2);
+    }
     void regeneratePreviews(bool textOnly) {
         int n = 0;
         for (auto &e : m_entries) {
@@ -3177,6 +3185,7 @@ public:
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
+        g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_previewInfo = settings.value("previewInfo", false).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
@@ -3476,7 +3485,8 @@ public:
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
             if (v != view()) return;
-            if (total < 0) m_embLabel->setText("🧠 no models");
+            if (total == -2) m_embLabel->setText("🧠 indexing off");
+            else if (total < 0) m_embLabel->setText("🧠 no models");
             else if (total == 0) m_embLabel->setText("🧠 indexed");
             else if (done >= total) m_embLabel->setText("🧠 indexed");
             else m_embLabel->setText(QString("🧠 %1/%2").arg(done).arg(total));
@@ -3654,6 +3664,16 @@ private:
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
+        QAction *indexAct = viewMenu->addAction("Background Indexing (embeddings)");
+        indexAct->setCheckable(true);
+        indexAct->setChecked(g_indexingEnabled);
+        connect(indexAct, &QAction::toggled, this, [this](bool on) {
+            g_indexingEnabled = on;
+            QSettings().setValue("indexingEnabled", on);
+            forEachView([on](FileView *fv) {
+                if (on) fv->queueEmbeddings(); else fv->stopIndexing();
+            });
+        });
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
         fillAct->setCheckable(true);
         fillAct->setChecked(g_previewFill);
