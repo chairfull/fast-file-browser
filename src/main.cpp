@@ -1250,22 +1250,80 @@ private:
     QVector<QComboBox *> m_combos;
 };
 
-// Visual similarity: 64-bit dHash (structure) + colour histogram distance.
-static quint64 dHash(const QImage &src) {
-    QImage g = src.scaled(9, 8, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+// Visual similarity descriptor: pHash (DCT structure) + 4x4 colour layout
+// (where colours are) + colour histogram + edge-orientation histogram.
+// Much closer to human "looks like" than dHash+histogram alone, still
+// microseconds per thumbnail, no model.
+struct SimDesc {
+    quint64 phash = 0;
+    float layout[48] = {}; // 4x4 cells x RGB, 0..1
+    float edges[8] = {};   // gradient orientation histogram, normalised
+    QVector<float> hist;
+};
+static SimDesc simDescriptor(const QImage &src, const QVector<float> &hist) {
+    SimDesc d;
+    d.hist = hist;
+    QImage g = src.scaled(32, 32, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                    .convertToFormat(QImage::Format_Grayscale8);
+    double px[32][32];
+    for (int y = 0; y < 32; ++y)
+        for (int x = 0; x < 32; ++x) px[y][x] = g.pixelColor(x, y).red();
+    double dct[8][8], sum = 0;
+    for (int v = 0; v < 8; ++v)
+        for (int u = 0; u < 8; ++u) {
+            double acc = 0;
+            for (int y = 0; y < 32; ++y)
+                for (int x = 0; x < 32; ++x)
+                    acc += px[y][x] * std::cos((2 * x + 1) * u * M_PI / 64.0) *
+                           std::cos((2 * y + 1) * v * M_PI / 64.0);
+            dct[v][u] = acc;
+            if (u || v) sum += acc;
+        }
+    double avg = sum / 63.0;
     quint64 h = 0;
-    for (int y = 0; y < 8; ++y)
-        for (int x = 0; x < 8; ++x)
-            h = (h << 1) | (g.pixelColor(x, y).red() > g.pixelColor(x + 1, y).red() ? 1 : 0);
-    return h;
+    for (int v = 0; v < 8; ++v)
+        for (int u = 0; u < 8; ++u)
+            h = (h << 1) | (dct[v][u] > avg ? 1 : 0);
+    d.phash = h;
+    QImage small = src.scaled(4, 4, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                       .convertToFormat(QImage::Format_RGB32);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            QColor c = small.pixelColor(x, y);
+            int i = (y * 4 + x) * 3;
+            d.layout[i] = c.redF(); d.layout[i + 1] = c.greenF(); d.layout[i + 2] = c.blueF();
+        }
+    QImage e = src.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                   .convertToFormat(QImage::Format_Grayscale8);
+    double total = 0;
+    for (int y = 1; y < 63; ++y)
+        for (int x = 1; x < 63; ++x) {
+            double gx = e.pixelColor(x + 1, y).red() - e.pixelColor(x - 1, y).red();
+            double gy = e.pixelColor(x, y + 1).red() - e.pixelColor(x, y - 1).red();
+            double mag = std::hypot(gx, gy);
+            if (mag < 24) continue;
+            double ang = std::atan2(gy, gx);
+            if (ang < 0) ang += M_PI;
+            int bin = qMin(7, int(ang / M_PI * 8));
+            d.edges[bin] += float(mag);
+            total += mag;
+        }
+    if (total > 0) for (float &v : d.edges) v /= float(total);
+    return d;
 }
-static float simDistance(quint64 a, const QVector<float> &ha,
-                         quint64 b, const QVector<float> &hb) {
-    int ham = __builtin_popcountll(a ^ b);
-    float l1 = 0;
-    for (int i = 0; i < 15; ++i) l1 += std::abs(ha[i] - hb[i]);
-    return 0.6f * (ham / 64.0f) + 0.4f * (l1 / 2.0f); // 0 identical .. 1 unrelated
+static float simDistance(const SimDesc &a, const SimDesc &b) {
+    float ph = __builtin_popcountll(a.phash ^ b.phash) / 64.0f;
+    float layout = 0;
+    for (int i = 0; i < 48; ++i) layout += std::abs(a.layout[i] - b.layout[i]);
+    layout /= 48.0f;
+    float hist = 0;
+    for (int i = 0; i < 15 && i < a.hist.size() && i < b.hist.size(); ++i)
+        hist += std::abs(a.hist[i] - b.hist[i]);
+    hist /= 2.0f;
+    float edges = 0;
+    for (int i = 0; i < 8; ++i) edges += std::abs(a.edges[i] - b.edges[i]);
+    edges /= 2.0f;
+    return 0.35f * ph + 0.35f * layout + 0.15f * hist + 0.15f * edges;
 }
 
 class FileView : public QWidget {
@@ -1578,9 +1636,9 @@ public:
             if (m_simActive) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
                 if (!ensureColor(e) || e.thumb.isNull()) continue;
-                float dist = simDistance(m_simHash, m_simHist,
-                                         dHash(e.thumb.toImage()), e.colorHist);
-                if (dist > 0.45f && e.path != m_simRefPath) continue;
+                float dist = simDistance(m_simDesc,
+                                         simDescriptor(e.thumb.toImage(), e.colorHist));
+                if (dist > 0.42f && e.path != m_simRefPath) continue;
                 score = (1.0f - dist) * 1000.0f;
             }
             if (m_colorBucket >= 0) {
@@ -2477,8 +2535,7 @@ private:
     QString m_filterQuery;
     int m_colorBucket = -1;
     QString m_simRefPath;
-    quint64 m_simHash = 0;
-    QVector<float> m_simHist;
+    SimDesc m_simDesc;
     bool m_simActive = false;
 public:
     void setSimilarityRef(const QString &path) {
@@ -2486,8 +2543,7 @@ public:
         if (img.isNull()) img = makeVideoPoster(path);
         if (img.isNull()) { emit status("No preview for similarity reference"); return; }
         m_simRefPath = path;
-        m_simHash = dHash(img);
-        m_simHist = colorHistogram(img);
+        m_simDesc = simDescriptor(img, colorHistogram(img));
         m_simActive = true;
         emit similarityChanged(path, QPixmap::fromImage(img));
         applyFilters();
