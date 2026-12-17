@@ -53,6 +53,9 @@
 #include <QActionGroup>
 #include <QDirIterator>
 #include <QTemporaryDir>
+#include <QCryptographicHash>
+#include <QScrollArea>
+#include <QComboBox>
 #include <QPushButton>
 #include <QGridLayout>
 #include <clocale>
@@ -890,7 +893,8 @@ struct Entry {
 // is an atomic rename; cross-device (or copy) writes to a .photon-partial
 // temp in the destination, verifies, renames into place, and only then
 // (for moves) removes the source. Any failure leaves the source intact.
-struct UndoOp { QString src, dst; bool wasCopy; };
+struct UndoOp { QString src, dst; bool wasCopy; QString trashed; };
+enum ConflictAction { ConflictSkip = 0, ConflictReplace = 1, ConflictRename = 2 };
 static QVector<QVector<UndoOp>> &undoStack() {
     static QVector<QVector<UndoOp>> s; return s;
 }
@@ -922,9 +926,20 @@ static qint64 treeSize(const QString &p) {
     return total;
 }
 // Returns {done, skipped}; fills undo record for completed ops.
+static QString autoRename(const QString &dst) {
+    QFileInfo fi(dst);
+    QString base = fi.completeBaseName(), ext = fi.suffix();
+    for (int n = 2;; ++n) {
+        QString cand = fi.absolutePath() + "/" + base + " (" + QString::number(n) + ")" +
+                       (ext.isEmpty() ? "" : "." + ext);
+        if (!QFile::exists(cand) && !QFileInfo(cand).isSymLink()) return cand;
+    }
+}
 static QPair<int, int> transferPaths(const QStringList &paths, const QString &destDir,
                                      bool copy, QVector<UndoOp> *undo = nullptr,
-                                     bool forceCopyPath = false) {
+                                     bool forceCopyPath = false,
+                                     const QHash<QString, int> *decisions = nullptr,
+                                     QStringList *newConflicts = nullptr) {
     int done = 0, skipped = 0;
     QString dest = QDir::cleanPath(destDir);
     if (!QFileInfo(dest).isDir()) return {0, int(paths.size())};
@@ -934,7 +949,19 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         QFileInfo sfi(src);
         if (!sfi.exists() && !sfi.isSymLink()) { ++skipped; continue; }
         if (dst == src) { ++skipped; continue; }                    // same place
-        if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) { ++skipped; continue; } // never overwrite
+        QString trashed;
+        if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
+            int act = decisions ? decisions->value(src, -1) : -1;
+            if (act == ConflictRename) {
+                dst = autoRename(dst);
+            } else if (act == ConflictReplace) {
+                // Existing file goes to trash first (recoverable), never deleted.
+                if (!QFile::moveToTrash(dst, &trashed)) { ++skipped; continue; }
+            } else {
+                if (act < 0 && newConflicts) newConflicts->push_back(src);
+                ++skipped; continue; // never overwrite without a decision
+            }
+        }
         if (sfi.isDir() && !sfi.isSymLink() &&
             (dest == src || dest.startsWith(src + "/"))) { ++skipped; continue; } // into itself
         bool ok = false;
@@ -956,7 +983,7 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         }
         if (ok) {
             ++done;
-            if (undo) undo->push_back({src, dst, copy});
+            if (undo) undo->push_back({src, dst, copy, trashed});
         } else ++skipped;
     }
     return {done, skipped};
@@ -967,7 +994,18 @@ static QString undoLastTransfer() {
     int done = 0;
     for (int i = ops.size() - 1; i >= 0; --i) {
         const UndoOp &op = ops[i];
-        if (op.wasCopy) {
+        if (!op.trashed.isEmpty()) {
+            // Was a replace: send the new file back (move) or remove it (copy),
+            // then bring the trashed original back into place.
+            bool ok;
+            if (op.wasCopy) ok = removePath(op.dst);
+            else {
+                auto r = transferPaths({op.dst}, QFileInfo(op.src).absolutePath(), false);
+                ok = r.first == 1;
+            }
+            ok = ok && QFile::rename(op.trashed, op.dst);
+            if (ok) ++done;
+        } else if (op.wasCopy) {
             if (removePath(op.dst)) ++done; // undo copy = remove the copy
         } else {
             auto r = transferPaths({op.dst}, QFileInfo(op.src).absolutePath(), false);
@@ -976,6 +1014,108 @@ static QString undoLastTransfer() {
     }
     return QString("Undid %1 of %2").arg(done).arg(ops.size());
 }
+
+// Pre-scan conflict dialog: decide everything BEFORE anything moves, so a
+// long transfer never pauses halfway waiting on the user.
+static QString fileHash(const QString &p) {
+    QFile f(p);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    h.addData(&f);
+    return QString::fromLatin1(h.result().toHex());
+}
+static QString identicalVerdict(const QString &a, const QString &b) {
+    QFileInfo fa(a), fb(b);
+    if (fa.isDir() || fb.isDir()) return "folders";
+    if (fa.size() != fb.size()) return "different size";
+    if (fa.size() > (qint64(2) << 30)) return "same size (too big to hash quickly)";
+    return fileHash(a) == fileHash(b) ? "IDENTICAL (same hash)" : "same size, different content";
+}
+class ConflictDialog : public QDialog {
+public:
+    ConflictDialog(const QStringList &srcs, const QString &destDir, bool copy,
+                   QWidget *parent = nullptr)
+        : QDialog(parent) {
+        setWindowTitle(QString("%1 conflicts — decide before anything %2")
+                           .arg(srcs.size()).arg(copy ? "copies" : "moves"));
+        auto *layout = new QVBoxLayout(this);
+        layout->addWidget(new QLabel(
+            "These names already exist in the destination. Nothing has been "
+            "moved yet. Replace sends the existing file to Trash (recoverable)."));
+        auto *scroll = new QScrollArea(this);
+        scroll->setWidgetResizable(true);
+        auto *inner = new QWidget;
+        auto *rows = new QVBoxLayout(inner);
+        for (const QString &src : srcs) {
+            QString dst = destDir + "/" + QFileInfo(src).fileName();
+            auto *row = new QHBoxLayout;
+            row->addWidget(thumbLabel(src));
+            row->addWidget(new QLabel("→"));
+            row->addWidget(thumbLabel(dst));
+            QFileInfo fs(src), fd(dst);
+            auto *info = new QLabel(QString(
+                "<b>%1</b><br>incoming: %2 · %3<br>existing: %4 · %5<br><i>%6</i>")
+                .arg(fs.fileName(), humanSize(fs.isDir() ? treeSize(src) : fs.size()),
+                     fs.lastModified().toString("yyyy-MM-dd hh:mm"),
+                     humanSize(fd.isDir() ? treeSize(dst) : fd.size()),
+                     fd.lastModified().toString("yyyy-MM-dd hh:mm"),
+                     identicalVerdict(src, dst)));
+            row->addWidget(info, 1);
+            auto *combo = new QComboBox;
+            combo->addItems({"Skip", "Replace (existing to Trash)", "Rename incoming (2)"});
+            combo->setCurrentIndex(identicalVerdict(src, dst).startsWith("IDENTICAL")
+                                       ? ConflictSkip : ConflictRename);
+            row->addWidget(combo);
+            rows->addLayout(row);
+            m_srcs << src;
+            m_combos << combo;
+        }
+        scroll->setWidget(inner);
+        layout->addWidget(scroll, 1);
+        auto *bulk = new QHBoxLayout;
+        for (auto [label, act] : {qMakePair("Skip all", 0), qMakePair("Replace all", 1),
+                                  qMakePair("Rename all", 2)}) {
+            auto *b = new QPushButton(label);
+            connect(b, &QPushButton::clicked, this, [this, act] {
+                for (auto *c : m_combos) c->setCurrentIndex(act);
+            });
+            bulk->addWidget(b);
+        }
+        bulk->addStretch();
+        auto *cancel = new QPushButton("Cancel transfer");
+        connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+        bulk->addWidget(cancel);
+        auto *go = new QPushButton(copy ? "Copy with these choices" : "Move with these choices");
+        go->setDefault(true);
+        connect(go, &QPushButton::clicked, this, &QDialog::accept);
+        bulk->addWidget(go);
+        layout->addLayout(bulk);
+        resize(760, qMin(620, 180 + int(srcs.size()) * 96));
+    }
+    QHash<QString, int> decisions() const {
+        QHash<QString, int> out;
+        for (int i = 0; i < m_srcs.size(); ++i) out[m_srcs[i]] = m_combos[i]->currentIndex();
+        return out;
+    }
+private:
+    QLabel *thumbLabel(const QString &p) {
+        auto *l = new QLabel;
+        l->setFixedSize(84, 64);
+        l->setAlignment(Qt::AlignCenter);
+        Kind k = kindOf(QFileInfo(p).fileName(), QFileInfo(p).isDir());
+        QImage img;
+        if (k == Kind::Image) img = decodeImage(p, 96);
+        else if (k == Kind::Pdf) img = makePdfThumb(p, 96);
+        else if (k == Kind::Video) img = makeVideoPoster(p);
+        if (!img.isNull())
+            l->setPixmap(QPixmap::fromImage(img).scaled(84, 64, Qt::KeepAspectRatio,
+                                                        Qt::SmoothTransformation));
+        else l->setText(QFileInfo(p).isDir() ? "📁" : QFileInfo(p).suffix().toUpper());
+        return l;
+    }
+    QStringList m_srcs;
+    QVector<QComboBox *> m_combos;
+};
 
 class FileView : public QWidget {
     Q_OBJECT
@@ -1921,12 +2061,42 @@ protected:
         emit status(QString(cut ? "Cut %1 item(s)" : "Copied %1 item(s)").arg(paths.size()));
     }
     void pastePaths(const QStringList &paths, bool move, const QString &destDir = QString()) {
+        QString dest = destDir.isEmpty() ? m_dir : destDir;
+        // Pre-scan: find every conflict BEFORE anything moves.
+        QStringList conflicts;
+        for (const QString &p : paths) {
+            QString dst = dest + "/" + QFileInfo(p).fileName();
+            if (QDir::cleanPath(p) != QDir::cleanPath(dst) &&
+                (QFile::exists(dst) || QFileInfo(dst).isSymLink()))
+                conflicts << QDir::cleanPath(p);
+        }
+        QHash<QString, int> decisions;
+        if (!conflicts.isEmpty()) {
+            ConflictDialog dlg(conflicts, dest, !move, this);
+            if (dlg.exec() != QDialog::Accepted) {
+                emit status("Transfer cancelled — nothing moved");
+                return;
+            }
+            decisions = dlg.decisions();
+        }
         QVector<UndoOp> undo;
-        auto r = transferPaths(paths, destDir.isEmpty() ? m_dir : destDir, !move, &undo);
+        QStringList newConflicts;
+        auto r = transferPaths(paths, dest, !move, &undo, false, &decisions, &newConflicts);
+        // Folder changed mid-transfer: new conflicts get one dialog at the
+        // end (transfer already finished), never a mid-transfer pause.
+        if (!newConflicts.isEmpty()) {
+            ConflictDialog dlg(newConflicts, dest, !move, this);
+            if (dlg.exec() == QDialog::Accepted) {
+                auto d2 = dlg.decisions();
+                auto r2 = transferPaths(newConflicts, dest, !move, &undo, false, &d2);
+                r.first += r2.first;
+                r.second -= r2.first;
+            }
+        }
         if (!undo.isEmpty()) undoStack().push_back(undo);
         invalidateIndex();
         refresh();
-        emit status(QString("%1 %2, skipped %3 (exists/failed) - Ctrl+Z undoes")
+        emit status(QString("%1 %2, skipped %3 — Ctrl+Z undoes")
                         .arg(move ? "Moved" : "Copied").arg(r.first).arg(r.second));
     }
     void pasteHere() {
@@ -2754,6 +2924,23 @@ int main(int argc, char **argv) {
         check(QDir(b).entryList({".photon-partial-*"}, QDir::Hidden).isEmpty(), "no partials left behind");
         auto r7 = transferPaths({a + "/one.txt"}, a, false);
         check(r7.first == 0 && QFile::exists(a + "/one.txt"), "move onto itself is a no-op");
+        // Conflict decisions: rename, replace (to trash), undo replace.
+        write(a + "/dup.txt", "incoming");
+        write(b + "/dup.txt", "existing");
+        QHash<QString, int> decRename{{a + "/dup.txt", ConflictRename}};
+        auto r8 = transferPaths({a + "/dup.txt"}, b, true, nullptr, false, &decRename);
+        check(r8.first == 1 && QFile::exists(b + "/dup (2).txt") && QFile::exists(b + "/dup.txt"),
+              "conflict rename keeps both");
+        QVector<UndoOp> undo3;
+        QHash<QString, int> decReplace{{a + "/dup.txt", ConflictReplace}};
+        auto r9 = transferPaths({a + "/dup.txt"}, b, true, &undo3, false, &decReplace);
+        QFile bf(b + "/dup.txt"); bf.open(QIODevice::ReadOnly);
+        check(r9.first == 1 && bf.readAll() == "incoming" && !undo3.isEmpty() &&
+              !undo3[0].trashed.isEmpty(), "conflict replace, original in trash");
+        undoStack().push_back(undo3);
+        undoLastTransfer();
+        QFile bf2(b + "/dup.txt"); bf2.open(QIODevice::ReadOnly);
+        check(bf2.readAll() == "existing", "undo replace restores original");
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
     }
