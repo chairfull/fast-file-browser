@@ -144,6 +144,13 @@ struct PreviewPack {
         if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
         return QImage::fromData(f.read(it->len), "JPEG");
     }
+    QByteArray readRaw(const QString &name, qint64 mtime, qint64 size) const {
+        auto it = index.constFind(name);
+        if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
+        QFile f(filePath());
+        if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
+        return f.read(it->len);
+    }
     bool has(const QString &name, qint64 mtime, qint64 size) const {
         auto it = index.constFind(name);
         return it != index.constEnd() && it->mtime == mtime && it->size == size;
@@ -1119,6 +1126,25 @@ static QString autoRename(const QString &dst) {
         if (!QFile::exists(cand) && !QFileInfo(cand).isSymLink()) return cand;
     }
 }
+// Cached preview data follows the file: copy its pack record into the
+// destination folder's pack (folders carry their whole pack inside them).
+static QByteArray cachedDataFor(const QString &src) {
+    QFileInfo sfi(src);
+    if (sfi.isDir()) return {};
+    PreviewPack srcPack;
+    srcPack.load(sfi.absolutePath());
+    return srcPack.readRaw(sfi.fileName(), sfi.lastModified().toSecsSinceEpoch(),
+                           sfi.size());
+}
+static void storeCachedData(const QString &dst, const QByteArray &jpeg) {
+    if (jpeg.isEmpty()) return;
+    QFileInfo dfi(dst);
+    if (!dfi.exists() || dfi.isDir()) return;
+    PreviewPack dstPack;
+    dstPack.load(dfi.absolutePath());
+    dstPack.append(dfi.fileName(), dfi.lastModified().toSecsSinceEpoch(),
+                   dfi.size(), jpeg);
+}
 static QPair<int, int> transferPaths(const QStringList &paths, const QString &destDir,
                                      bool copy, QVector<UndoOp> *undo = nullptr,
                                      bool forceCopyPath = false,
@@ -1148,6 +1174,7 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         }
         if (sfi.isDir() && !sfi.isSymLink() &&
             (dest == src || dest.startsWith(src + "/"))) { ++skipped; continue; } // into itself
+        QByteArray cached = cachedDataFor(src); // before src moves away
         bool ok = false;
         if (!copy && !forceCopyPath && QFile::rename(src, dst)) {
             ok = true; // atomic same-device move
@@ -1167,6 +1194,7 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         }
         if (ok) {
             ++done;
+            storeCachedData(dst, cached);
             if (undo) undo->push_back({src, dst, copy, trashed});
         } else ++skipped;
     }
@@ -2497,7 +2525,11 @@ protected:
         if (!ok || name.isEmpty() || name.contains('/')) return;
         QString dest = QFileInfo(e.path).absolutePath() + "/" + name;
         if (QFile::exists(dest)) { emit status("Rename failed: target exists"); return; }
-        if (QFile::rename(e.path, dest)) { invalidateIndex(); refresh(); }
+        QByteArray cached = cachedDataFor(e.path);
+        if (QFile::rename(e.path, dest)) {
+            storeCachedData(dest, cached);
+            invalidateIndex(); refresh();
+        }
         else emit status("Rename failed");
     }
     void trashSelected() {
