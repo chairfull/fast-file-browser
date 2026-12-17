@@ -352,7 +352,7 @@ public:
         if (!placeholder.isNull()) {
             QPixmap pm = placeholder.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
-            resize(pm.size());
+            setFixedSize(pm.size());
         }
         placeAt(cursor);
         show(); raise();
@@ -365,7 +365,7 @@ public:
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             QPixmap pm = QPixmap::fromImage(img).scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
-            resize(pm.size());
+            setFixedSize(pm.size());
             placeAt(cursor);
         });
         watcher->setFuture(QtConcurrent::run([p, cap] {
@@ -444,18 +444,27 @@ private:
         QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
         QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88) - 18);
         QSize s = QSize(w, h).scaled(cap, Qt::KeepAspectRatio);
-        if (s.width() < 320) s = QSize(320, 320 * h / qMax(1, w));
+        // Upscale small/tall videos a bit, but never past the cap.
+        if (s.width() < 280) {
+            QSize up = QSize(280, 280 * h / qMax(1, w));
+            if (up.height() <= cap.height()) s = up;
+        }
         m_mpv->setFixedSize(s);
-        resize(s.width(), s.height() + 18);
-        if (isVisible()) placeAt(QCursor::pos());
+        setFixedSize(s.width(), s.height() + 18);
+        if (isVisible()) placeAt(m_anchorCursor);
     }
     void placeAt(const QPoint &cursor) {
-        QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
+        m_anchorCursor = cursor;
+        QScreen *screen = QGuiApplication::screenAt(cursor);
+        if (!screen) screen = QGuiApplication::primaryScreen();
+        QRect avail = screen->availableGeometry();
         QPoint pos = cursor + QPoint(28, 20);
-        if (pos.x() + width() > avail.right()) pos.setX(cursor.x() - width() - 28);
-        if (pos.y() + height() > avail.bottom()) pos.setY(avail.bottom() - height());
-        pos.setX(qMax(avail.left(), pos.x()));
-        pos.setY(qMax(avail.top(), pos.y()));
+        if (pos.x() + width() > avail.right())
+            pos.setX(cursor.x() - width() - 28); // flip to left of cursor
+        if (pos.y() + height() > avail.bottom())
+            pos.setY(cursor.y() - height() - 20); // flip above cursor
+        pos.setX(qBound(avail.left(), pos.x(), qMax(avail.left(), avail.right() - width())));
+        pos.setY(qBound(avail.top(), pos.y(), qMax(avail.top(), avail.bottom() - height())));
         move(pos);
     }
     QLabel *m_image;
@@ -464,6 +473,7 @@ private:
     bool m_isVideo = false;
     QString m_path, m_name;
     QRect m_anchor;
+    QPoint m_anchorCursor;
 };
 
 // --------------------------------------------------------------- F4 terminal
