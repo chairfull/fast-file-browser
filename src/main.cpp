@@ -150,7 +150,7 @@ static QImage makeImageThumb(const QString &path) {
     QImageReader r(path);
     r.setAutoTransform(true);
     QSize s = r.size();
-    if (s.isValid()) r.setScaledSize(s.scaled(256, 256, Qt::KeepAspectRatio));
+    if (s.isValid()) r.setScaledSize(s.scaled(168, 168, Qt::KeepAspectRatio));
     return r.read();
 }
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
@@ -169,7 +169,7 @@ static QImage makeVideoPoster(const QString &path) {
     double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
     for (double t : {at, 1.0, 0.0}) {
         QByteArray jpg = runCapture("ffmpeg", {"-v","error","-ss",QString::number(t,'f',2),
-            "-i",path,"-frames:v","1","-vf","scale=256:-2","-f","image2pipe","-vcodec","mjpeg","-"});
+            "-i",path,"-frames:v","1","-vf","scale=168:-2","-f","image2pipe","-vcodec","mjpeg","-"});
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;
     }
@@ -556,7 +556,15 @@ public:
         setAcceptDrops(true);
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
-            m_offset = v; update(); requestVisibleThumbs();
+            m_offset = v; update();
+            m_scrollDebounce.start(); // reprioritise thumbs around new viewport
+        });
+        m_scrollDebounce.setSingleShot(true);
+        m_scrollDebounce.setInterval(90);
+        connect(&m_scrollDebounce, &QTimer::timeout, this, [this] {
+            ++m_generation; // queued jobs for the old viewport become stale
+            for (auto &e : m_entries) if (e.thumb.isNull()) e.thumbRequested = false;
+            requestVisibleThumbs();
         });
         m_pool.setMaxThreadCount(2); // visible-only work, capped: heat budget
         m_hoverTimer.setSingleShot(true);
@@ -710,6 +718,11 @@ public:
                         .arg(hits.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
     }
     void invalidateIndex() { m_index.clear(); m_indexRoot.clear(); }
+    bool hoverPath(const QString &path) { // for --hover-shot diagnostics
+        for (int i = 0; i < m_entries.size(); ++i)
+            if (m_entries[i].path == path) { m_hover = i; m_selected = i; showHover(); return true; }
+        return false;
+    }
     // Ctrl+I fuzzy filter over the current listing (folder or search results).
     void setFilter(const QString &query) {
         m_filterQuery = query.trimmed();
@@ -902,9 +915,17 @@ protected:
         if (m_searchMode) return; // search results: no sidecar writes across dirs (v1)
         quint64 gen = m_generation;
         PreviewPack packCopy = m_pack; // index snapshot for workers
+        QVector<int> order;
         for (int i = 0; i < m_entries.size(); ++i) {
             QRect r = cellRect(i);
-            if (r.bottom() < -400 || r.top() > height() + 400) continue; // visible + one screen margin
+            if (r.bottom() < -400 || r.top() > height() + 400) continue;
+            order.push_back(i);
+        }
+        std::sort(order.begin(), order.end(), [this](int a, int b) {
+            return qAbs(cellRect(a).center().y() - height() / 2) <
+                   qAbs(cellRect(b).center().y() - height() / 2);
+        });
+        for (int i : order) {
             Entry &e = m_entries[i];
             if (e.thumbRequested || !e.thumb.isNull()) continue;
             if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
@@ -913,6 +934,7 @@ protected:
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
             m_pool.start([this, gen, packCopy, name, path, mtime, size, kind] {
+                if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img = packCopy.readThumb(name, mtime, size);
                 bool generated = false;
                 QByteArray jpeg;
@@ -1219,7 +1241,7 @@ private:
     bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
     QPoint m_pressPos;
     QStringList m_back, m_forward;
-    QTimer m_hoverTimer, m_reloadTimer;
+    QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce;
     QElapsedTimer m_typeTimer;
     QString m_typeBuffer;
     QFileSystemWatcher *m_watcher;
@@ -1375,6 +1397,7 @@ private:
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
+    void hoverFile(const QString &path) { view()->hoverPath(path); }
     explicit MainWindow(const QString &startDir) {
         setWindowTitle("Photon");
         resize(1280, 820);
@@ -1593,8 +1616,10 @@ private:
 };
 
 int main(int argc, char **argv) {
-    std::setlocale(LC_NUMERIC, "C"); // libmpv requires C numeric locale
     QApplication app(argc, argv);
+    // libmpv requires C numeric locale; QApplication resets locale from the
+    // environment in its constructor, so this must come after it.
+    std::setlocale(LC_NUMERIC, "C");
     QApplication::setApplicationName("photon");
     QStringList args = app.arguments();
     QString startDir = QDir::homePath();
@@ -1653,6 +1678,22 @@ int main(int argc, char **argv) {
 
     MainWindow win(startDir);
     win.show();
+    if (args.contains("--hover-shot")) {
+        int i = args.indexOf("--hover-shot");
+        QString file = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        QString out = args.value(i + 2);
+        QTimer::singleShot(600, &win, [&win, file] {
+            QCursor::setPos(270, 147); fprintf(stderr, "hovering %s\n", qPrintable(file));
+            win.hoverFile(file);
+            fprintf(stderr, "hover shown\n");
+        });
+        QTimer::singleShot(3500, &app, [out] {
+            QPixmap pm = QGuiApplication::primaryScreen()->grabWindow(0);
+            pm.save(out);
+            printf("hover shot saved: %s\n", qPrintable(out));
+            QApplication::quit();
+        });
+    }
     if (args.contains("--screenshot")) {
         int i = args.indexOf("--screenshot");
         QString out = args.value(i + 1, "photon.png");
