@@ -13,6 +13,7 @@
 #include <cstring>
 
 namespace Embed {
+static void ignoreStatus(OrtStatus *s) { if (s) { /* best-effort calls */ } }
 static QMutex g_mutex;
 static const OrtApi *g_api = nullptr;
 static OrtEnv *g_env = nullptr;
@@ -57,9 +58,9 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (slot) return slot;
     if (!loadOrt() || !QFile::exists(modelPath(file))) return nullptr;
     OrtSessionOptions *opts = nullptr;
-    g_api->CreateSessionOptions(&opts);
-    g_api->SetIntraOpNumThreads(opts, 3); // spread across cores, finish sooner
-    g_api->SetInterOpNumThreads(opts, 1);
+    ignoreStatus(g_api->CreateSessionOptions(&opts));
+    ignoreStatus(g_api->SetIntraOpNumThreads(opts, 3)); // spread across cores
+    ignoreStatus(g_api->SetInterOpNumThreads(opts, 1));
     QByteArray path = modelPath(file).toUtf8();
     OrtStatus *st = g_api->CreateSession(g_env, path.constData(), opts, &slot);
     g_api->ReleaseSessionOptions(opts);
@@ -89,17 +90,17 @@ static QVector<float> runImage(OrtSession *sess, QVector<float> &input, int crop
                                int takeFirst /*CLS token dim or 0=all*/) {
     if (!sess) return {};
     OrtMemoryInfo *mem = nullptr;
-    g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem);
+    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
     int64_t dims[4] = {1, 3, crop, crop};
     OrtValue *inVal = nullptr;
-    g_api->CreateTensorWithDataAsOrtValue(mem, input.data(),
+    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(mem, input.data(),
                                           input.size() * sizeof(float), dims, 4,
-                                          ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVal);
+                                          ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVal));
     OrtAllocator *alloc = nullptr;
-    g_api->GetAllocatorWithDefaultOptions(&alloc);
+    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
     char *inName = nullptr, *outName = nullptr;
-    g_api->SessionGetInputName(sess, 0, alloc, &inName);
-    g_api->SessionGetOutputName(sess, 0, alloc, &outName);
+    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
+    ignoreStatus(g_api->SessionGetOutputName(sess, 0, alloc, &outName));
     const char *inNames[] = {inName};
     const char *outNames[] = {outName};
     OrtValue *outVal = nullptr;
@@ -109,11 +110,11 @@ static QVector<float> runImage(OrtSession *sess, QVector<float> &input, int crop
     QVector<float> result;
     if (!st && outVal) {
         float *data = nullptr;
-        g_api->GetTensorMutableData(outVal, reinterpret_cast<void **>(&data));
+        ignoreStatus(g_api->GetTensorMutableData(outVal, reinterpret_cast<void **>(&data)));
         OrtTensorTypeAndShapeInfo *info = nullptr;
-        g_api->GetTensorTypeAndShape(outVal, &info);
+        ignoreStatus(g_api->GetTensorTypeAndShape(outVal, &info));
         size_t count = 0;
-        g_api->GetTensorShapeElementCount(info, &count);
+        ignoreStatus(g_api->GetTensorShapeElementCount(info, &count));
         int n = takeFirst > 0 ? qMin<int>(takeFirst, int(count)) : int(count);
         result = QVector<float>(data, data + n);
         g_api->ReleaseTensorTypeAndShapeInfo(info);
@@ -225,18 +226,18 @@ QVector<float> text(const QString &query) {
     QVector<int64_t> ids = tokenize(query);
     if (ids.isEmpty()) return {};
     OrtMemoryInfo *mem = nullptr;
-    g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem);
+    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
     int64_t dims[2] = {1, 77};
     OrtValue *inVal = nullptr;
-    g_api->CreateTensorWithDataAsOrtValue(mem, ids.data(),
+    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(mem, ids.data(),
                                           ids.size() * sizeof(int64_t), dims, 2,
-                                          ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inVal);
+                                          ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inVal));
     // Input name varies by export; ask the session.
     OrtAllocator *alloc = nullptr;
-    g_api->GetAllocatorWithDefaultOptions(&alloc);
+    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
     char *inName = nullptr, *outName = nullptr;
-    g_api->SessionGetInputName(sess, 0, alloc, &inName);
-    g_api->SessionGetOutputName(sess, 0, alloc, &outName);
+    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
+    ignoreStatus(g_api->SessionGetOutputName(sess, 0, alloc, &outName));
     const char *inNames[] = {inName};
     const char *outNames[] = {outName};
     OrtValue *outVal = nullptr;
@@ -245,11 +246,11 @@ QVector<float> text(const QString &query) {
     QVector<float> result;
     if (!st && outVal) {
         float *data = nullptr;
-        g_api->GetTensorMutableData(outVal, reinterpret_cast<void **>(&data));
+        ignoreStatus(g_api->GetTensorMutableData(outVal, reinterpret_cast<void **>(&data)));
         OrtTensorTypeAndShapeInfo *info = nullptr;
-        g_api->GetTensorTypeAndShape(outVal, &info);
+        ignoreStatus(g_api->GetTensorTypeAndShape(outVal, &info));
         size_t count = 0;
-        g_api->GetTensorShapeElementCount(info, &count);
+        ignoreStatus(g_api->GetTensorShapeElementCount(info, &count));
         result = QVector<float>(data, data + int(count));
         g_api->ReleaseTensorTypeAndShapeInfo(info);
     }

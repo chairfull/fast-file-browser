@@ -1514,7 +1514,15 @@ public:
         m_preview = new HoverPreview(nullptr);
         connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
     }
-    ~FileView() override { delete m_preview; }
+    ~FileView() override {
+        // Don't let pool destructors wait out hundreds of queued jobs.
+        ++m_embGen;
+        ++m_generation;
+        m_embPool.clear();
+        m_pool.clear();
+        m_countPool.clear();
+        delete m_preview;
+    }
 
     QString dir() const { return m_dir; }
     bool searchMode() const { return m_searchMode; }
