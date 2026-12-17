@@ -466,9 +466,10 @@ public:
         m_info = new QLabel(this);
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
-            "color:rgba(255,255,255,230);padding:18px 10px 8px 30px;"
-            "background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-            "stop:0 rgba(0,0,0,0),stop:0.55 rgba(0,0,0,110),stop:1 rgba(0,0,0,185));");
+            "color:rgba(255,255,255,235);padding:22px 10px 22px 34px;border:none;"
+            "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+            "stop:0 rgba(0,0,0,0),stop:0.28 rgba(0,0,0,150),"
+            "stop:0.72 rgba(0,0,0,150),stop:1 rgba(0,0,0,0));");
         m_info->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -493,6 +494,16 @@ public:
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
     // Q flip horizontal, W flip vertical, E rotate 90, I invert.
     // Reset on every new preview; never preserved.
+    static QString relativeTime(const QDateTime &dt) {
+        qint64 secs = dt.secsTo(QDateTime::currentDateTime());
+        if (secs < 60) return "just now";
+        if (secs < 3600) return QString("%1 minutes ago").arg(secs / 60);
+        if (secs < 86400) return QString("%1 hours ago").arg(secs / 3600);
+        if (secs < 86400 * 30) return QString("%1 days ago").arg(secs / 86400);
+        if (secs < 86400 * 365) return QString("%1 months ago").arg(secs / (86400 * 30));
+        double years = secs / (86400.0 * 365);
+        return QString("%1 years ago").arg(years, 0, 'f', years < 2 ? 1 : 0);
+    }
     void toggleInfo() {
         g_previewInfo = !g_previewInfo;
         QSettings().setValue("previewInfo", g_previewInfo);
@@ -513,7 +524,8 @@ public:
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
         }
-        lines << fi.lastModified().toString("yyyy-MM-dd hh:mm");
+        lines << relativeTime(fi.lastModified()) + "  (" +
+                     fi.lastModified().toString("yyyy-MM-dd") + ")";
         lines << fi.absolutePath();
         m_info->setText(lines.join("\n"));
         m_info->adjustSize();
@@ -1364,6 +1376,11 @@ public:
 
     void loadDir(const QString &path, bool resetScroll) {
         loadFolderCats(path); // per-folder type hiding, default show all
+        int sortVal = QSettings().value("folderSort/" + folderKey(path), -1).toInt();
+        if (sortVal >= 0) {
+            m_sortMode = SortMode(sortVal / 2);
+            m_dirsFirst = sortVal % 2;
+        }
         for (int &c : m_hiddenCounts) c = 0;
         QElapsedTimer t; t.start();
         QDir d(path);
@@ -1635,6 +1652,9 @@ protected:
     void setSortMode(SortMode mode, bool dirsFirst) {
         m_sortMode = mode;
         m_dirsFirst = dirsFirst;
+        if (!m_dir.isEmpty())
+            QSettings().setValue("folderSort/" + folderKey(m_dir),
+                                 int(mode) * 2 + (dirsFirst ? 1 : 0));
         if (!m_searchMode) loadDir(m_dir, false);
     }
     SortMode sortMode() const { return m_sortMode; }
@@ -1714,10 +1734,12 @@ protected:
                     p.drawPath(shape);
                 } else if (!e.thumb.isNull()) {
                     // Fill the cell (crop overflow) — minimal blank space.
-                    QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatioByExpanding);
-                    QRect tr(QPoint(box.center().x() - s.width() / 2, box.center().y() - s.height() / 2), s);
+                    // Selected items shrink inward a tinge to pop.
+                    QRect box2 = m_selection.contains(i) ? box.adjusted(5, 5, -5, -5) : box;
+                    QSize s = e.thumb.size().scaled(box2.size(), Qt::KeepAspectRatioByExpanding);
+                    QRect tr(QPoint(box2.center().x() - s.width() / 2, box2.center().y() - s.height() / 2), s);
                     p.save();
-                    p.setClipRect(box);
+                    p.setClipRect(box2);
                     p.drawPixmap(tr, e.thumb);
                     p.restore();
                     if (e.kind == Kind::Video) {
@@ -1764,16 +1786,16 @@ protected:
                 if (m_selection.contains(i) || i == m_selected) {
                     // Loud selection: saturation-boost overlay (cheap painter
                     // composition, no shader) + pulsing border/glow.
-                    double phase = 0.5 + 0.5 * std::sin(m_pulseClock.elapsed() / 280.0);
+                    double phase = 0.5 + 0.5 * std::sin(m_pulseClock.elapsed() / 140.0);
                     QColor hl = palette().highlight().color();
                     p.save();
                     p.setCompositionMode(QPainter::CompositionMode_Overlay);
                     p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
-                                         int(90 + 70 * phase)));
+                                         int(120 + 110 * phase)));
                     p.restore();
                     p.setPen(QPen(hl, i == m_selected ? 3 : 2));
                     p.setBrush(QColor(hl.red(), hl.green(), hl.blue(),
-                                      int(25 + 35 * phase)));
+                                      int(40 + 60 * phase)));
                     p.drawRect(r.adjusted(1, 1, -1, -1));
                     p.setBrush(Qt::NoBrush);
                 } else if (i == m_dropTarget) {
@@ -1813,6 +1835,28 @@ protected:
                        : hiddenTotal() > 0 ? "Everything here is hidden by the type filter"
                                            : "Empty folder");
         }
+        if (m_selection.size() > 1) {
+            int counts[5] = {0, 0, 0, 0, 0};
+            for (int idx : m_selection) {
+                if (idx < 0 || idx >= m_entries.size()) continue;
+                Kind k = m_entries[idx].kind;
+                counts[k == Kind::Dir ? 0 : k == Kind::Image ? 1 : k == Kind::Video ? 2
+                       : k == Kind::Audio ? 3 : 4]++;
+            }
+            const char *names[5] = {"folders", "images", "videos", "audio", "files"};
+            QStringList parts;
+            for (int i = 0; i < 5; ++i)
+                if (counts[i]) parts << QString("%1 %2").arg(counts[i]).arg(names[i]);
+            QString label = QString("Selected %1").arg(parts.join(", "));
+            QFont sf = p.font(); sf.setBold(true); sf.setPointSize(9); p.setFont(sf);
+            int w = p.fontMetrics().horizontalAdvance(label) + 20;
+            QRect pill(8, height() - 34, w, 26);
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(0, 0, 0, 190));
+            p.drawRoundedRect(pill, 8, 8);
+            p.setPen(palette().highlight().color());
+            p.drawText(pill, Qt::AlignCenter, label);
+        }
         if (barHeight() > 0) {
             // Constant safety bar: never let hidden items be invisible knowledge.
             p.fillRect(0, 0, width(), barHeight(), Qt::white);
@@ -1825,8 +1869,8 @@ protected:
             QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
             p.drawText(QRect(8, 0, width() - 16, barHeight()),
                        Qt::AlignLeft | Qt::AlignVCenter,
-                       "⚠ Hidden by type filter: " + parts.join(", ") +
-                       "   —   click here to show everything");
+                       "⚠ Hidden: " + parts.join(", ") +
+                       "   —   click to show everything");
         }
     }
     static QString elideMiddle(const QString &s, int max) {
@@ -2018,6 +2062,19 @@ protected:
     // ---- input
     void mouseMoveEvent(QMouseEvent *ev) override {
         if (anyDragging()) return;
+        if (barHeight() > 0 && ev->pos().y() < barHeight()) {
+            m_hoverTimer.stop();
+            m_preview->closePreview();
+            if (m_hover != -1) { m_hover = -1; update(); }
+            setCursor(Qt::PointingHandCursor);
+            return;
+        }
+        unsetCursor();
+        if (ev->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) {
+            m_hoverTimer.stop();
+            m_preview->closePreview();
+            return; // selecting: no previews
+        }
         int i = indexAt(ev->pos());
         if (i != m_hover) {
             m_hover = i;
@@ -2140,6 +2197,10 @@ protected:
     }
 
     void keyPressEvent(QKeyEvent *ev) override {
+        if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
+            m_hoverTimer.stop();
+            m_preview->closePreview();
+        }
         int colsN = m_grid ? cols() : 1;
         auto moveSel = [&](int d) {
             if (m_entries.isEmpty()) return;
