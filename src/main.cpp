@@ -245,6 +245,19 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     // Reject binary: NUL bytes in the head mean it isn't text.
     if (data.left(1024).contains('\0')) return {};
     QString text = QString::fromUtf8(data);
+    if (size.width() > 200) {
+        // Hover: shrink to content — a two-line file gets a two-line preview.
+        QFont measure("monospace"); measure.setPixelSize(13);
+        QFontMetrics fm(measure);
+        QStringList lines = text.split('\n');
+        int maxLines = qMax(1, size.height() / 16);
+        int shown = qMin(int(lines.size()), maxLines);
+        int longest = 0;
+        for (int i = 0; i < shown; ++i)
+            longest = qMax(longest, fm.horizontalAdvance(lines[i].left(120)));
+        size.setWidth(qBound(220, longest + 16, size.width()));
+        size.setHeight(qBound(40, shown * 16 + 10, size.height()));
+    }
     QImage img(size, QImage::Format_RGB32);
     img.fill(QColor(24, 24, 28));
     QPainter p(&img);
