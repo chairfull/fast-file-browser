@@ -1828,7 +1828,8 @@ public:
                           v.size() * int(sizeof(float)));
     }
     void queueEmbeddings() {
-        if (m_searchMode) return;
+        if (m_searchMode || !isVisible()) return;
+        if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         if (!Embed::available()) { emit embedProgress(-1, -1); return; }
         PreviewPack dinoPack, clipPack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
@@ -1851,7 +1852,7 @@ public:
             Kind kind = e.kind;
             m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip] {
                 if (gen != m_embGen) return;
-                QImage img = kind == Kind::Image ? decodeImage(path, 512)
+                QImage img = kind == Kind::Image ? decodeImage(path, 256)
                                                  : makeVideoPoster(path);
                 QVector<float> dino, clip;
                 if (!img.isNull()) {
@@ -1883,9 +1884,12 @@ public:
             });
         }
         // Mirror loaded embeddings into visible entries.
+        QHash<QString, const Entry *> byPath;
+        for (const auto &b : m_baseEntries) byPath[b.path] = &b;
         for (auto &e : m_entries)
-            for (const auto &b : m_baseEntries)
-                if (e.path == b.path) { e.dinoEmb = b.dinoEmb; e.clipEmb = b.clipEmb; break; }
+            if (const Entry *b = byPath.value(e.path, nullptr)) {
+                e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb;
+            }
         emit embedProgress(m_embDone, m_embTotal);
     }
 signals:
@@ -3331,7 +3335,11 @@ public:
             else if (tw == m_tabs2) m_tabs2->hide();
         });
         connect(tw, &QTabWidget::currentChanged, this, [this, tw] {
-            if (tw->currentWidget()) { m_activeTabs = tw; syncChrome(); }
+            if (tw->currentWidget()) {
+                m_activeTabs = tw; syncChrome();
+                if (auto *v = static_cast<FileView *>(tw->currentWidget()))
+                    v->queueEmbeddings();
+            }
         });
     }
     void moveTabToOtherPane(QTabWidget *from, int idx) {

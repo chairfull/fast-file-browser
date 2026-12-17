@@ -58,7 +58,7 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (!loadOrt() || !QFile::exists(modelPath(file))) return nullptr;
     OrtSessionOptions *opts = nullptr;
     g_api->CreateSessionOptions(&opts);
-    g_api->SetIntraOpNumThreads(opts, 1); // quiet background work
+    g_api->SetIntraOpNumThreads(opts, 3); // spread across cores, finish sooner
     g_api->SetInterOpNumThreads(opts, 1);
     QByteArray path = modelPath(file).toUtf8();
     OrtStatus *st = g_api->CreateSession(g_env, path.constData(), opts, &slot);
