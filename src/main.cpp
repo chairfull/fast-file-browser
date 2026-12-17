@@ -1290,9 +1290,9 @@ public:
                 m_scrollVel = 0;
                 return;
             }
-            double desired = qBound(-90.0, diff * 0.22, 90.0);
-            m_scrollVel += qBound(-6.0, desired - m_scrollVel, 6.0);
-            m_scroll->setValue(qBound(0, int(m_offset + m_scrollVel),
+            double step = qBound(-90.0, diff * 0.22, 90.0);
+            if (qAbs(step) < 2.0) step = diff > 0 ? 2.0 : -2.0;
+            m_scroll->setValue(qBound(0, int(m_offset + step),
                                       m_scroll->maximum()));
         });
         connect(&m_dragScroll, &QTimer::timeout, this, [this] {
