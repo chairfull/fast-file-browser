@@ -467,9 +467,9 @@ public:
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
             "color:rgba(255,255,255,235);padding:22px 10px 22px 34px;border:none;"
-            "background:qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-            "stop:0 rgba(0,0,0,0),stop:0.28 rgba(0,0,0,150),"
-            "stop:0.72 rgba(0,0,0,150),stop:1 rgba(0,0,0,0));");
+            "background:qradialgradient(cx:1,cy:0.5,radius:1.15,fx:1,fy:0.5,"
+            "stop:0 rgba(0,0,0,175),stop:0.55 rgba(0,0,0,130),"
+            "stop:1 rgba(0,0,0,0));");
         m_info->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -2468,6 +2468,17 @@ public:
         applyFilters();
     }
     bool similarityActive() const { return m_simActive; }
+    bool previewKey(int key) {
+        if (!m_preview->isVisible()) return false;
+        if (key == Qt::Key_P) { m_preview->toggleInfo(); return true; }
+        if (key == Qt::Key_Q || key == Qt::Key_W || key == Qt::Key_E || key == Qt::Key_I) {
+            m_preview->transformPreview(key); return true;
+        }
+        if (key == Qt::Key_M && m_preview->isVideo()) {
+            m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return true;
+        }
+        return false;
+    }
 private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
@@ -2889,6 +2900,7 @@ public:
         statusBar()->addPermanentWidget(m_simChip, 0);
         statusBar()->addPermanentWidget(m_colorBtn, 0);
         buildMenus();
+        qApp->installEventFilter(this);
         addTab(startDir);
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
         statusBar()->showMessage("Photon ready");
@@ -3089,6 +3101,11 @@ private:
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override {
         if (handlePaneEvent(obj, ev)) return true;
+        if (ev->type() == QEvent::KeyPress && view() &&
+            !qobject_cast<QLineEdit *>(QApplication::focusWidget())) {
+            auto *k = static_cast<QKeyEvent *>(ev);
+            if (view()->previewKey(k->key())) return true;
+        }
         if (obj == m_filterEdit && (ev->type() == QEvent::DragEnter ||
                                     ev->type() == QEvent::Drop)) {
             auto *de = static_cast<QDropEvent *>(ev);
