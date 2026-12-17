@@ -1582,8 +1582,17 @@ public:
         m_anchor = m_selected;
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(m_selected);
+        bool active = !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
+                      m_simActive || !tagTokens.isEmpty();
+        if (active && !m_filterWasActive) m_savedScroll = m_offset;
+        m_filterWasActive = active;
         m_offset = 0;
-        updateScroll(); update(); requestVisibleThumbs();
+        updateScroll();
+        if (!active && m_savedScroll > 0) {
+            m_scroll->setValue(qMin(m_savedScroll, m_scroll->maximum()));
+            m_savedScroll = -1;
+        }
+        update(); requestVisibleThumbs();
     }
     bool ensureColor(Entry &e) {
         if (e.colorKnown) return true;
@@ -2471,6 +2480,8 @@ private:
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
+    int m_savedScroll = -1; // scroll before filter/search, restored on clear
+    bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
     static bool &anyDragging() { static bool d = false; return d; }
