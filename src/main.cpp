@@ -167,12 +167,12 @@ static QByteArray runCapture(const QString &prog, const QStringList &args, int t
 static QImage makeVideoPoster(const QString &path) {
     // One poster frame only — no storyboard, no sampling database.
     double dur = 0;
-    QByteArray probe = runCapture("ffprobe", {"-v","error","-show_entries","format=duration",
+    QByteArray probe = runCapture("ffprobe", {"-v","quiet","-show_entries","format=duration",
                                               "-of","csv=p=0", path}, 8000);
     dur = probe.trimmed().toDouble();
     double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
     for (double t : {at, 1.0, 0.0}) {
-        QByteArray jpg = runCapture("ffmpeg", {"-v","error","-ss",QString::number(t,'f',2),
+        QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-ss",QString::number(t,'f',2),
             "-i",path,"-frames:v","1","-vf","scale=168:-2","-f","image2pipe","-vcodec","mjpeg","-"});
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;

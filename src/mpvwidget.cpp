@@ -16,6 +16,9 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // Direct VAAPI->GL interop on old AMD (R9/UVD) is a black-frame source.
     mpv_set_option_string(m_mpv, "hwdec",
                           qEnvironmentVariable("PHOTON_HWDEC", "vaapi-copy").toUtf8().constData());
+    // Only codecs the R9-era UVD actually decodes; VP9/AV1 go straight to
+    // software instead of failing VAAPI setup first.
+    mpv_set_option_string(m_mpv, "hwdec-codecs", "h264,hevc,mpeg2video,vc1");
     mpv_set_option_string(m_mpv, "aid", "no"); // audio-less hover: exact seeks
     mpv_set_option_string(m_mpv, "mute", "yes");
     mpv_set_option_string(m_mpv, "loop-file", "inf");
@@ -97,7 +100,8 @@ void MpvWidget::handleEvents() {
             auto *end = static_cast<mpv_event_end_file *>(ev->data);
             if (end->reason == MPV_END_FILE_REASON_ERROR) {
                 fprintf(stderr, "[mpv] playback error: %s\n", mpv_error_string(end->error));
-                if (!m_hwFallbackTried && !m_currentPath.isEmpty()) {
+                if (!m_hwFallbackTried && !m_currentPath.isEmpty() &&
+                    end->error != MPV_ERROR_UNKNOWN_FORMAT) {
                     m_hwFallbackTried = true;
                     fprintf(stderr, "[mpv] retrying with software decode\n");
                     mpv_set_property_string(m_mpv, "hwdec", "no");
