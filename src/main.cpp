@@ -885,6 +885,98 @@ struct Entry {
     qint64 dirCount = -1; // recursive file count for folders, -1 unknown
     bool countRequested = false;
 };
+// ---- safe transfer engine: the only code allowed to move/copy files.
+// Rules: never overwrite; never move a folder into itself; same-device move
+// is an atomic rename; cross-device (or copy) writes to a .photon-partial
+// temp in the destination, verifies, renames into place, and only then
+// (for moves) removes the source. Any failure leaves the source intact.
+struct UndoOp { QString src, dst; bool wasCopy; };
+static QVector<QVector<UndoOp>> &undoStack() {
+    static QVector<QVector<UndoOp>> s; return s;
+}
+static bool removePath(const QString &p) {
+    QFileInfo fi(p);
+    if (fi.isDir() && !fi.isSymLink()) return QDir(p).removeRecursively();
+    return QFile::remove(p);
+}
+static bool copyRecursiveSafe(const QString &src, const QString &dst) {
+    QFileInfo fi(src);
+    if (fi.isSymLink()) return QFile::link(fi.symLinkTarget(), dst);
+    if (fi.isDir()) {
+        if (!QDir().mkpath(dst)) return false;
+        for (const QFileInfo &child : QDir(src).entryInfoList(
+                 QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
+            if (!copyRecursiveSafe(child.filePath(), dst + "/" + child.fileName()))
+                return false;
+        return true;
+    }
+    return QFile::copy(src, dst);
+}
+static qint64 treeSize(const QString &p) {
+    QFileInfo fi(p);
+    if (fi.isSymLink() || !fi.isDir()) return fi.size();
+    qint64 total = 0;
+    for (const QFileInfo &c : QDir(p).entryInfoList(
+             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
+        total += treeSize(c.filePath());
+    return total;
+}
+// Returns {done, skipped}; fills undo record for completed ops.
+static QPair<int, int> transferPaths(const QStringList &paths, const QString &destDir,
+                                     bool copy, QVector<UndoOp> *undo = nullptr,
+                                     bool forceCopyPath = false) {
+    int done = 0, skipped = 0;
+    QString dest = QDir::cleanPath(destDir);
+    if (!QFileInfo(dest).isDir()) return {0, int(paths.size())};
+    for (const QString &rawSrc : paths) {
+        QString src = QDir::cleanPath(rawSrc);
+        QString dst = dest + "/" + QFileInfo(src).fileName();
+        QFileInfo sfi(src);
+        if (!sfi.exists() && !sfi.isSymLink()) { ++skipped; continue; }
+        if (dst == src) { ++skipped; continue; }                    // same place
+        if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) { ++skipped; continue; } // never overwrite
+        if (sfi.isDir() && !sfi.isSymLink() &&
+            (dest == src || dest.startsWith(src + "/"))) { ++skipped; continue; } // into itself
+        bool ok = false;
+        if (!copy && !forceCopyPath && QFile::rename(src, dst)) {
+            ok = true; // atomic same-device move
+        } else {
+            QString partial = dest + "/.photon-partial-" +
+                QString::number(QCoreApplication::applicationPid()) + "-" +
+                QFileInfo(src).fileName();
+            removePath(partial);
+            if (copyRecursiveSafe(src, partial) &&
+                treeSize(partial) == treeSize(src) &&
+                QFile::rename(partial, dst)) {
+                ok = copy ? true : removePath(src);
+                if (!ok) removePath(dst); // source removal failed: roll back copy
+            } else {
+                removePath(partial);
+            }
+        }
+        if (ok) {
+            ++done;
+            if (undo) undo->push_back({src, dst, copy});
+        } else ++skipped;
+    }
+    return {done, skipped};
+}
+static QString undoLastTransfer() {
+    if (undoStack().isEmpty()) return "Nothing to undo";
+    QVector<UndoOp> ops = undoStack().takeLast();
+    int done = 0;
+    for (int i = ops.size() - 1; i >= 0; --i) {
+        const UndoOp &op = ops[i];
+        if (op.wasCopy) {
+            if (removePath(op.dst)) ++done; // undo copy = remove the copy
+        } else {
+            auto r = transferPaths({op.dst}, QFileInfo(op.src).absolutePath(), false);
+            done += r.first;
+        }
+    }
+    return QString("Undid %1 of %2").arg(done).arg(ops.size());
+}
+
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
@@ -1011,6 +1103,9 @@ public:
         for (auto &e : m_entries)
             if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
         m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_anchor = m_selected;
+        m_selection.clear();
+        if (m_selected >= 0) m_selection.insert(m_selected);
         if (resetScroll) m_offset = 0;
         if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
         m_watcher->addPath(path);
@@ -1071,6 +1166,9 @@ public:
         m_filterQuery.clear();
         if (m_colorBucket >= 0) { applyFilters(); return; }
         m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_anchor = m_selected;
+        m_selection.clear();
+        if (m_selected >= 0) m_selection.insert(m_selected);
         m_offset = 0;
         updateScroll(); update();
         emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
@@ -1150,6 +1248,9 @@ public:
                             .arg(what).arg(m_entries.size()).arg(m_baseEntries.size()));
         }
         m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_anchor = m_selected;
+        m_selection.clear();
+        if (m_selected >= 0) m_selection.insert(m_selected);
         m_offset = 0;
         updateScroll(); update(); requestVisibleThumbs();
     }
@@ -1265,7 +1366,7 @@ protected:
                 p.setBrush(QColor(128, 128, 128, 40));
                 p.drawRoundedRect(r, 4, 4);
             }
-            QColor fg = (i == m_selected) ? palette().highlightedText().color() : palette().text().color();
+            QColor fg = (m_selection.contains(i)) ? palette().highlightedText().color() : palette().text().color();
             if (m_grid) {
                 QRect box = r;
                 if (!e.thumb.isNull() && e.isDir) {
@@ -1340,8 +1441,19 @@ protected:
                     p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta);
                 }
-                if (i == m_selected) {
-                    p.setPen(QPen(palette().highlight().color(), 3));
+                if (m_selection.contains(i) || i == m_selected) {
+                    p.setPen(QPen(palette().highlight().color(), i == m_selected ? 3 : 2));
+                    if (m_selection.size() > 1) {
+                        p.setBrush(QColor(palette().highlight().color().red(),
+                                          palette().highlight().color().green(),
+                                          palette().highlight().color().blue(), 60));
+                        p.drawRect(r.adjusted(1, 1, -1, -1));
+                        p.setBrush(Qt::NoBrush);
+                    }
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRect(r.adjusted(1, 1, -1, -1));
+                } else if (i == m_dropTarget) {
+                    p.setPen(QPen(QColor(80, 220, 120), 3));
                     p.setBrush(Qt::NoBrush);
                     p.drawRect(r.adjusted(1, 1, -1, -1));
                 } else if (i == m_hover) {
@@ -1517,8 +1629,33 @@ protected:
         else if (r.bottom() > height()) m_scroll->setValue(m_offset + r.bottom() - height() + 8);
     }
 
+    QPixmap dragPixmap() {
+        QVector<int> idx(m_selection.begin(), m_selection.end());
+        std::sort(idx.begin(), idx.end());
+        int n = qMin(int(idx.size()), 9);
+        int colsN = n <= 1 ? 1 : n <= 4 ? 2 : 3;
+        int rows = (n + colsN - 1) / colsN;
+        QPixmap pm(colsN * 62, rows * 50 + (idx.size() > 9 ? 16 : 0));
+        pm.fill(Qt::transparent);
+        QPainter p(&pm);
+        for (int k = 0; k < n; ++k) {
+            const Entry &e = m_entries[idx[k]];
+            QRect r((k % colsN) * 62 + 1, (k / colsN) * 50 + 1, 60, 48);
+            if (!e.thumb.isNull()) p.drawPixmap(r, e.thumb);
+            else { p.setBrush(QColor(120, 125, 135, 200)); p.drawRect(r); }
+            p.setPen(QColor(255, 255, 255, 200)); p.setBrush(Qt::NoBrush);
+            p.drawRect(r);
+        }
+        if (idx.size() > 9) {
+            p.setPen(Qt::white);
+            p.drawText(QRect(0, rows * 50, pm.width(), 16), Qt::AlignCenter,
+                       QString("+ %1 more").arg(idx.size() - 9));
+        }
+        return pm;
+    }
     // ---- input
     void mouseMoveEvent(QMouseEvent *ev) override {
+        if (anyDragging()) return;
         int i = indexAt(ev->pos());
         if (i != m_hover) {
             m_hover = i;
@@ -1538,14 +1675,28 @@ protected:
             }
         }
         if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
-            (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging) {
+            (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging &&
+            m_selection.contains(indexAt(m_pressPos))) {
             m_dragging = true;
+            anyDragging() = true;
+            m_preview->closePreview();
+            m_hoverTimer.stop();
+            QStringList paths = selectedPaths();
             auto *mime = new QMimeData;
-            mime->setUrls({QUrl::fromLocalFile(m_entries[m_selected].path)});
+            QList<QUrl> urls;
+            for (const QString &p : paths) urls << QUrl::fromLocalFile(p);
+            mime->setUrls(urls);
             auto *drag = new QDrag(this);
             drag->setMimeData(mime);
-            drag->exec(Qt::CopyAction | Qt::MoveAction);
+            drag->setPixmap(dragPixmap());
+            drag->setHotSpot(QPoint(30, 24));
+            // Move is the default; Ctrl at release copies; Esc cancels
+            // (Qt handles Esc) and the selection stays as it was.
+            drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::MoveAction);
             m_dragging = false;
+            anyDragging() = false;
+            m_dropTarget = -1;
+            update();
         }
     }
     void mousePressEvent(QMouseEvent *ev) override {
@@ -1554,8 +1705,32 @@ protected:
         int i = indexAt(ev->pos());
         if (ev->button() == Qt::BackButton) { goBack(); return; }
         if (ev->button() == Qt::ForwardButton) { goForward(); return; }
-        if (i >= 0) { m_selected = i; update(); }
-        if (ev->button() == Qt::RightButton && i >= 0) contextMenu(ev->globalPosition().toPoint());
+        if (i >= 0 && ev->button() == Qt::LeftButton) {
+            if (ev->modifiers() & Qt::ShiftModifier) {
+                int from = m_anchor >= 0 ? m_anchor : i;
+                m_selection.clear();
+                for (int k = qMin(from, i); k <= qMax(from, i); ++k) m_selection.insert(k);
+                m_selected = i;
+            } else if (ev->modifiers() & Qt::ControlModifier) {
+                if (m_selection.contains(i)) m_selection.remove(i);
+                else m_selection.insert(i);
+                m_selected = i; m_anchor = i;
+            } else if (!m_selection.contains(i)) {
+                setSingleSelection(i);
+            } else {
+                m_selected = i; // keep group for dragging; collapse on release w/o drag
+                m_anchor = i;
+            }
+            update();
+        } else if (i >= 0 && ev->button() == Qt::RightButton) {
+            if (!m_selection.contains(i)) setSingleSelection(i);
+            else m_selected = i;
+            update();
+            contextMenu(ev->globalPosition().toPoint());
+        } else if (i < 0 && ev->button() == Qt::LeftButton &&
+                   !(ev->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
+            m_selection.clear(); update();
+        }
     }
     void mouseDoubleClickEvent(QMouseEvent *ev) override {
         int i = indexAt(ev->pos());
@@ -1600,6 +1775,12 @@ protected:
         auto moveSel = [&](int d) {
             if (m_entries.isEmpty()) return;
             m_selected = qBound(0, m_selected + d, int(m_entries.size()) - 1);
+            if (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) {
+                int from = m_anchor >= 0 ? m_anchor : m_selected;
+                m_selection.clear();
+                for (int k = qMin(from, m_selected); k <= qMax(from, m_selected); ++k)
+                    m_selection.insert(k);
+            } else setSingleSelection(m_selected);
             ensureVisible(m_selected);
             update();
             requestVisibleThumbs();
@@ -1633,6 +1814,13 @@ protected:
         case Qt::Key_Delete:
             if (ev->modifiers() & Qt::ShiftModifier) deleteSelected();
             else trashSelected();
+            break;
+        case Qt::Key_A:
+            if (ev->modifiers() & Qt::ControlModifier) {
+                m_selection.clear();
+                for (int i = 0; i < m_entries.size(); ++i) m_selection.insert(i);
+                update();
+            } else typeAhead(ev->text());
             break;
         case Qt::Key_C:
             if (ev->modifiers() & Qt::ControlModifier) copySelected(false);
@@ -1701,65 +1889,78 @@ protected:
         else emit status("Rename failed");
     }
     void trashSelected() {
-        if (m_selected < 0) return;
-        if (QFile::moveToTrash(m_entries[m_selected].path)) { invalidateIndex(); refresh(); }
-        else emit status("Trash failed");
+        QStringList paths = selectedPaths();
+        int done = 0;
+        for (const QString &p : paths) if (QFile::moveToTrash(p)) ++done;
+        if (done) { invalidateIndex(); refresh(); }
+        emit status(QString("Trashed %1 of %2").arg(done).arg(paths.size()));
     }
     void deleteSelected() {
-        if (m_selected < 0) return;
-        Entry e = m_entries[m_selected];
+        QStringList paths = selectedPaths();
+        if (paths.isEmpty()) return;
         if (QMessageBox::question(this, "Delete permanently?",
-                "Permanently delete " + e.name + "?") != QMessageBox::Yes) return;
-        bool ok = (e.isDir && !QFileInfo(e.path).isSymLink())
-                      ? QDir(e.path).removeRecursively() : QFile::remove(e.path);
-        if (ok) { invalidateIndex(); refresh(); }
+                QString("Permanently delete %1 item(s)?").arg(paths.size()))
+                != QMessageBox::Yes) return;
+        int done = 0;
+        for (const QString &p : paths) if (removePath(p)) ++done;
+        if (done) { invalidateIndex(); refresh(); }
+        emit status(QString("Deleted %1 of %2").arg(done).arg(paths.size()));
     }
     static QStringList &clipPaths() { static QStringList p; return p; }
     static bool &clipCut() { static bool c = false; return c; }
     void copySelected(bool cut) {
-        if (m_selected < 0) return;
-        clipPaths() = {m_entries[m_selected].path};
+        QStringList paths = selectedPaths();
+        if (paths.isEmpty()) return;
+        clipPaths() = paths;
         clipCut() = cut;
         auto *mime = new QMimeData;
-        mime->setUrls({QUrl::fromLocalFile(m_entries[m_selected].path)});
+        QList<QUrl> urls;
+        for (const QString &p : paths) urls << QUrl::fromLocalFile(p);
+        mime->setUrls(urls);
         QGuiApplication::clipboard()->setMimeData(mime);
-        emit status(cut ? "Cut " + m_entries[m_selected].name : "Copied " + m_entries[m_selected].name);
+        emit status(QString(cut ? "Cut %1 item(s)" : "Copied %1 item(s)").arg(paths.size()));
     }
-    static bool copyRecursive(const QString &src, const QString &dst) {
-        QFileInfo fi(src);
-        if (fi.isSymLink()) return QFile::link(fi.symLinkTarget(), dst);
-        if (fi.isDir()) {
-            QDir().mkpath(dst);
-            for (const QFileInfo &child : QDir(src).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
-                if (!copyRecursive(child.filePath(), dst + "/" + child.fileName())) return false;
-            return true;
-        }
-        return QFile::copy(src, dst);
-    }
-    void pastePaths(const QStringList &paths, bool move) {
-        int done = 0, skipped = 0;
-        for (const QString &src : paths) {
-            QString dst = m_dir + "/" + QFileInfo(src).fileName();
-            if (QFile::exists(dst)) { ++skipped; continue; }
-            bool ok = move ? (QFile::rename(src, dst) || (copyRecursive(src, dst) &&
-                        ((QFileInfo(src).isDir() && !QFileInfo(src).isSymLink()) ? QDir(src).removeRecursively() : QFile::remove(src))))
-                           : copyRecursive(src, dst);
-            if (ok) ++done; else ++skipped;
-        }
+    void pastePaths(const QStringList &paths, bool move, const QString &destDir = QString()) {
+        QVector<UndoOp> undo;
+        auto r = transferPaths(paths, destDir.isEmpty() ? m_dir : destDir, !move, &undo);
+        if (!undo.isEmpty()) undoStack().push_back(undo);
         invalidateIndex();
         refresh();
-        emit status(QString("Pasted %1, skipped %2 (existing/failed)").arg(done).arg(skipped));
+        emit status(QString("%1 %2, skipped %3 (exists/failed) - Ctrl+Z undoes")
+                        .arg(move ? "Moved" : "Copied").arg(r.first).arg(r.second));
     }
     void pasteHere() {
         if (!clipPaths().isEmpty()) { pastePaths(clipPaths(), clipCut()); if (clipCut()) clipPaths().clear(); }
     }
     void dragEnterEvent(QDragEnterEvent *ev) override {
-        if (ev->mimeData()->hasUrls()) ev->acceptProposedAction();
+        if (ev->mimeData()->hasUrls()) {
+            ev->setDropAction(ev->modifiers() & Qt::ControlModifier
+                                  ? Qt::CopyAction : Qt::MoveAction);
+            ev->accept();
+        }
     }
+    void dragMoveEvent(QDragMoveEvent *ev) override {
+        if (!ev->mimeData()->hasUrls()) return;
+        ev->setDropAction(ev->modifiers() & Qt::ControlModifier
+                              ? Qt::CopyAction : Qt::MoveAction);
+        ev->accept();
+        int i = indexAt(ev->position().toPoint());
+        int target = (i >= 0 && m_entries[i].isDir) ? i : -1;
+        if (target != m_dropTarget) { m_dropTarget = target; update(); }
+    }
+    void dragLeaveEvent(QDragLeaveEvent *) override { m_dropTarget = -1; update(); }
     void dropEvent(QDropEvent *ev) override {
         QStringList paths;
         for (const QUrl &u : ev->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
-        if (!paths.isEmpty()) pastePaths(paths, ev->modifiers() & Qt::ShiftModifier);
+        bool copy = ev->modifiers() & Qt::ControlModifier;
+        QString dest = m_dir;
+        int i = indexAt(ev->position().toPoint());
+        if (i >= 0 && m_entries[i].isDir && !paths.contains(m_entries[i].path))
+            dest = m_entries[i].path;
+        m_dropTarget = -1;
+        if (!paths.isEmpty()) pastePaths(paths, !copy, dest);
+        ev->setDropAction(copy ? Qt::CopyAction : Qt::MoveAction);
+        ev->accept();
     }
 
 private:
@@ -1778,7 +1979,23 @@ private:
     QThreadPool m_countPool;
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
-    int m_offset = 0, m_selected = -1, m_hover = -1;
+    int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
+    QSet<int> m_selection;
+    int m_dropTarget = -1;
+    static bool &anyDragging() { static bool d = false; return d; }
+    QStringList selectedPaths() const {
+        QStringList out;
+        QVector<int> idx(m_selection.begin(), m_selection.end());
+        std::sort(idx.begin(), idx.end());
+        for (int i : idx) if (i >= 0 && i < m_entries.size()) out << m_entries[i].path;
+        if (out.isEmpty() && m_selected >= 0) out << m_entries[m_selected].path;
+        return out;
+    }
+    void setSingleSelection(int i) {
+        m_selected = i; m_anchor = i;
+        m_selection.clear();
+        if (i >= 0) m_selection.insert(i);
+    }
     bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
     bool m_showSize = true, m_hideExt = false;
     bool m_cats[5] = {true, true, true, true, true};
@@ -2365,6 +2582,11 @@ protected:
 private:
     void buildMenus() {
         QMenu *file = menuBar()->addMenu("&File");
+        QMenu *edit = menuBar()->addMenu("&Edit");
+        edit->addAction("Undo Move/Copy", QKeySequence("Ctrl+Z"), this, [this] {
+            statusBar()->showMessage(undoLastTransfer());
+            forEachView([](FileView *fv) { fv->refresh(); });
+        });
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
         file->addAction("New Folder", QKeySequence("Ctrl+Shift+N"), this, [this] {
             bool ok = false;
@@ -2489,6 +2711,52 @@ int main(int argc, char **argv) {
     for (int i = 1; i < args.size(); ++i)
         if (!args[i].startsWith('-') && QFileInfo(args[i]).isDir()) startDir = QDir::cleanPath(args[i]);
 
+    if (args.contains("--test-transfer")) {
+        // Self-test of the safe transfer engine in a temp sandbox.
+        QTemporaryDir tmp;
+        QString a = tmp.path() + "/a", b = tmp.path() + "/b";
+        QDir().mkpath(a + "/sub"); QDir().mkpath(b);
+        auto write = [](const QString &p, const QByteArray &d) {
+            QFile f(p); f.open(QIODevice::WriteOnly); f.write(d);
+        };
+        write(a + "/one.txt", "hello");
+        write(a + "/sub/two.txt", "world!");
+        QFile::link(a + "/one.txt", a + "/link.txt");
+        int fails = 0;
+        auto check = [&](bool cond, const char *what) {
+            printf("%s %s\n", cond ? "PASS" : "FAIL", what);
+            if (!cond) ++fails;
+        };
+        QVector<UndoOp> undo;
+        auto r1 = transferPaths({a + "/one.txt"}, b, false, &undo);
+        check(r1.first == 1 && QFile::exists(b + "/one.txt") && !QFile::exists(a + "/one.txt"), "move file");
+        undoStack().push_back(undo);
+        undoLastTransfer();
+        check(QFile::exists(a + "/one.txt") && !QFile::exists(b + "/one.txt"), "undo move");
+        write(b + "/one.txt", "existing");
+        auto r2 = transferPaths({a + "/one.txt"}, b, false);
+        check(r2.first == 0 && QFile::exists(a + "/one.txt"), "collision never overwrites, source intact");
+        QFile::remove(b + "/one.txt");
+        auto r3 = transferPaths({a}, a + "/sub", false);
+        check(r3.first == 0 && QFile::exists(a + "/sub/two.txt"), "move folder into itself refused");
+        QVector<UndoOp> undo2;
+        auto r4 = transferPaths({a + "/sub"}, b, true, &undo2);
+        check(r4.first == 1 && QFile::exists(b + "/sub/two.txt") && QFile::exists(a + "/sub/two.txt"), "copy folder recursive");
+        undoStack().push_back(undo2);
+        undoLastTransfer();
+        check(!QFile::exists(b + "/sub") && QFile::exists(a + "/sub/two.txt"), "undo copy removes copy only");
+        auto r5 = transferPaths({a + "/link.txt"}, b, false, nullptr, true);
+        check(r5.first == 1 && QFileInfo(b + "/link.txt").isSymLink() && QFile::exists(a + "/one.txt"),
+              "symlink moved as link (copy path), target untouched");
+        auto r6 = transferPaths({a + "/sub"}, b, false, nullptr, true);
+        check(r6.first == 1 && QFile::exists(b + "/sub/two.txt") && !QFile::exists(a + "/sub"),
+              "forced copy-path move (cross-device sim)");
+        check(QDir(b).entryList({".photon-partial-*"}, QDir::Hidden).isEmpty(), "no partials left behind");
+        auto r7 = transferPaths({a + "/one.txt"}, a, false);
+        check(r7.first == 0 && QFile::exists(a + "/one.txt"), "move onto itself is a no-op");
+        printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
+        return fails ? 1 : 0;
+    }
     if (args.contains("--bench-search")) {
         int i = args.indexOf("--bench-search");
         QString root = args.value(i + 1), query = args.value(i + 2, "apple");
