@@ -2437,6 +2437,7 @@ protected:
     }
     void dragEnterEvent(QDragEnterEvent *ev) override {
         if (ev->mimeData()->hasUrls()) {
+            m_dragScroll.start(16);
             ev->setDropAction(ev->modifiers() & Qt::ControlModifier
                                   ? Qt::CopyAction : Qt::MoveAction);
             ev->accept();
