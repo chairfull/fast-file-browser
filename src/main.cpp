@@ -3450,8 +3450,13 @@ public:
             menu.exec(tw->tabBar()->mapToGlobal(pos));
         });
         connect(tw, &QTabWidget::tabCloseRequested, this, [this, tw](int i) {
-            if (tw->count() > 1) { QWidget *w = tw->widget(i); tw->removeTab(i); delete w; }
-            else if (tw == m_tabs2) m_tabs2->hide();
+            QWidget *w = tw->widget(i);
+            tw->removeTab(i);
+            delete w;
+            if (tw->count() == 0) {
+                if (tw == m_tabs2) m_tabs2->hide();
+                else addTab(QDir::homePath()); // last tab closes to a fresh Home tab
+            }
         });
         connect(tw, &QTabWidget::currentChanged, this, [this, tw] {
             if (tw->currentWidget()) {
@@ -3650,8 +3655,15 @@ private:
         });
         file->addAction("Close Tab", QKeySequence("Ctrl+W"), this, [this] {
             QTabWidget *tw = m_activeTabs;
-            if (tw->count() > 1) { int i = tw->currentIndex(); QWidget *w = tw->widget(i); tw->removeTab(i); delete w; }
-            else if (tw == m_tabs2) m_tabs2->hide();
+            if (tw->count() == 0) return;
+            int i = tw->currentIndex();
+            QWidget *w = tw->widget(i);
+            tw->removeTab(i);
+            delete w;
+            if (tw->count() == 0) {
+                if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
+                else addTab(QDir::homePath());
+            }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
         QMenu *debug = edit->addMenu("Debug");
