@@ -17,7 +17,7 @@ keep Dolphin installed, and test on copies of anything precious — see
 ## Build & run (Kubuntu/Ubuntu)
 
 ```sh
-sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
+sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils
 ./build.sh
 ./build/photon            # opens at Home with the Places sidebar
 ./build/photon ~/some/folder   # or start in a specific folder

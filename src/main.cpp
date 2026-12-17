@@ -52,6 +52,7 @@
 #include <QLibrary>
 #include <QActionGroup>
 #include <QDirIterator>
+#include <QTemporaryDir>
 #include <QPushButton>
 #include <QGridLayout>
 #include <clocale>
@@ -73,7 +74,7 @@ static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 
-enum class Kind { Dir, Image, Video, Text, Audio, Other };
+enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Other };
 static Kind kindOf(const QString &name, bool isDir) {
     if (isDir) return Kind::Dir;
     static const QStringList img = {"jpg","jpeg","png","gif","webp","bmp","avif","jxl","tif","tiff","svg","heic","heif"};
@@ -87,6 +88,7 @@ static Kind kindOf(const QString &name, bool isDir) {
     if (txt.contains(ext)) return Kind::Text;
     static const QStringList aud = {"mp3","flac","ogg","oga","wav","m4a","opus","aac","wma","aiff","mid","midi"};
     if (aud.contains(ext)) return Kind::Audio;
+    if (ext == "pdf") return Kind::Pdf;
     return Kind::Other;
 }
 static QString humanSize(qint64 n) {
@@ -160,12 +162,34 @@ struct PreviewPack {
 };
 
 // ------------------------------------------------------------- thumb worker
-static QImage makeImageThumb(const QString &path) {
+static QImage decodeImage(const QString &path, int maxDim) {
     QImageReader r(path);
     r.setAutoTransform(true);
     QSize s = r.size();
-    if (s.isValid()) r.setScaledSize(s.scaled(168, 168, Qt::KeepAspectRatio));
-    return r.read();
+    if (s.isValid()) r.setScaledSize(s.scaled(maxDim, maxDim, Qt::KeepAspectRatio));
+    QImage img = r.read();
+    if (!img.isNull()) return img;
+    // Qt image-format plugins for webp/avif/heic/jxl are often not installed;
+    // ffmpeg (already a dependency) decodes all of them.
+    QProcess proc;
+    QString scale = QString("scale='min(%1,iw)':-2").arg(maxDim);
+    proc.start("ffmpeg", {"-v", "quiet", "-i", path, "-frames:v", "1",
+                          "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
+    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
+    return QImage::fromData(proc.readAllStandardOutput());
+}
+static QImage makeImageThumb(const QString &path) { return decodeImage(path, 168); }
+static QImage makePdfThumb(const QString &path, int width = 168) {
+    // First page via pdftoppm (poppler-utils, usually present with KDE).
+    int dpi = qMax(10, width * 72 / 612);
+    QTemporaryDir tmp;
+    if (!tmp.isValid()) return {};
+    QString prefix = tmp.path() + "/page";
+    QProcess proc;
+    proc.start("pdftoppm", {"-png", "-f", "1", "-l", "1", "-r", QString::number(dpi),
+                            "-singlefile", path, prefix});
+    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
+    return QImage(prefix + ".png");
 }
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
     QProcess p;
@@ -320,7 +344,7 @@ static int filterScore(const QString &name, const QString &path, bool isDir,
         if (tok.startsWith("type:")) {
             QString t = tok.mid(5);
             bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
-                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "audio" && kind == Kind::Audio) || (t == "file" && !isDir);
+                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "audio" && kind == Kind::Audio) || (t == "pdf" && kind == Kind::Pdf) || (t == "file" && !isDir);
             if (!ok) return 0;
             total += 100;
         } else if (tok.startsWith("ext:")) {
@@ -466,14 +490,10 @@ public:
             placeAt(cursor);
         });
         watcher->setFuture(QtConcurrent::run([p, cap] {
-            QImageReader r(p);
-            r.setAutoTransform(true);
-            QSize s = r.size();
-            if (s.isValid()) r.setScaledSize(s.scaled(cap, Qt::KeepAspectRatio));
-            return r.read();
+            return decodeImage(p, qMax(cap.width(), cap.height()));
         }));
     }
-    void showGenerated(const QString &path, const QPoint &cursor, bool isFolder) {
+    void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
@@ -499,9 +519,10 @@ public:
             setFixedSize(img.size());
             placeAt(cursor);
         });
-        watcher->setFuture(QtConcurrent::run([p, cap, isFolder] {
-            return isFolder ? makeFolderThumb(p, 3, QSize(cap.width(), cap.width() * 3 / 4))
-                            : makeTextThumb(p, QSize(cap.width(), cap.height()));
+        watcher->setFuture(QtConcurrent::run([p, cap, mode] {
+            return mode == 1 ? makeFolderThumb(p, 3, QSize(cap.width(), cap.width() * 3 / 4))
+                 : mode == 2 ? makePdfThumb(p, cap.width())
+                             : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
     }
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
@@ -1350,11 +1371,11 @@ protected:
             p.setBrush(QColor(250, 210, 110));
             p.drawRoundedRect(QRect(b.x(), b.y() - 8, b.width() / 2, 14), 4, 4);
         } else {
-            p.setBrush(QColor(150, 155, 165, 90));
+            p.setBrush(e.kind == Kind::Pdf ? QColor(200, 60, 50, 200) : QColor(150, 155, 165, 90));
             QRect b = box.adjusted(box.width() / 4, 4, -box.width() / 4, -22);
             p.drawRoundedRect(b, 4, 4);
             QString ext = QFileInfo(e.name).suffix().toUpper().left(5);
-            p.setPen(palette().text().color());
+            p.setPen(e.kind == Kind::Pdf ? Qt::white : palette().text().color());
             QFont f = p.font(); f.setPointSize(8); p.setFont(f);
             p.drawText(b, Qt::AlignCenter, ext);
         }
@@ -1362,7 +1383,6 @@ protected:
 
     // ---- thumbnails: visible only, cancellable by generation
     void requestVisibleThumbs() {
-        if (m_searchMode) return; // search results: no sidecar writes across dirs (v1)
         quint64 gen = m_generation;
         PreviewPack packCopy = m_pack; // index snapshot for workers
         QVector<int> order;
@@ -1426,6 +1446,7 @@ protected:
                         : kind == Kind::Video ? makeVideoPoster(path)
                         : kind == Kind::Text ? makeTextThumb(path)
                         : kind == Kind::Audio ? makeAudioThumb(path)
+                        : kind == Kind::Pdf ? makePdfThumb(path)
                         : makeFolderThumb(path);
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
@@ -1454,9 +1475,10 @@ protected:
         m_preview->setAnchor(QRect(mapToGlobal(cell.topLeft()), cell.size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
-        else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), true);
-        else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), false);
+        else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
+        else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0);
         else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
+        else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
     }
     void stepHover(int delta) {
         int i = m_hover;
