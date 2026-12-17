@@ -24,6 +24,10 @@ public:
     double position() const { return m_pos; }
     double duration() const { return m_dur; }
     bool paused() const { return m_paused; }
+    void setTransform(bool flipH, bool flipV, int rot90, bool invert) {
+        m_flipH = flipH; m_flipV = flipV; m_rot = rot90; m_invert = invert;
+        update();
+    }
 signals:
     void positionChanged(double pos, double dur);
     void videoSizeChanged(int w, int h);
@@ -43,4 +47,6 @@ private:
     int m_vw = 0, m_vh = 0;
     QString m_currentPath;
     bool m_hwFallbackTried = false;
+    bool m_flipH = false, m_flipV = false, m_invert = false;
+    int m_rot = 0;
 };

@@ -53,6 +53,7 @@
 #include <QActionGroup>
 #include <QDirIterator>
 #include <QTemporaryDir>
+#include <cmath>
 #include <QCryptographicHash>
 #include <QScrollArea>
 #include <QComboBox>
@@ -77,6 +78,7 @@ static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
+static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Other };
 static Kind kindOf(const QString &name, bool isDir) {
@@ -448,6 +450,13 @@ public:
         lay->addWidget(m_mpv);
         lay->addWidget(m_bar);
         connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
+        m_info = new QLabel(this);
+        m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
+        m_info->setStyleSheet(
+            "color:rgba(255,255,255,230);padding:18px 10px 8px 30px;"
+            "background:qlineargradient(x1:0,y1:0,x2:1,y2:1,"
+            "stop:0 rgba(0,0,0,0),stop:0.55 rgba(0,0,0,110),stop:1 rgba(0,0,0,185));");
+        m_info->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
@@ -462,11 +471,82 @@ public:
             m_bar->update();
         });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
-            if (w > 0 && h > 0 && m_isVideo) resizeToFit(w, h);
+            m_vw = w; m_vh = h;
+            if (w > 0 && h > 0 && m_isVideo)
+                resizeToFit(m_rot % 2 ? h : w, m_rot % 2 ? w : h);
         });
         hide();
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+    // Q flip horizontal, W flip vertical, E rotate 90, I invert.
+    // Reset on every new preview; never preserved.
+    void toggleInfo() {
+        g_previewInfo = !g_previewInfo;
+        QSettings().setValue("previewInfo", g_previewInfo);
+        updateInfo();
+    }
+    void updateInfo() {
+        if (!m_info) return;
+        if (!g_previewInfo || m_path.isEmpty()) { m_info->hide(); return; }
+        QFileInfo fi(m_path);
+        QStringList lines;
+        lines << fi.fileName();
+        if (!fi.isDir()) lines << humanSize(fi.size());
+        if (m_vw > 0 && m_vh > 0) lines << QString("%1×%2").arg(m_vw).arg(m_vh);
+        else if (!m_basePixmap.isNull())
+            lines << QString("%1×%2").arg(m_basePixmap.width()).arg(m_basePixmap.height());
+        if (m_isVideo && m_mpv->duration() > 0) {
+            int t = int(m_mpv->duration());
+            lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
+                         .arg(t % 60, 2, 10, QChar('0'));
+        }
+        lines << fi.lastModified().toString("yyyy-MM-dd hh:mm");
+        lines << fi.absolutePath();
+        m_info->setText(lines.join("\n"));
+        m_info->adjustSize();
+        positionInfo();
+        m_info->show();
+        m_info->raise();
+    }
+    void positionInfo() {
+        if (!m_info) return;
+        QSize s = m_info->sizeHint();
+        m_info->setGeometry(width() - s.width(), height() - s.height(),
+                            s.width(), s.height());
+    }
+    void resetTransform() {
+        m_flipH = m_flipV = m_invert = false; m_rot = 0;
+        m_mpv->setTransform(false, false, 0, false);
+    }
+    void transformPreview(int key) {
+        if (key == Qt::Key_Q) m_flipH = !m_flipH;
+        else if (key == Qt::Key_W) m_flipV = !m_flipV;
+        else if (key == Qt::Key_E) m_rot = (m_rot + 1) % 4;
+        else if (key == Qt::Key_I) m_invert = !m_invert;
+        else return;
+        if (m_isVideo && m_mpv->isVisible()) {
+            m_mpv->setTransform(m_flipH, m_flipV, m_rot, m_invert);
+            if (key == Qt::Key_E && m_vw > 0)
+                resizeToFit(m_rot % 2 ? m_vh : m_vw, m_rot % 2 ? m_vw : m_vh);
+        } else if (!m_basePixmap.isNull()) {
+            applyImageTransform();
+        }
+    }
+    void applyImageTransform() {
+        QImage img = m_basePixmap.toImage();
+        if (m_invert) img.invertPixels();
+        QPixmap pm = QPixmap::fromImage(img);
+        QTransform t;
+        t.rotate(m_rot * 90);
+        t.scale(m_flipH ? -1 : 1, m_flipV ? -1 : 1);
+        pm = pm.transformed(t, Qt::SmoothTransformation);
+        QSize cap = capSize();
+        pm = pm.scaled(fitSize(pm.size(), cap), Qt::IgnoreAspectRatio,
+                       Qt::SmoothTransformation);
+        m_image->setPixmap(pm);
+        setFixedSize(pm.size());
+        placeAt(m_anchorCursor);
+    }
     // Preview is locked inside the Photon window, never outside it.
     QRect bounds() const {
         if (m_anchor.isValid() && m_anchor.width() > 100) return m_anchor;
@@ -485,6 +565,7 @@ public:
     }
     void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        resetTransform(); m_basePixmap = QPixmap();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QSize cap = capSize();
         m_image->setPixmap(QPixmap()); // never show the previous file's preview
@@ -504,8 +585,9 @@ public:
             QImage img = watcher->result();
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
-            QPixmap pm = QPixmap::fromImage(img).scaled(fitSize(img.size(), cap),
-                                                        Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            m_basePixmap = QPixmap::fromImage(img);
+            QPixmap pm = m_basePixmap.scaled(fitSize(img.size(), cap),
+                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             setFixedSize(pm.size());
             placeAt(cursor);
@@ -516,6 +598,7 @@ public:
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        resetTransform(); m_basePixmap = QPixmap();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QSize cap = capSize();
         if (!g_previewFill) cap.setWidth(qMin(760, cap.width()));
@@ -536,7 +619,8 @@ public:
                 placeAt(cursor);
                 return;
             }
-            m_image->setPixmap(QPixmap::fromImage(img));
+            m_basePixmap = QPixmap::fromImage(img);
+            m_image->setPixmap(m_basePixmap);
             setFixedSize(img.size());
             placeAt(cursor);
         });
@@ -564,6 +648,7 @@ public:
     }
     void showVideo(const QString &path, const QPoint &cursor) {
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
+        resetTransform();
         m_image->hide(); m_mpv->show(); m_bar->show();
         m_bar->label = m_name;
         resizeToFit(854, 480);
@@ -655,11 +740,16 @@ private:
         pos.setX(qBound(avail.left(), pos.x(), qMax(avail.left(), avail.right() - width())));
         pos.setY(qBound(avail.top(), pos.y(), qMax(avail.top(), avail.bottom() - height())));
         move(pos);
+        updateInfo();
     }
     QLabel *m_image;
+    QLabel *m_info = nullptr;
     MpvWidget *m_mpv;
     ProgressBar *m_bar;
     bool m_isVideo = false;
+    bool m_flipH = false, m_flipV = false, m_invert = false;
+    int m_rot = 0, m_vw = 0, m_vh = 0;
+    QPixmap m_basePixmap;
     QString m_path, m_name;
     QRect m_anchor;
     QPoint m_anchorCursor;
@@ -1132,6 +1222,24 @@ private:
     QVector<QComboBox *> m_combos;
 };
 
+// Visual similarity: 64-bit dHash (structure) + colour histogram distance.
+static quint64 dHash(const QImage &src) {
+    QImage g = src.scaled(9, 8, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                   .convertToFormat(QImage::Format_Grayscale8);
+    quint64 h = 0;
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            h = (h << 1) | (g.pixelColor(x, y).red() > g.pixelColor(x + 1, y).red() ? 1 : 0);
+    return h;
+}
+static float simDistance(quint64 a, const QVector<float> &ha,
+                         quint64 b, const QVector<float> &hb) {
+    int ham = __builtin_popcountll(a ^ b);
+    float l1 = 0;
+    for (int i = 0; i < 15; ++i) l1 += std::abs(ha[i] - hb[i]);
+    return 0.6f * (ham / 64.0f) + 0.4f * (l1 / 2.0f); // 0 identical .. 1 unrelated
+}
+
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
@@ -1154,6 +1262,12 @@ public:
         });
         m_pool.setMaxThreadCount(2);
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
+        m_pulseClock.start();
+        m_pulseTimer.setInterval(60);
+        connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
+            if (isVisible() && !m_selection.isEmpty()) update();
+        });
+        m_pulseTimer.start();
         m_hoverTimer.setSingleShot(true);
         m_hoverTimer.setInterval(350);
         connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
@@ -1179,7 +1293,23 @@ public:
     bool categoryVisible(int cat) const { return m_cats[cat]; }
     void setCategory(int cat, bool on) {
         m_cats[cat] = on;
+        if (!m_dir.isEmpty()) {
+            int mask = 0;
+            for (int i = 0; i < 5; ++i) if (m_cats[i]) mask |= (1 << i);
+            QSettings().setValue("folderCats/" + folderKey(m_dir), mask);
+        }
         if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
+    }
+    static QString folderKey(const QString &path) {
+        return QString::fromLatin1(QCryptographicHash::hash(
+            QDir::cleanPath(path).toUtf8(), QCryptographicHash::Sha1).toHex());
+    }
+    void loadFolderCats(const QString &path) {
+        int mask = QSettings().value("folderCats/" + folderKey(path), 31).toInt();
+        for (int i = 0; i < 5; ++i) m_cats[i] = mask & (1 << i);
+    }
+    int hiddenTotal() const {
+        int t = 0; for (int c : m_hiddenCounts) t += c; return t;
     }
     bool kindVisible(Kind k) const {
         switch (k) {
@@ -1219,6 +1349,8 @@ public:
     void refresh() { if (!m_searchMode) loadDir(m_dir, false); }
 
     void loadDir(const QString &path, bool resetScroll) {
+        loadFolderCats(path); // per-folder type hiding, default show all
+        for (int &c : m_hiddenCounts) c = 0;
         QElapsedTimer t; t.start();
         QDir d(path);
         QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
@@ -1232,7 +1364,12 @@ public:
             e.name = fi.fileName(); e.path = fi.filePath(); e.isDir = fi.isDir();
             e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
             e.kind = kindOf(e.name, e.isDir);
-            if (!kindVisible(e.kind)) continue;
+            if (!kindVisible(e.kind)) {
+                int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
+                        : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
+                m_hiddenCounts[cat]++;
+                continue;
+            }
             fresh.push_back(std::move(e));
         }
         sortEntries(fresh);
@@ -1268,7 +1405,7 @@ public:
         update();
         requestVisibleThumbs();
         emit pathChanged(m_dir);
-        emit status(QString("%1 items \u00b7 %2 previews cached in sidecar \u00b7 folder painted in %3 ms")
+        emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
                         .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
     }
 
@@ -1380,6 +1517,14 @@ public:
                 score = tokens.isEmpty() && m_colorBucket < 0 ? ts * 1000.0f : score + ts * 500.0f;
             }
             if (score < 0) continue;
+            if (m_simActive) {
+                if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+                if (!ensureColor(e) || e.thumb.isNull()) continue;
+                float dist = simDistance(m_simHash, m_simHist,
+                                         dHash(e.thumb.toImage()), e.colorHist);
+                if (dist > 0.45f && e.path != m_simRefPath) continue;
+                score = (1.0f - dist) * 1000.0f;
+            }
             if (m_colorBucket >= 0) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
                 if (!ensureColor(e)) continue; // no preview yet: colour unknown
@@ -1438,6 +1583,7 @@ signals:
     void pathChanged(const QString &path);
     void status(const QString &text);
     void openInNewTab(const QString &path);
+    void similarityChanged(const QString &path, const QPixmap &thumb);
 
 protected:
     // ---- layout helpers
@@ -1453,12 +1599,14 @@ protected:
         m_scroll->setSingleStep(m_grid ? 120 : 25);
         m_scroll->setValue(m_offset);
     }
+    int barHeight() const { return (!m_searchMode && hiddenTotal() > 0) ? 24 : 0; }
     QRect cellRect(int i) const {
+        int top = barHeight();
         if (m_grid) {
             int c = cols();
-            return QRect(2 + (i % c) * 152, 2 + (i / c) * 120 - m_offset, 150, 118);
+            return QRect(2 + (i % c) * 152, top + 2 + (i / c) * 120 - m_offset, 150, 118);
         }
-        return QRect(2, 2 + i * 25 - m_offset, width() - 18, 24);
+        return QRect(2, top + 2 + i * 25 - m_offset, width() - 18, 24);
     }
     int indexAt(const QPoint &pos) const {
         for (int i = 0; i < m_entries.size(); ++i) {
@@ -1571,14 +1719,16 @@ protected:
                     drawGeneric(p, box, e);
                 }
                 // Name + size overlaid on the preview itself (hover shows it clear).
-                QRect strip(r.x(), r.bottom() - 27, r.width(), 28);
+                QRect strip(r.x(), r.bottom() - 13, r.width(), 14);
                 QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
                 grad.setColorAt(0, QColor(0, 0, 0, 0));
-                grad.setColorAt(0.45, QColor(0, 0, 0, 150));
-                grad.setColorAt(1, QColor(0, 0, 0, 190));
+                grad.setColorAt(0.45, QColor(0, 0, 0, 85));
+                grad.setColorAt(1, QColor(0, 0, 0, 120));
                 p.fillRect(strip, grad);
                 QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
-                p.setPen(Qt::white);
+                bool sel = m_selection.contains(i);
+                p.setPen(sel ? palette().highlight().color()
+                             : QColor(255, 255, 255, 153)); // name at 0.6 alpha
                 QString meta;
                 if (e.isDir || m_showSize) { // folder count always shown
                     if (e.isDir)
@@ -1592,21 +1742,26 @@ protected:
                            Qt::AlignLeft | Qt::AlignVCenter,
                            p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6));
                 if (!meta.isEmpty()) {
-                    p.setPen(QColor(255, 255, 255, 190));
+                    p.setPen(sel ? palette().highlight().color()
+                                 : QColor(255, 255, 255, 115));
                     p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta);
                 }
                 if (m_selection.contains(i) || i == m_selected) {
-                    p.setPen(QPen(palette().highlight().color(), i == m_selected ? 3 : 2));
-                    if (m_selection.size() > 1) {
-                        p.setBrush(QColor(palette().highlight().color().red(),
-                                          palette().highlight().color().green(),
-                                          palette().highlight().color().blue(), 60));
-                        p.drawRect(r.adjusted(1, 1, -1, -1));
-                        p.setBrush(Qt::NoBrush);
-                    }
-                    p.setBrush(Qt::NoBrush);
+                    // Loud selection: saturation-boost overlay (cheap painter
+                    // composition, no shader) + pulsing border/glow.
+                    double phase = 0.5 + 0.5 * std::sin(m_pulseClock.elapsed() / 280.0);
+                    QColor hl = palette().highlight().color();
+                    p.save();
+                    p.setCompositionMode(QPainter::CompositionMode_Overlay);
+                    p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
+                                         int(90 + 70 * phase)));
+                    p.restore();
+                    p.setPen(QPen(hl, i == m_selected ? 3 : 2));
+                    p.setBrush(QColor(hl.red(), hl.green(), hl.blue(),
+                                      int(25 + 35 * phase)));
                     p.drawRect(r.adjusted(1, 1, -1, -1));
+                    p.setBrush(Qt::NoBrush);
                 } else if (i == m_dropTarget) {
                     p.setPen(QPen(QColor(80, 220, 120), 3));
                     p.setBrush(Qt::NoBrush);
@@ -1639,7 +1794,25 @@ protected:
         }
         if (m_entries.isEmpty()) {
             p.setPen(palette().text().color());
-            p.drawText(rect(), Qt::AlignCenter, m_searchMode ? "No results" : "Empty folder");
+            p.drawText(rect(), Qt::AlignCenter,
+                       m_searchMode ? "No results"
+                       : hiddenTotal() > 0 ? "Everything here is hidden by the type filter"
+                                           : "Empty folder");
+        }
+        if (barHeight() > 0) {
+            // Constant safety bar: never let hidden items be invisible knowledge.
+            p.fillRect(0, 0, width(), barHeight(), Qt::white);
+            p.setPen(QColor(30, 30, 30));
+            const char *names[5] = {"folders", "images", "videos", "audio", "files"};
+            QStringList parts;
+            for (int i = 0; i < 5; ++i)
+                if (m_hiddenCounts[i] > 0)
+                    parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
+            QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
+            p.drawText(QRect(8, 0, width() - 16, barHeight()),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       "⚠ Hidden by type filter: " + parts.join(", ") +
+                       "   —   click here to show everything");
         }
     }
     static QString elideMiddle(const QString &s, int max) {
@@ -1756,7 +1929,8 @@ protected:
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
         QRect cell = cellRect(m_hover);
-        m_preview->setAnchor(window()->frameGeometry());
+        // Client area only: preview must not cover the titlebar buttons.
+        m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
@@ -1857,6 +2031,13 @@ protected:
     void mousePressEvent(QMouseEvent *ev) override {
         setFocus();
         m_pressPos = ev->pos();
+        if (barHeight() > 0 && ev->pos().y() < barHeight() &&
+            ev->button() == Qt::LeftButton) {
+            for (int i = 0; i < 5; ++i) m_cats[i] = true;
+            QSettings().remove("folderCats/" + folderKey(m_dir));
+            loadDir(m_dir, false);
+            return;
+        }
         int i = indexAt(ev->pos());
         if (ev->button() == Qt::BackButton) { goBack(); return; }
         if (ev->button() == Qt::ForwardButton) { goForward(); return; }
@@ -1948,6 +2129,11 @@ protected:
             }
             if (ev->key() == Qt::Key_Right) { stepHover(1); return; }
             if (ev->key() == Qt::Key_Left) { stepHover(-1); return; }
+            if (ev->key() == Qt::Key_P) { m_preview->toggleInfo(); return; }
+            if (ev->key() == Qt::Key_Q || ev->key() == Qt::Key_W ||
+                ev->key() == Qt::Key_E || ev->key() == Qt::Key_I) {
+                m_preview->transformPreview(ev->key()); return;
+            }
         }
         switch (ev->key()) {
         case Qt::Key_Left: moveSel(-1); break;
@@ -2013,6 +2199,10 @@ protected:
         const Entry e = m_entries[m_selected];
         QMenu menu(this);
         menu.addAction("Open", this, [this] { openEntry(m_selected); });
+        if (e.kind == Kind::Image || e.kind == Kind::Video)
+            menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+        if (m_simActive)
+            menu.addAction("Clear Similarity Filter", this, [this] { clearSimilarity(); });
         if (e.isDir) menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
         menu.addSeparator();
         menu.addAction("Copy\tCtrl+C", this, [this] { copySelected(false); });
@@ -2023,11 +2213,10 @@ protected:
         menu.addAction("Move to Trash\tDel", this, [this] { trashSelected(); });
         menu.addAction("Copy Path", this, [e] { QGuiApplication::clipboard()->setText(e.path); });
         menu.addSeparator();
-        menu.addAction("Properties", this, [this, e] {
-            QMessageBox::information(this, e.name,
-                QString("Path: %1\nSize: %2\nModified: %3")
-                    .arg(e.path, e.isDir ? "—" : humanSize(e.size),
-                         QDateTime::fromSecsSinceEpoch(e.mtime).toString()));
+        menu.addAction("Properties\tP", this, [this] {
+            if (!g_previewInfo) m_preview->toggleInfo();
+            m_hover = m_selected;
+            showHover();
         });
         menu.exec(globalPos);
     }
@@ -2154,6 +2343,29 @@ private:
     QVector<Entry> m_baseEntries;
     QString m_filterQuery;
     int m_colorBucket = -1;
+    QString m_simRefPath;
+    quint64 m_simHash = 0;
+    QVector<float> m_simHist;
+    bool m_simActive = false;
+public:
+    void setSimilarityRef(const QString &path) {
+        QImage img = decodeImage(path, 168);
+        if (img.isNull()) img = makeVideoPoster(path);
+        if (img.isNull()) { emit status("No preview for similarity reference"); return; }
+        m_simRefPath = path;
+        m_simHash = dHash(img);
+        m_simHist = colorHistogram(img);
+        m_simActive = true;
+        emit similarityChanged(path, QPixmap::fromImage(img));
+        applyFilters();
+    }
+    void clearSimilarity() {
+        m_simActive = false; m_simRefPath.clear();
+        emit similarityChanged(QString(), QPixmap());
+        applyFilters();
+    }
+    bool similarityActive() const { return m_simActive; }
+private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
     QHash<QString, PreviewPack> m_packCache;
@@ -2184,9 +2396,11 @@ private:
     bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
     bool m_showSize = true, m_hideExt = false;
     bool m_cats[5] = {true, true, true, true, true};
+    int m_hiddenCounts[5] = {0, 0, 0, 0, 0};
     QPoint m_pressPos;
     QStringList m_back, m_forward;
-    QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce;
+    QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
+    QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
     QString m_typeBuffer;
     QFileSystemWatcher *m_watcher;
@@ -2445,6 +2659,7 @@ public:
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
+        g_previewInfo = settings.value("previewInfo", false).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
         m_showSize = settings.value("showSize", true).toBool();
@@ -2484,6 +2699,7 @@ public:
         m_filterEdit->setMaximumWidth(460);
         m_filterEdit->setClearButtonEnabled(true);
         m_filterEdit->installEventFilter(this);
+        m_filterEdit->setAcceptDrops(true);
         m_filterDebounce.setSingleShot(true);
         m_filterDebounce.setInterval(30);
         connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { m_filterDebounce.start(); });
@@ -2560,6 +2776,11 @@ public:
         // Always-visible bottom line: filter, search, colour.
         statusBar()->addPermanentWidget(m_filterEdit, 2);
         statusBar()->addPermanentWidget(m_searchEdit, 2);
+        m_simChip = new QPushButton(this);
+        m_simChip->setToolTip("Similarity filter active — click to clear");
+        m_simChip->hide();
+        connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
+        statusBar()->addPermanentWidget(m_simChip, 0);
         statusBar()->addPermanentWidget(m_colorBtn, 0);
         buildMenus();
         addTab(startDir);
@@ -2728,6 +2949,14 @@ public:
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
+        connect(v, &FileView::similarityChanged, this,
+                [this](const QString &p, const QPixmap &thumb) {
+            if (p.isEmpty()) { m_simChip->hide(); return; }
+            m_simChip->setIcon(QIcon(thumb.scaled(24, 18, Qt::KeepAspectRatio,
+                                                  Qt::SmoothTransformation)));
+            m_simChip->setText("Similar: " + QFileInfo(p).fileName() + "  ✕");
+            m_simChip->show();
+        });
         tw->setCurrentIndex(i);
         m_activeTabs = tw;
         v->navigate(dir, false);
@@ -2754,6 +2983,18 @@ private:
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override {
         if (handlePaneEvent(obj, ev)) return true;
+        if (obj == m_filterEdit && (ev->type() == QEvent::DragEnter ||
+                                    ev->type() == QEvent::Drop)) {
+            auto *de = static_cast<QDropEvent *>(ev);
+            if (de->mimeData()->hasUrls()) {
+                de->acceptProposedAction();
+                if (ev->type() == QEvent::Drop) {
+                    for (const QUrl &u : de->mimeData()->urls())
+                        if (u.isLocalFile()) { view()->setSimilarityRef(u.toLocalFile()); break; }
+                }
+                return true;
+            }
+        }
         if (obj == m_filterEdit && ev->type() == QEvent::KeyPress) {
             auto *k = static_cast<QKeyEvent *>(ev);
             if (k->key() == Qt::Key_Escape) {
@@ -2830,6 +3071,13 @@ private:
             g_previewFill = on;
             QSettings().setValue("previewFill", on);
         });
+        QAction *infoAct = viewMenu->addAction("Preview Information (P)");
+        infoAct->setCheckable(true);
+        infoAct->setChecked(g_previewInfo);
+        connect(infoAct, &QAction::toggled, this, [](bool on) {
+            g_previewInfo = on;
+            QSettings().setValue("previewInfo", on);
+        });
         viewMenu->addAction("Places Sidebar", QKeySequence("F9"), this, [this] {
             m_places->setVisible(!m_places->isVisible());
             if (m_places->isVisible()) m_places->refresh();
@@ -2887,6 +3135,7 @@ private:
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
+    QPushButton *m_simChip = nullptr;
     ColorPopup *m_colorPopup = nullptr;
     int m_colorBucket = -1;
     QString m_colorName;

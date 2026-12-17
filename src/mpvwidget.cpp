@@ -80,8 +80,17 @@ void MpvWidget::renderFrame() {
 
 void MpvWidget::paintEvent(QPaintEvent *) {
     QPainter p(this);
-    if (!m_frame.isNull() && m_frame.size() == size()) p.drawImage(0, 0, m_frame);
-    else p.fillRect(rect(), QColor(12, 12, 16));
+    p.fillRect(rect(), QColor(12, 12, 16));
+    if (m_frame.isNull()) return;
+    QImage img = m_frame;
+    if (m_invert) { img = img.copy(); img.invertPixels(); }
+    p.translate(width() / 2.0, height() / 2.0);
+    p.rotate(m_rot * 90);
+    p.scale(m_flipH ? -1 : 1, m_flipV ? -1 : 1);
+    // Frame is rendered at widget size; when rotated 90/270 the widget was
+    // resized swapped, so draw into the swapped rect.
+    QSize ds = (m_rot % 2) ? QSize(height(), width()) : size();
+    p.drawImage(QRect(-ds.width() / 2, -ds.height() / 2, ds.width(), ds.height()), img);
 }
 
 void MpvWidget::handleEvents() {
