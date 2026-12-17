@@ -87,7 +87,7 @@ static bool g_previewFill = true;   // View toggle: preview as big as fits the w
 static bool g_indexingEnabled = true; // View toggle: background embedding indexing
 static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
 
-enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Other };
+enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Other };
 static Kind kindOf(const QString &name, bool isDir) {
     if (isDir) return Kind::Dir;
     static const QStringList img = {"jpg","jpeg","png","gif","webp","bmp","avif","jxl","tif","tiff","svg","heic","heif"};
@@ -102,6 +102,8 @@ static Kind kindOf(const QString &name, bool isDir) {
     static const QStringList aud = {"mp3","flac","ogg","oga","wav","m4a","opus","aac","wma","aiff","mid","midi"};
     if (aud.contains(ext)) return Kind::Audio;
     if (ext == "pdf") return Kind::Pdf;
+    static const QStringList arc = {"zip","kra","tar","gz","xz","bz2","7z","rar","cbz","epub","docx","odt","jar"};
+    if (arc.contains(ext)) return Kind::Archive;
     return Kind::Other;
 }
 static QString humanSize(qint64 n) {
@@ -213,6 +215,7 @@ static QImage decodeImage(const QString &path, int maxDim) {
     return QImage::fromData(proc.readAllStandardOutput());
 }
 static QImage makeImageThumb(const QString &path) { return decodeImage(path, 168); }
+static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs);
 static QImage makePdfThumb(const QString &path, int width = 168) {
     // First page via pdftoppm (poppler-utils, usually present with KDE).
     int dpi = qMax(10, width * 72 / 612);
@@ -224,6 +227,45 @@ static QImage makePdfThumb(const QString &path, int width = 168) {
                             "-singlefile", path, prefix});
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage(prefix + ".png");
+}
+static QStringList archiveListing(const QString &path) {
+    QByteArray out = runCapture("unzip", {"-Z1", path}, 8000);
+    if (out.isEmpty())
+        out = runCapture("tar", {"-tf", path}, 8000);
+    if (out.isEmpty())
+        out = runCapture("python3", {"-c",
+            "import zipfile,sys;print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
+            path}, 8000);
+    return QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts);
+}
+static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)) {
+    // Krita .kra (and cbz/epub) are zips with a built-in preview image.
+    for (const QString &member : {"preview.png", "mergedimage.png", "cover.jpg", "cover.png"}) {
+        QByteArray data = runCapture("unzip", {"-p", path, member}, 8000);
+        QImage img = QImage::fromData(data);
+        if (!img.isNull())
+            return img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    QStringList names = archiveListing(path);
+    if (names.isEmpty()) return {};
+    QImage img(size, QImage::Format_RGB32);
+    img.fill(QColor(28, 26, 22));
+    QPainter p(&img);
+    QFont font("monospace");
+    font.setPixelSize(size.width() > 200 ? 13 : 7);
+    p.setFont(font);
+    p.setPen(QColor(240, 210, 150));
+    int lineH = size.width() > 200 ? 16 : 9;
+    int y = lineH;
+    p.drawText(4, y, QString("🗜 %1 files").arg(names.size()));
+    y += lineH;
+    p.setPen(QColor(210, 215, 220));
+    for (const QString &n : names) {
+        p.drawText(4, y, n.left(90));
+        y += lineH;
+        if (y > size.height()) break;
+    }
+    return img;
 }
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
     QProcess p;
@@ -774,6 +816,7 @@ public:
         watcher->setFuture(QtConcurrent::run([p, cap, mode] {
             return mode == 1 ? makeFolderThumb(p, 4, QSize(cap.width() / 2, cap.height() / 2))
                  : mode == 2 ? makePdfThumb(p, cap.width())
+                 : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
                              : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
     }
@@ -2382,6 +2425,7 @@ protected:
                         : kind == Kind::Text ? makeTextThumb(path)
                         : kind == Kind::Audio ? makeAudioThumb(path)
                         : kind == Kind::Pdf ? makePdfThumb(path)
+                        : kind == Kind::Archive ? makeArchiveThumb(path)
                         : makeFolderThumb(path);
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
@@ -2415,6 +2459,7 @@ protected:
         else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0);
         else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
+        else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
     }
     void refreshHoverAtCursor() {
         if (anyDragging()) return;
@@ -3378,9 +3423,48 @@ public:
         statusBar()->addPermanentWidget(m_embLabel, 0);
         buildMenus();
         qApp->installEventFilter(this);
-        addTab(startDir);
+        if (startDir == QDir::homePath() && !restoreSession())
+            addTab(startDir);
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
         statusBar()->showMessage("Photon ready");
+    }
+    bool restoreSession() {
+        QSettings settings("photon", "photon");
+        QStringList left = settings.value("session/left").toStringList();
+        QStringList right = settings.value("session/right").toStringList();
+        if (left.isEmpty()) return false;
+        for (const QString &d : left)
+            if (QFileInfo(d).isDir()) addTab(d, m_tabs);
+        if (m_tabs->count() == 0) return false;
+        m_tabs->setCurrentIndex(qBound(0, settings.value("session/leftIdx", 0).toInt(),
+                                       m_tabs->count() - 1));
+        for (const QString &d : right)
+            if (QFileInfo(d).isDir()) addTab(d, m_tabs2);
+        if (m_tabs2->count() > 0) {
+            m_tabs2->show();
+            m_tabs2->setCurrentIndex(qBound(0, settings.value("session/rightIdx", 0).toInt(),
+                                            m_tabs2->count() - 1));
+        }
+        m_activeTabs = m_tabs;
+        syncChrome();
+        return true;
+    }
+    void saveSession() {
+        QSettings settings("photon", "photon");
+        auto dirsOf = [](QTabWidget *tw) {
+            QStringList out;
+            for (int i = 0; i < tw->count(); ++i)
+                if (auto *v = static_cast<FileView *>(tw->widget(i))) out << v->dir();
+            return out;
+        };
+        settings.setValue("session/left", dirsOf(m_tabs));
+        settings.setValue("session/leftIdx", m_tabs->currentIndex());
+        settings.setValue("session/right", m_tabs2->isVisible() ? dirsOf(m_tabs2) : QStringList());
+        settings.setValue("session/rightIdx", m_tabs2->currentIndex());
+    }
+    void closeEvent(QCloseEvent *ev) override {
+        saveSession();
+        QMainWindow::closeEvent(ev);
     }
     FileView *view() {
         auto *v = static_cast<FileView *>(m_activeTabs->currentWidget());
