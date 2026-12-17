@@ -1286,7 +1286,7 @@ protected:
                 QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
                 p.setPen(Qt::white);
                 QString meta;
-                if (m_showSize) {
+                if (e.isDir || m_showSize) { // folder count always shown
                     if (e.isDir)
                         meta = e.dirCount < 0 ? "…"
                              : e.dirCount >= 100000 ? "100k+ files"
@@ -1324,9 +1324,9 @@ protected:
                 p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 170));
                 p.drawText(QRect(r.right() - 210, r.y(), 90, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
-                           !m_showSize ? "" : e.isDir
+                           e.isDir
                                ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(e.dirCount))
-                               : humanSize(e.size));
+                               : m_showSize ? humanSize(e.size) : "");
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd"));
@@ -2239,7 +2239,7 @@ private:
                 static_cast<FileView *>(m_tabs->widget(i))->setShowHidden(m_showHidden);
         });
         hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
-        auto *sizeAct = viewMenu->addAction("Show Size / Folder File Count", this, [this] {
+        auto *sizeAct = viewMenu->addAction("Show File Size (folder count always shown)", this, [this] {
             m_showSize = !m_showSize;
             QSettings("photon", "photon").setValue("showSize", m_showSize);
             for (int i = 0; i < m_tabs->count(); ++i)
@@ -2281,14 +2281,19 @@ private:
         // Quick sound toggle right in the menu bar (not a dropdown):
         // ON = preview audio loads and plays (music/SFX auditioning),
         // OFF = audio track never loaded, previews snappier.
-        auto *soundAct = menuBar()->addAction(g_soundEnabled ? "🔊 Sound" : "🔇 Muted");
-        soundAct->setCheckable(true);
-        soundAct->setChecked(g_soundEnabled);
-        connect(soundAct, &QAction::toggled, this, [soundAct](bool on) {
+        auto *soundBtn = new QPushButton(g_soundEnabled ? "🔊 Sound" : "🔇 Muted", this);
+        soundBtn->setCheckable(true);
+        soundBtn->setChecked(g_soundEnabled);
+        soundBtn->setFlat(true);
+        soundBtn->setFocusPolicy(Qt::NoFocus);
+        soundBtn->setToolTip("Preview audio: ON loads and plays it (music/SFX auditioning), "
+                             "OFF never loads the audio track (snappier previews)");
+        connect(soundBtn, &QPushButton::toggled, this, [soundBtn](bool on) {
             g_soundEnabled = on;
-            soundAct->setText(on ? "🔊 Sound" : "🔇 Muted");
+            soundBtn->setText(on ? "🔊 Sound" : "🔇 Muted");
             QSettings("photon", "photon").setValue("sound", on);
         });
+        menuBar()->setCornerWidget(soundBtn, Qt::TopRightCorner);
         QMenu *help = menuBar()->addMenu("&Help");
         help->addAction("About Photon", this, [this] {
             QMessageBox::about(this, "Photon",
