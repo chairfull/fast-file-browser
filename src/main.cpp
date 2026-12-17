@@ -2468,6 +2468,17 @@ public:
         applyFilters();
     }
     bool similarityActive() const { return m_simActive; }
+    void closePreviewIfAny() { m_hoverTimer.stop(); m_preview->closePreview(); }
+    void modifierReleased() {
+        QPoint pos = mapFromGlobal(QCursor::pos());
+        if (!rect().contains(pos)) return;
+        int i = indexAt(pos);
+        if (i >= 0 && m_entries[i].kind != Kind::Other) {
+            m_hover = i;
+            update();
+            showHover();
+        }
+    }
     bool previewKey(int key) {
         if (!m_preview->isVisible()) return false;
         if (key == Qt::Key_P) { m_preview->toggleInfo(); return true; }
@@ -3101,10 +3112,16 @@ private:
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override {
         if (handlePaneEvent(obj, ev)) return true;
-        if (ev->type() == QEvent::KeyPress && view() &&
-            !qobject_cast<QLineEdit *>(QApplication::focusWidget())) {
+        if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
+            view() && !qobject_cast<QLineEdit *>(QApplication::focusWidget())) {
             auto *k = static_cast<QKeyEvent *>(ev);
-            if (view()->previewKey(k->key())) return true;
+            if (k->key() == Qt::Key_Shift || k->key() == Qt::Key_Control) {
+                if (ev->type() == QEvent::KeyPress) view()->closePreviewIfAny();
+                else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
+                    view()->modifierReleased();
+            } else if (ev->type() == QEvent::KeyPress && view()->previewKey(k->key())) {
+                return true;
+            }
         }
         if (obj == m_filterEdit && (ev->type() == QEvent::DragEnter ||
                                     ev->type() == QEvent::Drop)) {
