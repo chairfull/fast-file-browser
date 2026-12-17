@@ -1757,6 +1757,10 @@ public:
             else tokens.push_back(t);
         }
         QVector<float> semEmb;
+        bool semExplicit = !semQuery.isEmpty();
+        if (!semExplicit && m_filterQuery.trimmed().size() >= 3 &&
+            tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
+            semQuery = m_filterQuery.trimmed(); // plain words search meaning too
         if (!semQuery.isEmpty()) semEmb = Embed::text(semQuery);
         for (Entry e : m_baseEntries) {
             float score = 1.0f;
@@ -1789,12 +1793,15 @@ public:
                     score = (1.0f - dist) * 1000.0f;
                 }
             }
-            if (!semEmb.isEmpty()) {
-                if (e.clipEmb.isEmpty()) continue;
+            if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
                 float cos = Embed::cosine(semEmb, e.clipEmb);
-                if (cos < 0.12f) continue;
-                score = cos * 1000.0f;
-            }
+                if (semExplicit) {
+                    if (cos < 0.12f) continue;
+                    score = cos * 1000.0f;
+                } else if (cos > 0.18f) {
+                    score = qMax(score, cos * 1000.0f); // meaning can rescue unnamed files
+                }
+            } else if (semExplicit) continue;
             if (m_colorBucket >= 0) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
                 if (!ensureColor(e)) continue; // no preview yet: colour unknown
@@ -3761,6 +3768,8 @@ private:
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    QCoreApplication::setOrganizationName("photon");
+    QCoreApplication::setApplicationName("photon");
     // libmpv requires C numeric locale; QApplication resets locale from the
     // environment in its constructor, so this must come after it.
     std::setlocale(LC_NUMERIC, "C");
