@@ -2939,6 +2939,55 @@ public:
         m_embDone = m_embTotal = 0;
         emit embedProgress(-2, -2);
     }
+    void compactPack() {
+        // Rewrite .photon.pack keeping only the latest record per key.
+        QString path = m_dir + "/" + kPackName;
+        QFile in(path);
+        if (!in.open(QIODevice::ReadOnly)) { emit status("No pack to compact"); return; }
+        QDataStream din(&in);
+        din.setByteOrder(QDataStream::LittleEndian);
+        char magic[10] = {};
+        if (in.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0) return;
+        struct Rec { qint64 mtime, size; QByteArray payload; };
+        QHash<QString, Rec> latest;
+        QStringList order;
+        while (!in.atEnd()) {
+            quint32 nameLen = 0;
+            din >> nameLen;
+            if (din.status() != QDataStream::Ok || nameLen > 65536) break;
+            QByteArray name = in.read(nameLen);
+            qint64 mtime = 0, size = 0; quint32 len = 0;
+            din >> mtime >> size >> len;
+            if (din.status() != QDataStream::Ok || len > 64u * 1024 * 1024) break;
+            QByteArray payload = in.read(len);
+            QString key = QString::fromUtf8(name);
+            if (!latest.contains(key)) order << key;
+            latest[key] = {mtime, size, payload};
+        }
+        in.close();
+        qint64 before = QFileInfo(path).size();
+        QString tmp = path + ".tmp";
+        QFile out(tmp);
+        if (!out.open(QIODevice::WriteOnly)) return;
+        out.write("PHOTONPK1\n", 10);
+        QDataStream dout(&out);
+        dout.setByteOrder(QDataStream::LittleEndian);
+        for (const QString &key : order) {
+            const Rec &r = latest[key];
+            QByteArray name = key.toUtf8();
+            dout << quint32(name.size());
+            out.write(name);
+            dout << r.mtime << r.size << quint32(r.payload.size());
+            out.write(r.payload);
+        }
+        out.close();
+        QFile::remove(path);
+        QFile::rename(tmp, path);
+        m_pack.load(m_dir);
+        emit status(QString("Pack compacted: %1 → %2 (%3 records)")
+                        .arg(humanSize(before)).arg(humanSize(QFileInfo(path).size()))
+                        .arg(latest.size()));
+    }
     void regeneratePreviews(bool textOnly) {
         int n = 0;
         for (auto &e : m_entries) {
@@ -3756,6 +3805,9 @@ private:
         });
         debug->addAction("Regenerate All Previews in Folder", this, [this] {
             if (view()) view()->regeneratePreviews(false);
+        });
+        debug->addAction("Compact .photon.pack", this, [this] {
+            if (view()) view()->compactPack();
         });
         debug->addAction("Download Embedding Models (~200 MB)", this, [this] {
             QString dir = Embed::modelsDir();
