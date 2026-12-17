@@ -927,6 +927,22 @@ public:
     bool gridMode() const { return m_grid; }
     void setShowHidden(bool s) { m_showHidden = s; if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false); }
     void setShowSize(bool s) { m_showSize = s; update(); }
+    bool showHidden() const { return m_showHidden; }
+    // Category visibility (tab right-click): 0 folders 1 images 2 videos 3 audio 4 files
+    bool categoryVisible(int cat) const { return m_cats[cat]; }
+    void setCategory(int cat, bool on) {
+        m_cats[cat] = on;
+        if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
+    }
+    bool kindVisible(Kind k) const {
+        switch (k) {
+        case Kind::Dir: return m_cats[0];
+        case Kind::Image: return m_cats[1];
+        case Kind::Video: return m_cats[2];
+        case Kind::Audio: return m_cats[3];
+        default: return m_cats[4]; // text, pdf, other files
+        }
+    }
     void setHideExt(bool s) { m_hideExt = s; update(); }
     QString displayName(const Entry &e) const {
         if (!m_hideExt || e.isDir) return e.name;
@@ -969,6 +985,7 @@ public:
             e.name = fi.fileName(); e.path = fi.filePath(); e.isDir = fi.isDir();
             e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
             e.kind = kindOf(e.name, e.isDir);
+            if (!kindVisible(e.kind)) continue;
             fresh.push_back(std::move(e));
         }
         sortEntries(fresh);
@@ -1764,6 +1781,7 @@ private:
     int m_offset = 0, m_selected = -1, m_hover = -1;
     bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
     bool m_showSize = true, m_hideExt = false;
+    bool m_cats[5] = {true, true, true, true, true};
     QPoint m_pressPos;
     QStringList m_back, m_forward;
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce;
@@ -2052,6 +2070,7 @@ public:
         m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
         m_searchEdit->setMinimumWidth(180);
         m_searchEdit->setMaximumWidth(340);
+        m_searchEdit->setClearButtonEnabled(true);
         m_searchDebounce.setSingleShot(true);
         m_searchDebounce.setInterval(60);
         connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
@@ -2060,6 +2079,7 @@ public:
         m_filterEdit->setPlaceholderText("Filter (Ctrl+I): fruit apple · *.mp4 · type:video · size:>100mb");
         m_filterEdit->setMinimumWidth(240);
         m_filterEdit->setMaximumWidth(460);
+        m_filterEdit->setClearButtonEnabled(true);
         m_filterEdit->installEventFilter(this);
         m_filterDebounce.setSingleShot(true);
         m_filterDebounce.setInterval(30);
@@ -2098,52 +2118,20 @@ public:
         connect(m_colorPopup, &ColorPopup::cleared, this, [this] { clearColorFilter(); });
 
         m_tabs = new QTabWidget(this);
-        m_tabs->setTabsClosable(true);
-        m_tabs->setMovable(true);
-        m_tabs->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(m_tabs->tabBar(), &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
-            int idx = m_tabs->tabBar()->tabAt(pos);
-            if (idx < 0) return;
-            auto *v = static_cast<FileView *>(m_tabs->widget(idx));
-            QMenu menu(this);
-            menu.addSection("Sort by");
-            auto *group = new QActionGroup(&menu);
-            const QVector<QPair<QString, FileView::SortMode>> modes = {
-                {"Name (A→Z)", FileView::SortMode::Name},
-                {"Name (Z→A)", FileView::SortMode::NameDesc},
-                {"Last modified (newest)", FileView::SortMode::ModifiedNew},
-                {"Last modified (oldest)", FileView::SortMode::ModifiedOld},
-                {"Size (largest)", FileView::SortMode::SizeBig},
-                {"Size (smallest)", FileView::SortMode::SizeSmall},
-                {"Type / extension", FileView::SortMode::Type},
-            };
-            for (auto &m : modes) {
-                QAction *a = menu.addAction(m.first);
-                a->setCheckable(true);
-                a->setChecked(v->sortMode() == m.second);
-                group->addAction(a);
-                connect(a, &QAction::triggered, this, [v, m] { v->setSortMode(m.second, v->dirsFirst()); });
-            }
-            menu.addSeparator();
-            QAction *dirs = menu.addAction("Folders first");
-            dirs->setCheckable(true);
-            dirs->setChecked(v->dirsFirst());
-            connect(dirs, &QAction::toggled, this, [v](bool on) { v->setSortMode(v->sortMode(), on); });
-            menu.addSeparator();
-            menu.addAction("Close tab", this, [this, idx] {
-                if (m_tabs->count() > 1) { QWidget *w = m_tabs->widget(idx); m_tabs->removeTab(idx); delete w; }
-            });
-            menu.exec(m_tabs->tabBar()->mapToGlobal(pos));
-        });
-        connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int i) {
-            if (m_tabs->count() > 1) { QWidget *w = m_tabs->widget(i); m_tabs->removeTab(i); delete w; }
-        });
-        connect(m_tabs, &QTabWidget::currentChanged, this, [this] { syncChrome(); });
+        m_tabs2 = new QTabWidget(this);
+        m_activeTabs = m_tabs;
+        setupTabWidget(m_tabs);
+        setupTabWidget(m_tabs2);
+        m_tabs2->hide();
+        m_paneSplit = new QSplitter(Qt::Horizontal, this);
+        m_paneSplit->setHandleWidth(3);
+        m_paneSplit->addWidget(m_tabs);
+        m_paneSplit->addWidget(m_tabs2);
 
         m_terminal = new TerminalPanel(this);
         m_terminal->setMinimumHeight(180);
         auto *vsplit = new QSplitter(Qt::Vertical, this);
-        vsplit->addWidget(m_tabs);
+        vsplit->addWidget(m_paneSplit);
         vsplit->addWidget(m_terminal);
         vsplit->setStretchFactor(0, 1);
         m_places = new PlacesPanel(this);
@@ -2172,20 +2160,163 @@ public:
         statusBar()->addPermanentWidget(m_colorBtn, 0);
         buildMenus();
         addTab(startDir);
+        if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
         statusBar()->showMessage("Photon ready");
     }
-    FileView *view() { return static_cast<FileView *>(m_tabs->currentWidget()); }
-    void addTab(const QString &dir) {
+    FileView *view() {
+        auto *v = static_cast<FileView *>(m_activeTabs->currentWidget());
+        if (!v) v = static_cast<FileView *>(m_tabs->currentWidget());
+        return v;
+    }
+    template <typename F> void forEachView(F fn) {
+        for (QTabWidget *tw : {m_tabs, m_tabs2})
+            for (int i = 0; i < tw->count(); ++i)
+                fn(static_cast<FileView *>(tw->widget(i)));
+    }
+    void setupTabWidget(QTabWidget *tw) {
+        tw->setTabsClosable(true);
+        tw->setMovable(true);
+        tw->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
+        tw->tabBar()->installEventFilter(this);
+        connect(tw->tabBar(), &QTabBar::tabBarClicked, this, [this, tw] {
+            m_activeTabs = tw; syncChrome();
+        });
+        connect(tw->tabBar(), &QWidget::customContextMenuRequested, this, [this, tw](const QPoint &pos) {
+            int idx = tw->tabBar()->tabAt(pos);
+            if (idx < 0) return;
+            auto *v = static_cast<FileView *>(tw->widget(idx));
+            QMenu menu(this);
+            menu.addSection("Sort by");
+            auto *group = new QActionGroup(&menu);
+            const QVector<QPair<QString, FileView::SortMode>> modes = {
+                {"Name (A\u2192Z)", FileView::SortMode::Name},
+                {"Name (Z\u2192A)", FileView::SortMode::NameDesc},
+                {"Last modified (newest)", FileView::SortMode::ModifiedNew},
+                {"Last modified (oldest)", FileView::SortMode::ModifiedOld},
+                {"Size (largest)", FileView::SortMode::SizeBig},
+                {"Size (smallest)", FileView::SortMode::SizeSmall},
+                {"Type / extension", FileView::SortMode::Type},
+            };
+            for (auto &m : modes) {
+                QAction *a = menu.addAction(m.first);
+                a->setCheckable(true);
+                a->setChecked(v->sortMode() == m.second);
+                group->addAction(a);
+                connect(a, &QAction::triggered, this, [v, m] { v->setSortMode(m.second, v->dirsFirst()); });
+            }
+            menu.addSeparator();
+            QAction *dirs = menu.addAction("Folders first");
+            dirs->setCheckable(true);
+            dirs->setChecked(v->dirsFirst());
+            connect(dirs, &QAction::toggled, this, [v](bool on) { v->setSortMode(v->sortMode(), on); });
+            menu.addSection("Show");
+            QAction *hid = menu.addAction("Hidden");
+            hid->setCheckable(true); hid->setChecked(v->showHidden());
+            connect(hid, &QAction::toggled, this, [v](bool on) { v->setShowHidden(on); });
+            const char *catNames[5] = {"Folders", "Images", "Videos", "Audio", "Files"};
+            for (int c = 0; c < 5; ++c) {
+                QAction *a = menu.addAction(catNames[c]);
+                a->setCheckable(true);
+                a->setChecked(v->categoryVisible(c));
+                connect(a, &QAction::toggled, this, [v, c](bool on) { v->setCategory(c, on); });
+            }
+            menu.addSeparator();
+            menu.addAction(tw == m_tabs ? "Split: move tab to right pane"
+                                         : "Move tab to left pane",
+                           this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
+            menu.addAction("Close tab", this, [this, tw, idx] {
+                if (tw->count() > 1) { QWidget *w = tw->widget(idx); tw->removeTab(idx); delete w; }
+                else if (tw == m_tabs2) { m_tabs2->hide(); }
+            });
+            menu.exec(tw->tabBar()->mapToGlobal(pos));
+        });
+        connect(tw, &QTabWidget::tabCloseRequested, this, [this, tw](int i) {
+            if (tw->count() > 1) { QWidget *w = tw->widget(i); tw->removeTab(i); delete w; }
+            else if (tw == m_tabs2) m_tabs2->hide();
+        });
+        connect(tw, &QTabWidget::currentChanged, this, [this, tw] {
+            if (tw->currentWidget()) { m_activeTabs = tw; syncChrome(); }
+        });
+    }
+    void moveTabToOtherPane(QTabWidget *from, int idx) {
+        if (idx < 0 || idx >= from->count()) return;
+        QTabWidget *to = (from == m_tabs) ? m_tabs2 : m_tabs;
+        QWidget *w = from->widget(idx);
+        QString label = from->tabText(idx);
+        if (from->count() == 1 && to->count() == 0) {
+            // Only tab anywhere: duplicate it into the other pane instead.
+            addTab(static_cast<FileView *>(w)->dir(), to);
+        } else {
+            from->removeTab(idx);
+            int i = to->addTab(w, label);
+            to->setCurrentIndex(i);
+        }
+        to->show();
+        m_activeTabs = to;
+        if (from == m_tabs2 && from->count() == 0) from->hide();
+        m_paneSplit->setSizes({width() / 2, width() / 2});
+        syncChrome();
+    }
+    void toggleSplit() {
+        if (m_tabs2->isHidden()) {
+            m_tabs2->show();
+            if (m_tabs2->count() == 0 && view()) addTab(view()->dir(), m_tabs2);
+            m_paneSplit->setSizes({width() / 2, width() / 2});
+        } else {
+            while (m_tabs2->count() > 0) {
+                QWidget *w = m_tabs2->widget(0);
+                QString label = m_tabs2->tabText(0);
+                m_tabs2->removeTab(0);
+                m_tabs->addTab(w, label);
+            }
+            m_tabs2->hide();
+            m_activeTabs = m_tabs;
+            syncChrome();
+        }
+    }
+    bool handlePaneEvent(QObject *obj, QEvent *ev) {
+        // Dragging a tab down into the viewer splits: tab moves to other pane.
+        for (QTabWidget *tw : {m_tabs, m_tabs2}) {
+            if (tw && obj == tw->tabBar()) {
+                if (ev->type() == QEvent::MouseButtonPress) {
+                    auto *me = static_cast<QMouseEvent *>(ev);
+                    m_tabDragStart = me->pos();
+                    m_tabDragIndex = tw->tabBar()->tabAt(me->pos());
+                    m_tabDragSource = tw;
+                } else if (ev->type() == QEvent::MouseButtonRelease && m_tabDragSource == tw) {
+                    auto *me = static_cast<QMouseEvent *>(ev);
+                    if (m_tabDragIndex >= 0 && me->pos().y() > tw->tabBar()->height() + 50) {
+                        int idx = m_tabDragIndex;
+                        m_tabDragIndex = -1; m_tabDragSource = nullptr;
+                        moveTabToOtherPane(tw, idx);
+                        return true;
+                    }
+                    m_tabDragIndex = -1; m_tabDragSource = nullptr;
+                }
+            }
+        }
+        if (ev->type() == QEvent::MouseButtonPress) {
+            if (auto *v = qobject_cast<FileView *>(obj)) {
+                m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
+                syncChrome();
+            }
+        }
+        return false;
+    }
+    void addTab(const QString &dir, QTabWidget *tw = nullptr) {
+        if (!tw) tw = m_activeTabs;
         auto *v = new FileView(this);
         v->setGridMode(m_grid);
         v->setShowHidden(m_showHidden);
         v->setShowSize(m_showSize);
         v->setHideExt(m_hideExt);
-        int i = m_tabs->addTab(v, QFileInfo(dir).fileName().isEmpty() ? dir : QFileInfo(dir).fileName());
+        v->installEventFilter(this);
+        int i = tw->addTab(v, QFileInfo(dir).fileName().isEmpty() ? dir : QFileInfo(dir).fileName());
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
-            int idx = m_tabs->indexOf(v);
+            QTabWidget *owner = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
+            int idx = owner->indexOf(v);
             QString name = QFileInfo(p).fileName();
-            m_tabs->setTabText(idx, name.isEmpty() ? p : name);
+            owner->setTabText(idx, name.isEmpty() ? p : name);
             if (v == view()) {
                 syncChrome();
                 QSignalBlocker block(m_filterEdit);
@@ -2194,7 +2325,8 @@ public:
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
-        m_tabs->setCurrentIndex(i);
+        tw->setCurrentIndex(i);
+        m_activeTabs = tw;
         v->navigate(dir, false);
         v->setFocus();
     }
@@ -2218,6 +2350,7 @@ private:
     }
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (handlePaneEvent(obj, ev)) return true;
         if (obj == m_filterEdit && ev->type() == QEvent::KeyPress) {
             auto *k = static_cast<QKeyEvent *>(ev);
             if (k->key() == Qt::Key_Escape) {
@@ -2243,36 +2376,34 @@ private:
             }
         });
         file->addAction("Close Tab", QKeySequence("Ctrl+W"), this, [this] {
-            if (m_tabs->count() > 1) { int i = m_tabs->currentIndex(); QWidget *w = m_tabs->widget(i); m_tabs->removeTab(i); delete w; }
+            QTabWidget *tw = m_activeTabs;
+            if (tw->count() > 1) { int i = tw->currentIndex(); QWidget *w = tw->widget(i); tw->removeTab(i); delete w; }
+            else if (tw == m_tabs2) m_tabs2->hide();
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
         QMenu *viewMenu = menuBar()->addMenu("&View");
         auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
             m_grid = !m_grid;
             QSettings("photon", "photon").setValue("grid", m_grid);
-            for (int i = 0; i < m_tabs->count(); ++i)
-                static_cast<FileView *>(m_tabs->widget(i))->setGridMode(m_grid);
+            forEachView([this](FileView *fv) { fv->setGridMode(m_grid); });
         });
         gridAct->setCheckable(true); gridAct->setChecked(m_grid);
         auto *hiddenAct = viewMenu->addAction("Show Hidden Files", QKeySequence("Ctrl+H"), this, [this] {
             m_showHidden = !m_showHidden;
             QSettings("photon", "photon").setValue("showHidden", m_showHidden);
-            for (int i = 0; i < m_tabs->count(); ++i)
-                static_cast<FileView *>(m_tabs->widget(i))->setShowHidden(m_showHidden);
+            forEachView([this](FileView *fv) { fv->setShowHidden(m_showHidden); });
         });
         hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
         auto *sizeAct = viewMenu->addAction("Show File Size (folder count always shown)", this, [this] {
             m_showSize = !m_showSize;
             QSettings("photon", "photon").setValue("showSize", m_showSize);
-            for (int i = 0; i < m_tabs->count(); ++i)
-                static_cast<FileView *>(m_tabs->widget(i))->setShowSize(m_showSize);
+            forEachView([this](FileView *fv) { fv->setShowSize(m_showSize); });
         });
         sizeAct->setCheckable(true); sizeAct->setChecked(m_showSize);
         auto *extAct = viewMenu->addAction("Hide File Extensions", this, [this] {
             m_hideExt = !m_hideExt;
             QSettings("photon", "photon").setValue("hideExt", m_hideExt);
-            for (int i = 0; i < m_tabs->count(); ++i)
-                static_cast<FileView *>(m_tabs->widget(i))->setHideExt(m_hideExt);
+            forEachView([this](FileView *fv) { fv->setHideExt(m_hideExt); });
         });
         extAct->setCheckable(true); extAct->setChecked(m_hideExt);
         auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack (.previews.pack in folder)", this, [this] {
@@ -2283,6 +2414,7 @@ private:
                 : "Sidecar previews OFF: previews regenerate, nothing written");
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
+        viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
         viewMenu->addAction("Places Sidebar", QKeySequence("F9"), this, [this] {
             m_places->setVisible(!m_places->isVisible());
             if (m_places->isVisible()) m_places->refresh();
@@ -2327,6 +2459,12 @@ private:
         });
     }
     QTabWidget *m_tabs;
+    QTabWidget *m_tabs2 = nullptr;
+    QTabWidget *m_activeTabs = nullptr;
+    QSplitter *m_paneSplit = nullptr;
+    QPoint m_tabDragStart;
+    int m_tabDragIndex = -1;
+    QTabWidget *m_tabDragSource = nullptr;
     QWidget *m_crumbs;
     QHBoxLayout *m_crumbLayout;
     QLineEdit *m_pathEdit, *m_searchEdit, *m_filterEdit;
