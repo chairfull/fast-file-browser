@@ -2452,8 +2452,9 @@ protected:
         int target = (i >= 0 && m_entries[i].isDir) ? i : -1;
         if (target != m_dropTarget) { m_dropTarget = target; update(); }
     }
-    void dragLeaveEvent(QDragLeaveEvent *) override { m_dropTarget = -1; update(); }
+    void dragLeaveEvent(QDragLeaveEvent *) override { m_dragScroll.stop(); m_dropTarget = -1; update(); }
     void dropEvent(QDropEvent *ev) override {
+        m_dragScroll.stop();
         QStringList paths;
         for (const QUrl &u : ev->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
         bool copy = ev->modifiers() & Qt::ControlModifier;
