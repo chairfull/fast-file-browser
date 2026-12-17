@@ -3071,14 +3071,14 @@ public:
                         if (!poster.isNull()) img = poster;
                     }
                     if (!img.isNull() && needDino) {
-                        auto v = Embed::image(Embed::Model::Dino, img);
+                        auto v = Embed::image(img, Embed::Model::Dino);
                         if (!v.isEmpty())
                             dinoPack.append(fi.fileName(), mt, fi.size(),
                                             QByteArray(reinterpret_cast<const char *>(v.constData()),
                                                        v.size() * sizeof(float)));
                     }
                     if (!img.isNull() && needClip) {
-                        auto v = Embed::image(Embed::Model::Clip, img);
+                        auto v = Embed::image(img, Embed::Model::Clip);
                         if (!v.isEmpty())
                             clipPack.append(fi.fileName(), mt, fi.size(),
                                             QByteArray(reinterpret_cast<const char *>(v.constData()),
