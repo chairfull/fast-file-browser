@@ -267,8 +267,59 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     p.setPen(QColor(210, 215, 220));
     int lineH = size.width() > 200 ? 16 : 9;
     int y = lineH;
-    for (const QString &line : text.split('\n')) {
-        p.drawText(4, y, line.left(120));
+    QFontMetrics fm(font);
+    static const QSet<QString> keywords = {
+        "if","else","for","while","return","function","func","var","let","const",
+        "class","struct","enum","import","from","include","public","private",
+        "static","void","int","float","double","bool","true","false","null",
+        "nullptr","new","delete","switch","case","break","continue","def",
+        "print","extends","signal","await","async","yield","in","of","not","and","or"};
+    for (const QString &rawLine : text.split('\n')) {
+        QString line = rawLine.left(120);
+        QString trimmed = line.trimmed();
+        int x = 4;
+        auto draw = [&](const QString &seg, const QColor &c) {
+            if (seg.isEmpty()) return;
+            p.setPen(c);
+            p.drawText(x, y, seg);
+            x += fm.horizontalAdvance(seg);
+        };
+        if (trimmed.startsWith('#') && !trimmed.startsWith("#include")) {
+            bool heading = path.endsWith(".md", Qt::CaseInsensitive);
+            draw(line, heading ? QColor(130, 200, 255) : QColor(120, 130, 120));
+        } else if (trimmed.startsWith("//") || trimmed.startsWith("/*") ||
+                   trimmed.startsWith("*") || trimmed.startsWith("<!--")) {
+            draw(line, QColor(120, 130, 120));
+        } else {
+            int i = 0;
+            while (i < line.size()) {
+                QChar c = line[i];
+                if (c == '"' || c == '\'' || c == '`') {
+                    int j = line.indexOf(c, i + 1);
+                    if (j < 0) j = line.size() - 1;
+                    draw(line.mid(i, j - i + 1), QColor(240, 200, 120));
+                    i = j + 1;
+                } else if (c.isDigit()) {
+                    int j = i;
+                    while (j < line.size() && (line[j].isDigit() || line[j] == '.')) ++j;
+                    draw(line.mid(i, j - i), QColor(255, 160, 120));
+                    i = j;
+                } else if (c.isLetter() || c == '_' || c == '$') {
+                    int j = i;
+                    while (j < line.size() && (line[j].isLetterOrNumber() || line[j] == '_')) ++j;
+                    QString word = line.mid(i, j - i);
+                    QColor col = keywords.contains(word) ? QColor(200, 140, 255)
+                                 : (j < line.size() && line[j] == '(')
+                                       ? QColor(130, 200, 255)
+                                       : QColor(210, 215, 220);
+                    draw(word, col);
+                    i = j;
+                } else {
+                    draw(QString(c), QColor(160, 165, 175));
+                    ++i;
+                }
+            }
+        }
         y += lineH;
         if (y > size.height()) break;
     }
@@ -1825,6 +1876,33 @@ protected:
                     p.setPen(QPen(QColor(240, 190, 80), 2));
                     p.setBrush(Qt::NoBrush);
                     p.drawPath(shape);
+                } else if (!e.thumb.isNull() && e.kind == Kind::Text) {
+                    // Page silhouette with folded corner: reads as a document.
+                    QRect body = box.adjusted(10, 4, -10, -4);
+                    int fold = 22;
+                    QPainterPath shape;
+                    shape.moveTo(body.topLeft());
+                    shape.lineTo(body.right() - fold, body.top());
+                    shape.lineTo(body.right(), body.top() + fold);
+                    shape.lineTo(body.right(), body.bottom());
+                    shape.lineTo(body.bottomLeft());
+                    shape.closeSubpath();
+                    QSize s = e.thumb.size().scaled(body.size(), Qt::KeepAspectRatioByExpanding);
+                    QRect tr(QPoint(body.center().x() - s.width() / 2,
+                                    body.center().y() - s.height() / 2), s);
+                    p.save();
+                    p.setClipPath(shape);
+                    p.drawPixmap(tr, e.thumb);
+                    p.restore();
+                    p.setPen(QPen(QColor(170, 180, 195), 2));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawPath(shape);
+                    QPainterPath flap;
+                    flap.moveTo(body.right() - fold, body.top());
+                    flap.lineTo(body.right() - fold, body.top() + fold);
+                    flap.lineTo(body.right(), body.top() + fold);
+                    p.setBrush(QColor(170, 180, 195, 90));
+                    p.drawPath(flap);
                 } else if (!e.thumb.isNull()) {
                     // Fill the cell (crop overflow) — minimal blank space.
                     // Selected items shrink inward a tinge to pop.
