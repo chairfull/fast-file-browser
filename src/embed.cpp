@@ -136,7 +136,7 @@ QVector<float> image(const QImage &img, Model m) {
         static const float mean[3] = {0.485f, 0.456f, 0.406f};
         static const float stdv[3] = {0.229f, 0.224f, 0.225f};
         auto input = preprocess(img, 256, 224, mean, stdv);
-        return runImage(session(g_dino, "dino.onnx"), input, 224, 384);
+        return runImage(session(g_dino, "dino.onnx"), input, 224, 0) // CLS dim auto (768 for ViT-B);
     }
     static const float mean[3] = {0, 0, 0};
     static const float stdv[3] = {1, 1, 1}; // MobileCLIP2: plain [0,1]

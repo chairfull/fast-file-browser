@@ -127,8 +127,8 @@ struct PreviewPack {
     bool loaded = false;
     QString filePath() const { return dir + "/" + kPackName; }
     static QString prefixFor(const QString &legacyFile) {
-        if (legacyFile.contains("dino")) return "dino:";
-        if (legacyFile.contains("clip")) return "clip:";
+        if (legacyFile.contains("dino")) return "dino2:"; // DINOv2-B
+        if (legacyFile.contains("clip")) return "clip2:"; // MobileCLIP2-S2
         if (legacyFile.contains("ocr")) return "ocr:";
         return "thumb:";
     }
@@ -532,19 +532,36 @@ static int filterScore(const QString &name, const QString &path, bool isDir,
     }
     return total;
 }
-struct IndexEntry { QString rel; QString nameLower; QString pathLower; bool isDir = false; };
+struct IndexEntry {
+    QString rel; QString nameLower; QString pathLower; bool isDir = false;
+    QVector<float> clipEmb; QString ocrText;
+};
+static QVector<float> embFromBytesFwd(const QByteArray &b) {
+    QVector<float> v(int(b.size() / sizeof(float)));
+    memcpy(v.data(), b.constData(), v.size() * sizeof(float));
+    return v;
+}
 static QVector<IndexEntry> buildIndex(const QString &root, std::atomic<int> *progress = nullptr) {
     QVector<IndexEntry> out;
     QVector<QString> stack{root};
     while (!stack.isEmpty()) {
         QString dir = stack.takeLast();
         QDir d(dir);
+        PreviewPack clipPack, ocrPack;
+        clipPack.load(dir, ".embeddings-clip.pack");
+        ocrPack.load(dir, ".ocr.pack");
         const auto infos = d.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
                                            QDir::NoSort);
         for (const QFileInfo &fi : infos) {
             if (isPackFile(fi.fileName())) continue;
             QString rel = fi.filePath().mid(root.size() + 1);
-            out.push_back({rel, fi.fileName().toLower(), rel.toLower(), fi.isDir()});
+            IndexEntry ie{rel, fi.fileName().toLower(), rel.toLower(), fi.isDir(), {}, {}};
+            if (!fi.isDir()) {
+                qint64 mt = fi.lastModified().toSecsSinceEpoch();
+                ie.clipEmb = embFromBytesFwd(clipPack.readRaw(fi.fileName(), mt, fi.size()));
+                ie.ocrText = QString::fromUtf8(ocrPack.readRaw(fi.fileName(), mt, fi.size()));
+            }
+            out.push_back(std::move(ie));
             if (progress) progress->fetch_add(1);
             if (fi.isDir() && !fi.isSymLink()) stack.push_back(fi.filePath());
         }
@@ -1777,10 +1794,22 @@ public:
         }
         QElapsedTimer t; t.start();
         QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
+        QVector<float> semEmb = query.trimmed().size() >= 3
+                                    ? Embed::textEnsemble(query.trimmed()) : QVector<float>();
         struct Scored { int score; const IndexEntry *e; };
         QVector<Scored> hits;
         for (const auto &e : m_index) {
             int s = scoreMatch(e.nameLower, e.pathLower, tokens);
+            if (!e.ocrText.isEmpty()) {
+                bool all = true;
+                for (const QString &tok : tokens)
+                    if (!e.ocrText.contains(tok)) { all = false; break; }
+                if (all) s = qMax(s, 500);
+            }
+            if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
+                float cos = Embed::cosine(semEmb, e.clipEmb);
+                if (cos > 0.18f) s = qMax(s, int(cos * 1000));
+            }
             if (s > 0) hits.push_back({s + (e.isDir ? 5 : 0), &e});
         }
         std::sort(hits.begin(), hits.end(), [](const Scored &a, const Scored &b) { return a.score > b.score; });
@@ -1975,7 +2004,8 @@ public:
         return true;
     }
 
-    static QVector<float> embFromBytes(const QByteArray &b) {
+static QVector<float> embFromBytes(const QByteArray &b) { return embFromBytesFwd(b); }
+static QVector<float> embFromBytesOld(const QByteArray &b) {
         QVector<float> v(b.size() / int(sizeof(float)));
         if (!v.isEmpty()) memcpy(v.data(), b.constData(), v.size() * sizeof(float));
         return v;
@@ -2998,6 +3028,74 @@ public:
         m_embDone = m_embTotal = 0;
         emit embedProgress(-2, -2);
     }
+    void indexTree() {
+        QString root = m_dir;
+        emit status("Indexing tree under " + root + " …");
+        auto *watcher = new QFutureWatcher<QString>(this);
+        connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+            emit status(watcher->result());
+            watcher->deleteLater();
+            invalidateIndex();
+            queueEmbeddings();
+        });
+        watcher->setFuture(QtConcurrent::run([root] {
+            int folders = 0, done = 0, skipped = 0;
+            QVector<QString> stack{root};
+            while (!stack.isEmpty()) {
+                QString dir = stack.takeLast();
+                ++folders;
+                PreviewPack dinoPack, clipPack, ocrPack, thumbPack;
+                dinoPack.load(dir, ".embeddings-dino.pack");
+                clipPack.load(dir, ".embeddings-clip.pack");
+                ocrPack.load(dir, ".ocr.pack");
+                thumbPack.load(dir);
+                for (const QFileInfo &fi : QDir(dir).entryInfoList(
+                         QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort)) {
+                    if (isPackFile(fi.fileName())) continue;
+                    if (fi.isDir() && !fi.isSymLink()) { stack.push_back(fi.filePath()); continue; }
+                    Kind kind = kindOf(fi.fileName(), false);
+                    if (kind != Kind::Image && kind != Kind::Video) continue;
+                    qint64 mt = fi.lastModified().toSecsSinceEpoch();
+                    bool needDino = !dinoPack.has(fi.fileName(), mt, fi.size()) &&
+                                    Embed::modelAvailable(Embed::Model::Dino);
+                    bool needClip = !clipPack.has(fi.fileName(), mt, fi.size()) &&
+                                    Embed::modelAvailable(Embed::Model::Clip);
+                    bool needOcr = kind == Kind::Image &&
+                                   !ocrPack.has(fi.fileName(), mt, fi.size()) &&
+                                   tesseractAvailable();
+                    if (!needDino && !needClip && !needOcr) { ++skipped; continue; }
+                    QImage img;
+                    if (kind == Kind::Image) img = decodeImage(fi.filePath(), 256);
+                    else {
+                        QImage poster = thumbPack.readThumb(fi.fileName(), mt, fi.size());
+                        if (!poster.isNull()) img = poster;
+                    }
+                    if (!img.isNull() && needDino) {
+                        auto v = Embed::image(Embed::Model::Dino, img);
+                        if (!v.isEmpty())
+                            dinoPack.append(fi.fileName(), mt, fi.size(),
+                                            QByteArray(reinterpret_cast<const char *>(v.constData()),
+                                                       v.size() * sizeof(float)));
+                    }
+                    if (!img.isNull() && needClip) {
+                        auto v = Embed::image(Embed::Model::Clip, img);
+                        if (!v.isEmpty())
+                            clipPack.append(fi.fileName(), mt, fi.size(),
+                                            QByteArray(reinterpret_cast<const char *>(v.constData()),
+                                                       v.size() * sizeof(float)));
+                    }
+                    if (needOcr) {
+                        QString ocr = ocrImage(fi.filePath());
+                        if (ocr.isEmpty()) ocr = " ";
+                        ocrPack.append(fi.fileName(), mt, fi.size(), ocr.toUtf8());
+                    }
+                    ++done;
+                }
+            }
+            return QString("Tree indexed: %1 folders, %2 files processed, %3 already done")
+                .arg(folders).arg(done).arg(skipped);
+        }));
+    }
     void findDuplicates() {
         // Group by DINO embedding cosine; works for videos too (poster frame).
         QVector<int> idx;
@@ -3889,6 +3987,9 @@ private:
             }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        edit->addAction("Index This Tree (recursive)", this, [this] {
+            if (view()) view()->indexTree();
+        });
         edit->addAction("Find Duplicates in Folder", this, [this] {
             if (view()) view()->findDuplicates();
         });
@@ -3902,15 +4003,15 @@ private:
         debug->addAction("Compact .photon.pack", this, [this] {
             if (view()) view()->compactPack();
         });
-        debug->addAction("Download Embedding Models (~200 MB)", this, [this] {
+        debug->addAction("Download Embedding Models (~750 MB, S2 + DINO-B)", this, [this] {
             QString dir = Embed::modelsDir();
             QDir().mkpath(dir);
             statusBar()->showMessage("Downloading embedding models to " + dir + " …");
             QString script =
                 "cd '" + dir + "' && "
-                "curl -sL -o dino.onnx https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx && "
-                "curl -sL -o clip-vision.onnx https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/vision_model.onnx && "
-                "curl -sL -o clip-text.onnx https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/text_model_quantized.onnx && "
+                "curl -sL -o dino.onnx https://huggingface.co/onnx-community/dinov2-base/resolve/main/onnx/model.onnx && "
+                "curl -sL -o clip-vision.onnx https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/s2/vision_model.onnx && "
+                "curl -sL -o clip-text.onnx https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/s2/text_model.onnx && "
                 "curl -sL -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1";
