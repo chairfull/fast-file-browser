@@ -42,6 +42,10 @@
 #include <QPlainTextEdit>
 #include <QSocketNotifier>
 #include <QSplitter>
+#include <QListWidget>
+#include <QStorageInfo>
+#include <QStandardPaths>
+#include <QXmlStreamReader>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -1099,6 +1103,147 @@ private:
     bool m_indexBuilding = false;
 };
 
+
+// ---------------------------------------------------------------- places bar
+// Dolphin-style sidebar: standard places, KDE bookmarks (user-places.xbel),
+// mounted drives, and SiriKali/FUSE encrypted mounts.
+class PlacesPanel : public QListWidget {
+    Q_OBJECT
+public:
+    explicit PlacesPanel(QWidget *p = nullptr) : QListWidget(p) {
+        setFixedWidth(210);
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        connect(this, &QListWidget::itemClicked, this, [this](QListWidgetItem *item) {
+            QString path = item->data(Qt::UserRole).toString();
+            if (path.isEmpty()) return;
+            if (QGuiApplication::keyboardModifiers() & Qt::ControlModifier) emit openInNewTab(path);
+            else emit navigateTo(path);
+        });
+        m_watcher = new QFileSystemWatcher(this);
+        QString user = qEnvironmentVariable("USER");
+        for (const QString &d : {QString("/media"), QString("/run/media"),
+                                 QDir::homePath() + "/.SiriKali.tmp",
+                                 QDir::homePath() + "/.local/share"})
+            if (QFileInfo(d).isDir()) m_watcher->addPath(d);
+        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { refresh(); });
+        refresh();
+    }
+    void refresh() {
+        clear();
+        QSet<QString> seen;
+        auto header = [this](const QString &text) {
+            auto *it = new QListWidgetItem(text, this);
+            it->setFlags(Qt::NoItemFlags);
+            QFont f = it->font(); f.setBold(true); f.setPointSize(9); it->setFont(f);
+            it->setForeground(QColor(140, 140, 150));
+        };
+        auto add = [&](const QString &label, const QString &path, const QString &icon) {
+            if (path.isEmpty() || seen.contains(path) || !QFileInfo(path).isDir()) return;
+            seen.insert(path);
+            auto *it = new QListWidgetItem(icon + "  " + label, this);
+            it->setData(Qt::UserRole, path);
+            it->setToolTip(path);
+        };
+        header("PLACES");
+        add("Home", QDir::homePath(), "⌂");
+        using SP = QStandardPaths;
+        add("Desktop", SP::writableLocation(SP::DesktopLocation), "▦");
+        add("Documents", SP::writableLocation(SP::DocumentsLocation), "▤");
+        add("Downloads", SP::writableLocation(SP::DownloadLocation), "↓");
+        add("Pictures", SP::writableLocation(SP::PicturesLocation), "▧");
+        add("Music", SP::writableLocation(SP::MusicLocation), "♪");
+        add("Videos", SP::writableLocation(SP::MoviesLocation), "▶");
+        add("Trash", QDir::homePath() + "/.local/share/Trash/files", "♻");
+        add("Root", "/", "⬢");
+
+        // KDE/Dolphin bookmarks, shared with the rest of Plasma.
+        QVector<QPair<QString, QString>> bookmarks;
+        QFile xbel(QDir::homePath() + "/.local/share/user-places.xbel");
+        if (xbel.open(QIODevice::ReadOnly)) {
+            QXmlStreamReader xml(&xbel);
+            QString href, title;
+            while (!xml.atEnd()) {
+                xml.readNext();
+                if (xml.isStartElement() && xml.name() == QLatin1String("bookmark")) {
+                    href = xml.attributes().value("href").toString();
+                    title.clear();
+                } else if (xml.isStartElement() && xml.name() == QLatin1String("title")) {
+                    title = xml.readElementText();
+                } else if (xml.isEndElement() && xml.name() == QLatin1String("bookmark")) {
+                    QUrl url(href);
+                    if (url.isLocalFile() && !title.isEmpty())
+                        bookmarks.push_back({title, url.toLocalFile()});
+                }
+            }
+        }
+        bool anyBookmark = false;
+        for (auto &b : bookmarks) if (!seen.contains(b.second) && QFileInfo(b.second).isDir()) anyBookmark = true;
+        if (anyBookmark) {
+            header("BOOKMARKS");
+            for (auto &b : bookmarks) add(b.first, b.second, "★");
+        }
+
+        // SiriKali / FUSE encrypted mounts (gocryptfs, CryFS, EncFS, sshfs).
+        QVector<QPair<QString, QString>> fuseMounts;
+        QFile mounts("/proc/mounts");
+        if (mounts.open(QIODevice::ReadOnly)) {
+            for (const QByteArray &line : mounts.readAll().split('\n')) {
+                QStringList parts = QString::fromUtf8(line).split(' ');
+                if (parts.size() < 3) continue;
+                QString fstype = parts[2];
+                if (!fstype.startsWith("fuse.")) continue;
+                QString mp = parts[1];
+                mp.replace("\\040", " ").replace("\\011", "\t");
+                QString label = QFileInfo(mp).fileName();
+                fuseMounts.push_back({label.isEmpty() ? mp : label, mp});
+            }
+        }
+        if (!fuseMounts.isEmpty()) {
+            header("ENCRYPTED MOUNTS");
+            for (auto &m : fuseMounts) add(m.first, m.second, "🔒");
+        }
+
+        header("DEVICES");
+        for (const QStorageInfo &vol : QStorageInfo::mountedVolumes()) {
+            if (!vol.isReady() || !vol.isValid()) continue;
+            QString root = vol.rootPath();
+            QString fstype = QString::fromUtf8(vol.fileSystemType());
+            static const QStringList skipFs = {"tmpfs","devtmpfs","squashfs","overlay","proc",
+                                               "sysfs","cgroup","cgroup2","debugfs","tracefs",
+                                               "securityfs","pstore","bpf","configfs","fusectl",
+                                               "mqueue","hugetlbfs","ramfs","autofs","binfmt_misc"};
+            if (skipFs.contains(fstype) || fstype.startsWith("fuse.")) continue;
+            if (root.startsWith("/snap") || root.startsWith("/boot") ||
+                (root.startsWith("/run/") && !root.startsWith("/run/media"))) continue;
+            // Real drives only: root, removable-media mounts, /mnt, or a
+            // shallow /dev-backed mount. Skips bind-mount noise.
+            QString device = QString::fromUtf8(vol.device());
+            bool plausible = root == "/" || root.startsWith("/media/") ||
+                             root.startsWith("/run/media/") || root.startsWith("/mnt/") ||
+                             (device.startsWith("/dev/") && root.count('/') <= 2);
+            if (!plausible) continue;
+            QString label = vol.displayName();
+            if (label.isEmpty() || label == root) label = root;
+            if (vol.bytesTotal() > 0)
+                label += QString("  (%1 free)").arg(humanSize(vol.bytesAvailable()));
+            add(label, root, "💾");
+        }
+    }
+    void highlight(const QString &path) {
+        for (int i = 0; i < count(); ++i) {
+            auto *it = item(i);
+            if (it->data(Qt::UserRole).toString() == path) { setCurrentItem(it); return; }
+        }
+        clearSelection();
+    }
+signals:
+    void navigateTo(const QString &path);
+    void openInNewTab(const QString &path);
+private:
+    QFileSystemWatcher *m_watcher;
+};
+
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -1149,11 +1294,21 @@ public:
 
         m_terminal = new TerminalPanel(this);
         m_terminal->setMinimumHeight(180);
-        auto *split = new QSplitter(Qt::Vertical, this);
-        split->addWidget(m_tabs);
-        split->addWidget(m_terminal);
-        split->setStretchFactor(0, 1);
-        setCentralWidget(split);
+        auto *vsplit = new QSplitter(Qt::Vertical, this);
+        vsplit->addWidget(m_tabs);
+        vsplit->addWidget(m_terminal);
+        vsplit->setStretchFactor(0, 1);
+        m_places = new PlacesPanel(this);
+        connect(m_places, &PlacesPanel::navigateTo, this, [this](const QString &p) {
+            view()->navigate(p); view()->setFocus();
+        });
+        connect(m_places, &PlacesPanel::openInNewTab, this, [this](const QString &p) { addTab(p); });
+        auto *hsplit = new QSplitter(Qt::Horizontal, this);
+        hsplit->addWidget(m_places);
+        hsplit->addWidget(vsplit);
+        hsplit->setStretchFactor(1, 1);
+        hsplit->setCollapsible(0, false);
+        setCentralWidget(hsplit);
 
         buildMenus();
         addTab(startDir);
@@ -1182,6 +1337,7 @@ private:
         if (!view()) return;
         QString path = view()->dir();
         m_pathEdit->setText(path);
+        if (m_places) m_places->highlight(path);
         while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
         QStringList parts = path.split('/', Qt::SkipEmptyParts);
         auto addCrumb = [&](const QString &label, const QString &target) {
@@ -1233,6 +1389,10 @@ private:
                 : "Sidecar previews OFF: previews regenerate, nothing written");
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
+        viewMenu->addAction("Places Sidebar", QKeySequence("F9"), this, [this] {
+            m_places->setVisible(!m_places->isVisible());
+            if (m_places->isVisible()) m_places->refresh();
+        });
         viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
                             [this] { m_terminal->toggle(view()->dir()); });
         viewMenu->addAction("Refresh", QKeySequence("F5"), this, [this] { view()->refresh(); });
@@ -1258,6 +1418,7 @@ private:
     QLineEdit *m_pathEdit, *m_searchEdit;
     QTimer m_searchDebounce;
     TerminalPanel *m_terminal;
+    PlacesPanel *m_places = nullptr;
     bool m_grid = true, m_showHidden = false;
 };
 

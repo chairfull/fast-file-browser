@@ -19,11 +19,17 @@ keep Dolphin installed, and test on copies of anything precious — see
 ```sh
 sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
 ./build.sh
-./build/photon ~/some/folder
+./build/photon            # opens at Home with the Places sidebar
+./build/photon ~/some/folder   # or start in a specific folder
 ```
 
 ## What's in v1
 
+- **Places sidebar** (F9 to toggle), Dolphin-style: Home/Desktop/Documents/
+  Downloads/Pictures/Music/Videos/Trash/Root, your KDE bookmarks read from
+  `user-places.xbel`, mounted drives with free space, and SiriKali/FUSE
+  encrypted mounts as their own section. Ctrl+click opens in a new tab.
+  No folder argument needed — it opens at Home.
 - **Tabs** (Ctrl+T/W), breadcrumbs, path bar (Ctrl+L), back/forward/up, history.
 - **Grid/list views**, virtualized painting (only visible cells drawn), type-ahead jump.
 - **Sidecar preview pack**: thumbnails/posters are stored in `.previews.pack`
