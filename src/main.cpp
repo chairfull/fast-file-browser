@@ -567,6 +567,31 @@ public:
         double years = secs / (86400.0 * 365);
         return QString("%1 years ago").arg(years, 0, 'f', years < 2 ? 1 : 0);
     }
+    void setClipEmb(const QVector<float> &e) { m_clipEmb = e; }
+    static QStringList zeroShotLabels(const QVector<float> &emb) {
+        static const char *kLabels[] = {
+            "person", "face", "dog", "cat", "animal", "bird", "car", "vehicle",
+            "building", "house", "city", "street", "beach", "ocean", "forest",
+            "mountain", "sky", "sunset", "food", "drink", "flower", "plant",
+            "tree", "snow", "night", "indoor", "room", "screenshot", "text",
+            "drawing", "cartoon", "landscape", "portrait", "group of people",
+            "water", "fire", "weapon", "boat", "airplane", "train"};
+        static QVector<QVector<float>> labelEmbs;
+        if (labelEmbs.isEmpty())
+            for (const char *l : kLabels)
+                labelEmbs.push_back(Embed::text(QString("a photo of ") + l));
+        QVector<QPair<float, QString>> scored;
+        for (int i = 0; i < labelEmbs.size(); ++i)
+            if (!labelEmbs[i].isEmpty())
+                scored.push_back({Embed::cosine(emb, labelEmbs[i]), kLabels[i]});
+        std::sort(scored.begin(), scored.end(),
+                  [](const auto &a, const auto &b) { return a.first > b.first; });
+        QStringList out;
+        for (int i = 0; i < qMin(3, int(scored.size())); ++i)
+            out << QString("%1 %2%").arg(scored[i].second)
+                       .arg(int(scored[i].first * 100));
+        return out;
+    }
     void toggleInfo() {
         g_previewInfo = !g_previewInfo;
         QSettings().setValue("previewInfo", g_previewInfo);
@@ -586,6 +611,10 @@ public:
             int t = int(m_mpv->duration());
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
+        }
+        if (!m_clipEmb.isEmpty()) {
+            QStringList labels = zeroShotLabels(m_clipEmb);
+            if (!labels.isEmpty()) lines << "🏷 " + labels.join(", ");
         }
         lines << relativeTime(fi.lastModified()) + "  (" +
                      fi.lastModified().toString("yyyy-MM-dd") + ")";
@@ -832,6 +861,7 @@ private:
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
+    QVector<float> m_clipEmb;
     MpvWidget *m_mpv;
     ProgressBar *m_bar;
     bool m_isVideo = false;
@@ -1876,6 +1906,7 @@ public:
                                 if (!clip.isEmpty()) e.clipEmb = clip;
                             }
                     ++m_embDone;
+                    update();
                     emit embedProgress(m_embDone, m_embTotal);
                     if ((m_simActive || m_filterQuery.contains("sem:")) &&
                         (m_embDone == m_embTotal || m_embDone % 20 == 0))
@@ -2062,6 +2093,12 @@ protected:
                     }
                 } else {
                     drawGeneric(p, box, e);
+                }
+                if (!e.dinoEmb.isEmpty() || !e.clipEmb.isEmpty()) {
+                    bool both = !e.dinoEmb.isEmpty() && !e.clipEmb.isEmpty();
+                    p.setPen(QPen(QColor(0, 0, 0, 140), 1));
+                    p.setBrush(both ? QColor(255, 80, 180) : QColor(255, 80, 180, 110));
+                    p.drawEllipse(QPoint(r.right() - 9, r.top() + 9), 5, 5);
                 }
                 // Name + size overlaid on the preview itself (hover shows it clear).
                 QRect strip(r.x(), r.bottom() - 13, r.width(), 14);
@@ -2298,6 +2335,7 @@ protected:
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
         m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
+        m_preview->setClipEmb(e.clipEmb);
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
