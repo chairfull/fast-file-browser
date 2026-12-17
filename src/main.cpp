@@ -467,9 +467,9 @@ public:
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
             "color:rgba(255,255,255,235);padding:22px 10px 22px 34px;border:none;"
-            "background:qradialgradient(cx:1,cy:0.5,radius:1.15,fx:1,fy:0.5,"
-            "stop:0 rgba(0,0,0,175),stop:0.55 rgba(0,0,0,130),"
-            "stop:1 rgba(0,0,0,0));");
+            "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
+            "stop:0 rgba(0,0,0,0),stop:0.45 rgba(0,0,0,120),"
+            "stop:1 rgba(0,0,0,180));");
         m_info->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
