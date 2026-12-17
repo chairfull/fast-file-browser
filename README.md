@@ -50,6 +50,9 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
   `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
   Esc clears. Also works over search results.
+- **Sound toggle** in the menu bar (🔇 Muted / 🔊 Sound, remembered): ON loads
+  and plays preview audio — hover music/SFX to audition (waveform thumbnails,
+  wheel scrub, Space pause); OFF never loads the audio track, snappier previews.
 - **Sorting**: right-click a tab for sort by name/modified/size/type +
   folders-first toggle (per tab).
 - **Cheap content tags** in the filter: `tag:face` (skin tones), `tag:plants`,

@@ -14,6 +14,7 @@
 #include <QWidget>
 #include <QScrollBar>
 #include <QPainter>
+#include <QPainterPath>
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QKeyEvent>
@@ -70,8 +71,9 @@
 
 static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
+static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 
-enum class Kind { Dir, Image, Video, Text, Other };
+enum class Kind { Dir, Image, Video, Text, Audio, Other };
 static Kind kindOf(const QString &name, bool isDir) {
     if (isDir) return Kind::Dir;
     static const QStringList img = {"jpg","jpeg","png","gif","webp","bmp","avif","jxl","tif","tiff","svg","heic","heif"};
@@ -83,6 +85,8 @@ static Kind kindOf(const QString &name, bool isDir) {
         "sh","bash","py","js","ts","c","h","cpp","hpp","rs","go","java","html","css","yml","yaml",
         "toml","srt","nfo","gd","lua","pl","rb","php","sql","diff","patch","gitignore","env"};
     if (txt.contains(ext)) return Kind::Text;
+    static const QStringList aud = {"mp3","flac","ogg","oga","wav","m4a","opus","aac","wma","aiff","mid","midi"};
+    if (aud.contains(ext)) return Kind::Audio;
     return Kind::Other;
 }
 static QString humanSize(qint64 n) {
@@ -186,6 +190,24 @@ static QImage makeVideoPoster(const QString &path) {
     return {};
 }
 
+
+static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) {
+    // Waveform of the first 30s (bounded decode cost), dark bg.
+    QProcess proc;
+    QString filter = QString("aformat=channel_layouts=mono,showwavespic=s=%1x%2:colors=0x7fd4ff")
+                         .arg(size.width()).arg(size.height());
+    proc.start("ffmpeg", {"-v", "quiet", "-t", "30", "-i", path,
+                          "-filter_complex", filter, "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "-"});
+    if (!proc.waitForFinished(8000)) { proc.kill(); return {}; }
+    QImage img = QImage::fromData(proc.readAllStandardOutput());
+    if (img.isNull()) return {};
+    QImage out(size, QImage::Format_RGB32);
+    out.fill(QColor(20, 22, 28));
+    QPainter p(&out);
+    p.drawImage(0, 0, img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+    return out;
+}
 static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
@@ -229,8 +251,9 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
                 img = makeImageThumb(fi.absoluteFilePath());
             } else {
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
+                // Pack posters only: generating video posters just for a
+                // folder montage starves the thumbnail queue.
                 img = subPack.readThumb(fi.fileName(), fi.lastModified().toSecsSinceEpoch(), fi.size());
-                if (img.isNull()) img = makeVideoPoster(fi.absoluteFilePath());
             }
             if (!img.isNull()) thumbs.push_back(img);
         }
@@ -297,7 +320,7 @@ static int filterScore(const QString &name, const QString &path, bool isDir,
         if (tok.startsWith("type:")) {
             QString t = tok.mid(5);
             bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
-                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "file" && !isDir);
+                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "audio" && kind == Kind::Audio) || (t == "file" && !isDir);
             if (!ok) return 0;
             total += 100;
         } else if (tok.startsWith("ext:")) {
@@ -421,6 +444,8 @@ public:
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
         QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88));
+        m_image->setPixmap(QPixmap()); // never show the previous file's preview
+        m_image->setText(m_name);
         if (!placeholder.isNull()) {
             QPixmap pm = placeholder.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
@@ -453,7 +478,8 @@ public:
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
         QSize cap(qMin(760, int(avail.width() * 0.88)), int(avail.height() * 0.88));
-        // Placeholder from current thumb if any, then generate bigger async.
+        m_image->setPixmap(QPixmap()); // clear previous preview immediately
+        m_image->setText(m_name);
         setFixedSize(cap.width() / 2, cap.height() / 2);
         placeAt(cursor);
         show(); raise();
@@ -462,7 +488,13 @@ public:
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor] {
             QImage img = watcher->result();
             watcher->deleteLater();
-            if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
+            if (m_path != p || m_isVideo || !isVisible()) return;
+            if (img.isNull()) { // empty folder / unreadable: say so, don't keep old preview
+                m_image->setText(m_name + "\n(no preview)");
+                setFixedSize(320, 120);
+                placeAt(cursor);
+                return;
+            }
             m_image->setPixmap(QPixmap::fromImage(img));
             setFixedSize(img.size());
             placeAt(cursor);
@@ -472,6 +504,21 @@ public:
                             : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
     }
+    void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
+        m_isVideo = true; // scrub/pause/progress machinery applies
+        m_path = path; m_name = QFileInfo(path).fileName();
+        m_image->show(); m_mpv->hide();
+        m_bar->label = m_name;
+        if (!thumb.isNull())
+            m_image->setPixmap(thumb.scaled(600, 300, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        else { m_image->setPixmap(QPixmap()); m_image->setText("♪ " + m_name); }
+        setFixedSize(600, 300 + 18);
+        m_bar->show();
+        placeAt(cursor);
+        show(); raise();
+        m_mpv->setMuted(!g_soundEnabled);
+        m_mpv->playFile(path);
+    }
     void showVideo(const QString &path, const QPoint &cursor) {
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         m_image->hide(); m_mpv->show(); m_bar->show();
@@ -479,7 +526,7 @@ public:
         resizeToFit(854, 480);
         placeAt(cursor);
         show(); raise();
-        m_mpv->setMuted(true);
+        m_mpv->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
     void closePreview() { m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
@@ -517,13 +564,20 @@ public:
     bool isVideo() const { return m_isVideo; }
     QString path() const { return m_path; }
     MpvWidget *mpv() { return m_mpv; }
+    double scrubStep(bool shift) const {
+        double dur = m_mpv->duration();
+        if (dur <= 0) return shift ? 30.0 : 5.0;
+        return shift ? qBound(5.0, dur * 0.06, 60.0)
+                     : qBound(0.5, dur * 0.01, 15.0);
+    }
 signals:
     void stepFile(int delta);
     void closed();
 protected:
+
     void wheelEvent(QWheelEvent *e) override {
         if (!m_isVideo) return;
-        double step = (e->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
+        double step = scrubStep(e->modifiers() & Qt::ShiftModifier);
         m_mpv->seekRelative(e->angleDelta().y() > 0 ? step : -step);
         e->accept();
     }
@@ -830,7 +884,8 @@ public:
             for (auto &e : m_entries) if (e.thumb.isNull()) e.thumbRequested = false;
             requestVisibleThumbs();
         });
-        m_pool.setMaxThreadCount(2); // visible-only work, capped: heat budget
+        m_pool.setMaxThreadCount(2);
+        m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
         m_hoverTimer.setSingleShot(true);
         m_hoverTimer.setInterval(350);
         connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
@@ -895,13 +950,7 @@ public:
             e.kind = kindOf(e.name, e.isDir);
             fresh.push_back(std::move(e));
         }
-        QCollator coll;
-        coll.setNumericMode(true);
-        coll.setCaseSensitivity(Qt::CaseInsensitive);
-        std::sort(fresh.begin(), fresh.end(), [&](const Entry &a, const Entry &b) {
-            if (a.isDir != b.isDir) return a.isDir;
-            return coll.compare(a.name, b.name) < 0;
-        });
+        sortEntries(fresh);
         if (!resetScroll && path == m_dir && fresh.size() == m_entries.size()) {
             bool same = true;
             for (int i = 0; i < fresh.size(); ++i)
@@ -1134,11 +1183,11 @@ protected:
     }
     SortMode sortMode() const { return m_sortMode; }
     bool dirsFirst() const { return m_dirsFirst; }
-    void sortEntries() {
+    void sortEntries(QVector<Entry> &entries) {
         QCollator coll;
         coll.setNumericMode(true);
         coll.setCaseSensitivity(Qt::CaseInsensitive);
-        std::sort(m_entries.begin(), m_entries.end(), [&](const Entry &a, const Entry &b) {
+        std::sort(entries.begin(), entries.end(), [&](const Entry &a, const Entry &b) {
             if (m_dirsFirst && a.isDir != b.isDir) return a.isDir;
             switch (m_sortMode) {
             case SortMode::Name: return coll.compare(a.name, b.name) < 0;
@@ -1181,7 +1230,33 @@ protected:
             QColor fg = (i == m_selected) ? palette().highlightedText().color() : palette().text().color();
             if (m_grid) {
                 QRect box = r;
-                if (!e.thumb.isNull()) {
+                if (!e.thumb.isNull() && e.isDir) {
+                    // Montage clipped into a folder silhouette: tab + body,
+                    // with a darker folder plate peeking out behind.
+                    QRect body = box.adjusted(5, 16, -5, -5);
+                    QPainterPath shape;
+                    shape.addRoundedRect(body, 6, 6);
+                    QPainterPath tab;
+                    tab.addRoundedRect(QRect(body.x(), box.y() + 5, body.width() * 45 / 100, 18), 5, 5);
+                    shape = shape.united(tab);
+                    p.save();
+                    p.translate(3, -3);
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(QColor(196, 144, 44));
+                    p.drawPath(shape);
+                    p.restore();
+                    QSize s = e.thumb.size().scaled(body.size(), Qt::KeepAspectRatioByExpanding);
+                    QRect tr(QPoint(body.center().x() - s.width() / 2, body.center().y() - s.height() / 2), s);
+                    p.save();
+                    p.setClipPath(shape);
+                    p.drawPixmap(tr, e.thumb);
+                    p.setBrush(QColor(240, 190, 80, 70)); // folder tint
+                    p.drawRect(box);
+                    p.restore();
+                    p.setPen(QPen(QColor(240, 190, 80), 2));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawPath(shape);
+                } else if (!e.thumb.isNull()) {
                     // Fill the cell (crop overflow) — minimal blank space.
                     QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatioByExpanding);
                     QRect tr(QPoint(box.center().x() - s.width() / 2, box.center().y() - s.height() / 2), s);
@@ -1189,12 +1264,6 @@ protected:
                     p.setClipRect(box);
                     p.drawPixmap(tr, e.thumb);
                     p.restore();
-                    if (e.isDir) {
-                        p.setBrush(QColor(240, 190, 80, 230)); p.setPen(Qt::NoPen);
-                        p.drawRoundedRect(QRect(box.x() + 3, box.y() + 3, 22, 15), 3, 3);
-                        p.setBrush(QColor(250, 215, 130));
-                        p.drawRoundedRect(QRect(box.x() + 3, box.y() + 1, 11, 6), 2, 2);
-                    }
                     if (e.kind == Kind::Video) {
                         p.setBrush(QColor(0, 0, 0, 120)); p.setPen(Qt::NoPen);
                         p.drawEllipse(box.center() + QPoint(0, -10), 15, 15);
@@ -1311,7 +1380,7 @@ protected:
             if (e.isDir && e.dirCount < 0 && !e.countRequested) {
                 e.countRequested = true;
                 QString path = e.path;
-                m_pool.start([this, gen, path] {
+                m_countPool.start([this, gen, path] {
                     qint64 count = 0;
                     QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot,
                                     QDirIterator::Subdirectories);
@@ -1335,15 +1404,28 @@ protected:
             QString name = e.name, path = e.path;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
-            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind] {
+            bool searchMode = m_searchMode;
+            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode] {
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
-                QImage img = packCopy.readThumb(name, mtime, size);
+                QImage img;
+                if (searchMode) {
+                    // Results span folders: read each result's own folder
+                    // pack (read-only, no generation/writes from search).
+                    PreviewPack pack;
+                    pack.load(QFileInfo(path).absolutePath());
+                    // Pack keys are bare filenames; search entry names are rel paths.
+                    img = pack.readThumb(QFileInfo(path).fileName(), mtime, size);
+                    if (img.isNull()) return;
+                } else {
+                    img = packCopy.readThumb(name, mtime, size);
+                }
                 bool generated = false;
                 QByteArray jpeg;
                 if (img.isNull()) {
                     img = kind == Kind::Image ? makeImageThumb(path)
                         : kind == Kind::Video ? makeVideoPoster(path)
                         : kind == Kind::Text ? makeTextThumb(path)
+                        : kind == Kind::Audio ? makeAudioThumb(path)
                         : makeFolderThumb(path);
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
@@ -1374,6 +1456,7 @@ protected:
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), true);
         else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), false);
+        else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
     }
     void stepHover(int delta) {
         int i = m_hover;
@@ -1442,7 +1525,7 @@ protected:
     void wheelEvent(QWheelEvent *ev) override {
         if (m_preview->isVisible() && m_preview->isVideo()) {
             // Wheel over the grid while previewing scrubs the movie (Imagus-style).
-            double step = (ev->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
+            double step = m_preview->scrubStep(ev->modifiers() & Qt::ShiftModifier);
             m_preview->mpv()->seekRelative(ev->angleDelta().y() > 0 ? step : -step);
             ev->accept();
             return;
@@ -1653,6 +1736,7 @@ private:
     bool m_dirsFirst = true;
     PreviewPack m_pack;
     QThreadPool m_pool;
+    QThreadPool m_countPool;
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1;
@@ -1917,6 +2001,7 @@ public:
         resize(1280, 820);
         QSettings settings("photon", "photon");
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
+        g_soundEnabled = settings.value("sound", false).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
         m_showSize = settings.value("showSize", true).toBool();
@@ -2192,6 +2277,17 @@ private:
         });
         viewMenu->addAction("Focus Search", QKeySequence("Ctrl+F"), this, [this] {
             m_searchEdit->setFocus(); m_searchEdit->selectAll();
+        });
+        // Quick sound toggle right in the menu bar (not a dropdown):
+        // ON = preview audio loads and plays (music/SFX auditioning),
+        // OFF = audio track never loaded, previews snappier.
+        auto *soundAct = menuBar()->addAction(g_soundEnabled ? "🔊 Sound" : "🔇 Muted");
+        soundAct->setCheckable(true);
+        soundAct->setChecked(g_soundEnabled);
+        connect(soundAct, &QAction::toggled, this, [soundAct](bool on) {
+            g_soundEnabled = on;
+            soundAct->setText(on ? "🔊 Sound" : "🔇 Muted");
+            QSettings("photon", "photon").setValue("sound", on);
         });
         QMenu *help = menuBar()->addMenu("&Help");
         help->addAction("About Photon", this, [this] {
