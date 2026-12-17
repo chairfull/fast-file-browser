@@ -1,7 +1,18 @@
-# Photon — speed-of-light file browser (prototype v1)
+# Photon — a lightning-fast file browser for Ubuntu/Kubuntu
 
-A Dolphin-inspired replacement built for an old PC (FX-6300 / R9 270X / spinning HDD)
-and for browsing inside SiriKali/gocryptfs mounts.
+**Photon is a free and open-source test project** (MIT licensed) aiming at one
+thing: a file browser for Ubuntu/Kubuntu that feels instant — benchmarked
+against the speed of light, not against other file browsers. Opens instantly,
+searches instantly, shows previews instantly, and stays cool on old hardware
+(spinning HDDs, decade-old CPUs/GPUs) and inside encrypted SiriKali/gocryptfs
+mounts where Dolphin regenerates previews and overheats the machine.
+
+It is an experiment, not a Dolphin replacement (yet). Expect rough edges,
+keep Dolphin installed, and test on copies of anything precious — see
+"Safety" below.
+
+![Photon browsing a photos folder](screenshot-photos.png)
+
 
 ## Build & run (Kubuntu/Ubuntu)
 
@@ -50,3 +61,21 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
 - Terminal panel strips ANSI; full-screen TUI apps (vim/top) won't render properly.
 - No split view, no network protocols, no Baloo/tags — Dolphin stays as fallback.
 - HEVC/VP9/AV1 decode is software on R9 270X (no hardware path); H.264 is VAAPI.
+
+## Safety
+
+Photon is a prototype. What it writes, and what to trust:
+
+- **Browsing** writes one thing: `.previews.pack`, a hidden thumbnail cache
+  inside each folder you view (toggle off in the View menu if you don't want
+  writes). Inside a gocryptfs vault it stays encrypted with your files.
+  Search indexing is in-memory only.
+- **File operations** (rename, trash, copy/cut/paste, drag & drop, delete)
+  are implemented but young. Paste never overwrites existing files, delete
+  asks first, trash uses the system trash. Still: test on copies first, and
+  keep using Dolphin for anything irreplaceable until Photon earns trust.
+- Hover previews decode media with libmpv/ffmpeg, same as any media player.
+
+## License
+
+MIT — free to use, copy, modify, and share. See [LICENSE](LICENSE).

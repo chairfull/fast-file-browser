@@ -1026,7 +1026,8 @@ protected:
         Entry e = m_entries[m_selected];
         if (QMessageBox::question(this, "Delete permanently?",
                 "Permanently delete " + e.name + "?") != QMessageBox::Yes) return;
-        bool ok = e.isDir ? QDir(e.path).removeRecursively() : QFile::remove(e.path);
+        bool ok = (e.isDir && !QFileInfo(e.path).isSymLink())
+                      ? QDir(e.path).removeRecursively() : QFile::remove(e.path);
         if (ok) { invalidateIndex(); refresh(); }
     }
     static QStringList &clipPaths() { static QStringList p; return p; }
@@ -1042,6 +1043,7 @@ protected:
     }
     static bool copyRecursive(const QString &src, const QString &dst) {
         QFileInfo fi(src);
+        if (fi.isSymLink()) return QFile::link(fi.symLinkTarget(), dst);
         if (fi.isDir()) {
             QDir().mkpath(dst);
             for (const QFileInfo &child : QDir(src).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
@@ -1056,7 +1058,7 @@ protected:
             QString dst = m_dir + "/" + QFileInfo(src).fileName();
             if (QFile::exists(dst)) { ++skipped; continue; }
             bool ok = move ? (QFile::rename(src, dst) || (copyRecursive(src, dst) &&
-                        (QFileInfo(src).isDir() ? QDir(src).removeRecursively() : QFile::remove(src))))
+                        ((QFileInfo(src).isDir() && !QFileInfo(src).isSymLink()) ? QDir(src).removeRecursively() : QFile::remove(src))))
                            : copyRecursive(src, dst);
             if (ok) ++done; else ++skipped;
         }
@@ -1168,7 +1170,6 @@ public:
             QString name = QFileInfo(p).fileName();
             m_tabs->setTabText(idx, name.isEmpty() ? p : name);
             if (v == view()) syncChrome();
-            m_terminal->cdTo(p);
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
