@@ -3222,6 +3222,48 @@ public:
                 .arg(folders).arg(done).arg(skipped);
         }));
     }
+    void relinkPinboard() {
+        // Other tools moved files: find by size + sha256 under home, update JSON.
+        auto *watcher = new QFutureWatcher<int>(this);
+        connect(watcher, &QFutureWatcher<int>::finished, this, [this, watcher] {
+            if (watcher->result() > 0) {
+                emit status(QString("Pinboard: relinked %1 moved files by hash")
+                                .arg(watcher->result()));
+                openPinboard();
+            }
+            watcher->deleteLater();
+        });
+        watcher->setFuture(QtConcurrent::run([] {
+            QJsonArray items = loadPinboard();
+            int fixed = 0;
+            for (int i = 0; i < items.size(); ++i) {
+                QJsonObject o = items[i].toObject();
+                if (QFile::exists(o["path"].toString())) continue;
+                qint64 size = o["size"].toVariant().toLongLong();
+                QString hash = o["sha256"].toString();
+                QVector<QString> stack{QDir::homePath()};
+                QString found;
+                while (!stack.isEmpty() && found.isEmpty()) {
+                    QString dir = stack.takeLast();
+                    for (const QFileInfo &fi : QDir(dir).entryInfoList(
+                             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort)) {
+                        if (fi.isDir() && !fi.isSymLink()) stack.push_back(fi.filePath());
+                        else if (fi.size() == size && fileSha256(fi.filePath()) == hash) {
+                            found = fi.filePath();
+                            break;
+                        }
+                    }
+                }
+                if (!found.isEmpty()) {
+                    o["path"] = found;
+                    items[i] = o;
+                    ++fixed;
+                }
+            }
+            if (fixed) savePinboard(items);
+            return fixed;
+        }));
+    }
     void openPinboard() {
         QJsonArray items = loadPinboard();
         m_entries.clear();
@@ -3245,6 +3287,7 @@ public:
         m_offset = 0;
         updateScroll(); update();
         requestVisibleThumbs();
+        if (missing > 0) relinkPinboard();
         emit status(QString("Pinboard: %1 items%2 — %3")
                         .arg(m_entries.size())
                         .arg(missing ? QString(", %1 missing (hash relink pending)").arg(missing) : "")
