@@ -48,6 +48,7 @@
 #include <QXmlStreamReader>
 #include <QRegularExpression>
 #include <QSlider>
+#include <QLibrary>
 #include <QPushButton>
 #include <QGridLayout>
 #include <clocale>
@@ -324,6 +325,8 @@ public:
         lay->addWidget(m_mpv);
         lay->addWidget(m_bar);
         connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
+        for (QWidget *child : findChildren<QWidget *>())
+            child->setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
             m_bar->frac = dur > 0 ? pos / dur : 0;
             auto fmt = [](double s) {
@@ -384,6 +387,37 @@ public:
         m_mpv->playFile(path);
     }
     void closePreview() { m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
+protected:
+    void showEvent(QShowEvent *e) override {
+        QWidget::showEvent(e);
+        makeInputTransparent();
+    }
+    // Zero input blocking: on X11, give the window an empty input shape so
+    // the pointer never sees it at all (WA_TransparentForMouseEvents alone
+    // still generates leave events on the window underneath when the
+    // preview appears over the cursor). Wayland uses the Qt attribute.
+    void makeInputTransparent() {
+        if (QGuiApplication::platformName() != "xcb") return;
+        using ShapeFn = int (*)(void *, unsigned long, int, int, int, void *, int, int, int);
+        using FlushFn = int (*)(void *);
+        static ShapeFn shape = nullptr;
+        static FlushFn flush = nullptr;
+        static void *display = nullptr;
+        if (!shape) {
+            QLibrary xext("libXext.so.6");
+            QLibrary x11("libX11.so.6");
+            shape = reinterpret_cast<ShapeFn>(xext.resolve("XShapeCombineRectangles"));
+            flush = reinterpret_cast<FlushFn>(x11.resolve("XFlush"));
+            if (auto *native = qApp->nativeInterface<QNativeInterface::QX11Application>())
+                display = native->display();
+        }
+        if (shape && display) {
+            // ShapeInput=2, ShapeSet=0, no rectangles = empty input region
+            shape(display, winId(), 2, 0, 0, nullptr, 0, 0, 0);
+            if (flush) flush(display);
+        }
+    }
+public:
     bool isVideo() const { return m_isVideo; }
     QString path() const { return m_path; }
     MpvWidget *mpv() { return m_mpv; }
@@ -1157,6 +1191,11 @@ protected:
         m_scroll->setValue(m_offset - ev->angleDelta().y() / 2);
     }
     void leaveEvent(QEvent *) override {
+        // Preview appearing over the cursor can generate a spurious leave
+        // even though the cursor is still inside the grid. Only treat it
+        // as a real exit when the cursor is actually outside.
+        QRect global(mapToGlobal(QPoint(0, 0)), size());
+        if (global.contains(QCursor::pos())) return;
         m_hoverTimer.stop();
         m_preview->closePreview();
         m_hover = -1;
@@ -1640,18 +1679,17 @@ public:
         });
         m_searchEdit = new QLineEdit(this);
         m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
-        m_searchEdit->setMinimumWidth(200);
-        toolbar->addWidget(m_searchEdit);
+        m_searchEdit->setMinimumWidth(180);
+        m_searchEdit->setMaximumWidth(340);
         m_searchDebounce.setSingleShot(true);
         m_searchDebounce.setInterval(60);
         connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
         connect(&m_searchDebounce, &QTimer::timeout, this, [this] { view()->search(m_searchEdit->text()); });
         m_filterEdit = new QLineEdit(this);
-        m_filterEdit->setPlaceholderText("Filter: fruit apple · *.mp4 · type:video · size:>100mb  (Esc clears)");
-        m_filterEdit->setMinimumWidth(320);
-        m_filterEdit->hide();
+        m_filterEdit->setPlaceholderText("Filter (Ctrl+I): fruit apple · *.mp4 · type:video · size:>100mb");
+        m_filterEdit->setMinimumWidth(240);
+        m_filterEdit->setMaximumWidth(460);
         m_filterEdit->installEventFilter(this);
-        toolbar->addWidget(m_filterEdit);
         m_filterDebounce.setSingleShot(true);
         m_filterDebounce.setInterval(30);
         connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { m_filterDebounce.start(); });
@@ -1660,7 +1698,6 @@ public:
         m_colorBtn = new QPushButton("🎨 Colour", this);
         m_colorBtn->setCheckable(true);
         m_colorBtn->setToolTip("Filter/search by colour (palette + hue picker)");
-        toolbar->addWidget(m_colorBtn);
         m_colorPopup = new ColorPopup(this);
         connect(m_colorBtn, &QPushButton::clicked, this, [this] {
             if (m_colorBucket >= 0 && !m_colorBtn->isChecked()) {
@@ -1668,7 +1705,7 @@ public:
                 return;
             }
             m_colorBtn->setChecked(m_colorBucket >= 0);
-            QPoint pos = m_colorBtn->mapToGlobal(QPoint(0, m_colorBtn->height()));
+            QPoint pos = m_colorBtn->mapToGlobal(QPoint(0, -m_colorPopup->sizeHint().height()));
             m_colorPopup->move(pos);
             m_colorPopup->show();
             m_colorPopup->raise();
@@ -1723,6 +1760,10 @@ public:
         });
         setCentralWidget(hsplit);
 
+        // Always-visible bottom line: filter, search, colour.
+        statusBar()->addPermanentWidget(m_filterEdit, 2);
+        statusBar()->addPermanentWidget(m_searchEdit, 2);
+        statusBar()->addPermanentWidget(m_colorBtn, 0);
         buildMenus();
         addTab(startDir);
         statusBar()->showMessage("Photon ready");
@@ -1774,7 +1815,6 @@ protected:
             if (k->key() == Qt::Key_Escape) {
                 m_filterEdit->clear();
                 view()->setFilter("");
-                m_filterEdit->hide();
                 view()->setFocus();
                 return true;
             }
@@ -1832,7 +1872,6 @@ private:
             m_pathEdit->setFocus(); m_pathEdit->selectAll();
         });
         viewMenu->addAction("Filter", QKeySequence("Ctrl+I"), this, [this] {
-            m_filterEdit->show();
             m_filterEdit->setFocus();
             m_filterEdit->selectAll();
         });
