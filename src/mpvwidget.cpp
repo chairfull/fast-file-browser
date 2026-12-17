@@ -176,4 +176,3 @@ void MpvWidget::setMuted(bool muted) {
     mpv_set_property_string(m_mpv, "aid", muted ? "no" : "auto");
     mpv_set_property_string(m_mpv, "mute", muted ? "yes" : "no");
 }
-#include "mpvwidget.moc"

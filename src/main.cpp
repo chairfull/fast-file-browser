@@ -1833,7 +1833,7 @@ public:
         PreviewPack dinoPack, clipPack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
         clipPack.load(m_dir, ".embeddings-clip.pack");
-        quint64 gen = m_generation;
+        quint64 gen = ++m_embGen;
         QString dir = m_dir;
         m_embDone = 0; m_embTotal = 0;
         for (auto &e : m_baseEntries) {
@@ -1850,7 +1850,7 @@ public:
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
             m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip] {
-                if (gen != m_generation) return;
+                if (gen != m_embGen) return;
                 QImage img = kind == Kind::Image ? decodeImage(path, 512)
                                                  : makeVideoPoster(path);
                 QVector<float> dino, clip;
@@ -1859,7 +1859,7 @@ public:
                     if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                 }
                 QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip] {
-                    if (gen != m_generation) return;
+                    if (gen != m_embGen) return;
                     if (!dino.isEmpty()) {
                         PreviewPack p; p.load(dir, ".embeddings-dino.pack");
                         p.append(name, mtime, size, embToBytes(dino));
@@ -2292,7 +2292,6 @@ protected:
     void showHover() {
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
-        QRect cell = cellRect(m_hover);
         // Client area only: preview must not cover the titlebar buttons.
         m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
@@ -2836,6 +2835,7 @@ private:
     QThreadPool m_countPool;
     QThreadPool m_embPool;
     int m_embDone = 0, m_embTotal = 0;
+    quint64 m_embGen = 0; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
