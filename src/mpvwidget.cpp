@@ -63,9 +63,12 @@ void MpvWidget::onMpvUpdate(void *ctx) {
 void MpvWidget::renderFrame() {
     if (!m_render || width() <= 0 || height() <= 0) return;
     if (!(mpv_render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME)) return;
-    if (m_frame.size() != size())
-        m_frame = QImage(size(), QImage::Format_RGB32);
-    int dims[2] = {width(), height()};
+    // Render at unrotated dims; paint rotates. Rendering into the swapped
+    // widget size would warp the aspect ratio.
+    QSize renderSize = (m_rot % 2) ? QSize(height(), width()) : size();
+    if (m_frame.size() != renderSize)
+        m_frame = QImage(renderSize, QImage::Format_RGB32);
+    int dims[2] = {renderSize.width(), renderSize.height()};
     size_t stride = size_t(m_frame.bytesPerLine());
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_SW_SIZE, dims},
