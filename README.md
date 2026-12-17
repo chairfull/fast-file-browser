@@ -10,7 +10,7 @@ Built for old hardware, spinning disks, and SiriKali/gocryptfs vaults.
 
 ## Why it's fast
 
-- Previews cached in each folder (`.previews.pack`). No redoing. No plaintext thumbnails leaking from vaults.
+- Previews cached in each folder (`.photon.pack`). No redoing. No plaintext thumbnails leaking from vaults.
 - Only visible items generate previews. Scrolling reprioritises.
 - Virtualised grid. No per-item widgets.
 - Filename index in memory. Search ranks exact matches first.
@@ -37,7 +37,7 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-ut
 
 ## Safety
 
-- Browsing writes `.previews.pack` per folder (toggleable). Embedding packs too, if models downloaded.
+- Browsing writes `.photon.pack` per folder (toggleable). Embedding packs too, if models downloaded.
 - Move/copy never overwrites without your pre-scanned decision. Cross-drive copies verify before deleting source.
 - File operations are young. Test on copies. Dolphin for irreplaceable stuff.
 - `./build/photon --test-transfer` runs sandbox transfer tests.

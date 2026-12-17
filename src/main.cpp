@@ -75,7 +75,12 @@
 #include "mpvwidget.h"
 #include "embed.h"
 
-static const char *kPackName = ".previews.pack";
+static const char *kPackName = ".photon.pack"; // one pack per folder, typed records
+static bool isPackFile(const QString &name) {
+    return name == ".photon.pack" || name == ".previews.pack" ||
+           name == ".embeddings-dino.pack" || name == ".embeddings-clip.pack" ||
+           name == ".ocr.pack";
+}
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
@@ -111,16 +116,21 @@ static QString humanSize(qint64 n) {
 // Append-only record log: name, mtime, size, jpeg bytes. Last record wins.
 // Scan reads only headers (seeking over image data), so opening a folder
 // with 10k cached previews is one sequential pass over a single file.
-struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; };
+struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; QString file; };
 struct PreviewPack {
     QString dir;
-    QString packFile = kPackName;
+    QString prefix = "thumb:"; // record type inside the unified pack
     QHash<QString, PackRecord> index;
     bool loaded = false;
-    QString filePath() const { return dir + "/" + packFile; }
-    void load(const QString &d, const QString &file = kPackName) {
-        dir = d; packFile = file; index.clear(); loaded = true;
-        QFile f(filePath());
+    QString filePath() const { return dir + "/" + kPackName; }
+    static QString prefixFor(const QString &legacyFile) {
+        if (legacyFile.contains("dino")) return "dino:";
+        if (legacyFile.contains("clip")) return "clip:";
+        if (legacyFile.contains("ocr")) return "ocr:";
+        return "thumb:";
+    }
+    void loadFile(const QString &path, bool typed) {
+        QFile f(path);
         if (!f.open(QIODevice::ReadOnly)) return;
         QDataStream in(&f);
         in.setByteOrder(QDataStream::LittleEndian);
@@ -134,23 +144,31 @@ struct PreviewPack {
             qint64 mtime = 0, size = 0; quint32 imgLen = 0;
             in >> mtime >> size >> imgLen;
             if (in.status() != QDataStream::Ok || imgLen > 64u * 1024 * 1024) break;
-            PackRecord r; r.offset = f.pos(); r.len = imgLen; r.mtime = mtime; r.size = size;
-            index.insert(QString::fromUtf8(name), r);
+            QString key = QString::fromUtf8(name);
+            PackRecord r; r.offset = f.pos(); r.len = imgLen; r.mtime = mtime;
+            r.size = size; r.file = path;
+            if (typed) {
+                if (key.startsWith(prefix)) index.insert(key.mid(prefix.size()), r);
+            } else {
+                index.insert(key, r);
+            }
             f.seek(f.pos() + imgLen);
         }
     }
-    // Called from worker threads: opens its own handle.
+    // file = legacy pack name selecting the record type; data now lives in
+    // the single .photon.pack, legacy files are read as fallback.
+    void load(const QString &d, const QString &file = ".previews.pack") {
+        dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
+        if (file != kPackName) loadFile(dir + "/" + file, false);
+        loadFile(filePath(), true); // unified wins over legacy
+    }
     QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
-        auto it = index.constFind(name);
-        if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
-        QFile f(filePath());
-        if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
-        return QImage::fromData(f.read(it->len), "JPEG");
+        return QImage::fromData(readRaw(name, mtime, size), "JPEG");
     }
     QByteArray readRaw(const QString &name, qint64 mtime, qint64 size) const {
         auto it = index.constFind(name);
         if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
-        QFile f(filePath());
+        QFile f(it->file);
         if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
         return f.read(it->len);
     }
@@ -165,7 +183,7 @@ struct PreviewPack {
         bool exists = f.exists();
         if (!f.open(QIODevice::Append)) return;
         if (!exists) f.write("PHOTONPK1\n", 10);
-        QByteArray nameUtf8 = name.toUtf8();
+        QByteArray nameUtf8 = (prefix + name).toUtf8();
         QDataStream out(&f);
         out.setByteOrder(QDataStream::LittleEndian);
         out << quint32(nameUtf8.size());
@@ -173,7 +191,7 @@ struct PreviewPack {
         out << mtime << size << quint32(jpeg.size());
         qint64 off = f.pos();
         f.write(jpeg);
-        index.insert(name, PackRecord{off, quint32(jpeg.size()), mtime, size});
+        index.insert(name, PackRecord{off, quint32(jpeg.size()), mtime, size, filePath()});
     }
 };
 
@@ -481,7 +499,7 @@ static QVector<IndexEntry> buildIndex(const QString &root, std::atomic<int> *pro
         const auto infos = d.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
                                            QDir::NoSort);
         for (const QFileInfo &fi : infos) {
-            if (fi.fileName() == kPackName) continue;
+            if (isPackFile(fi.fileName())) continue;
             QString rel = fi.filePath().mid(root.size() + 1);
             out.push_back({rel, fi.fileName().toLower(), rel.toLower(), fi.isDir()});
             if (progress) progress->fetch_add(1);
@@ -1619,7 +1637,7 @@ public:
         QVector<Entry> fresh;
         fresh.reserve(infos.size());
         for (const QFileInfo &fi : infos) {
-            if (fi.fileName() == kPackName) continue;
+            if (isPackFile(fi.fileName())) continue;
             Entry e;
             e.name = fi.fileName(); e.path = fi.filePath(); e.isDir = fi.isDir();
             e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
@@ -1774,7 +1792,7 @@ public:
         if (!semExplicit && m_filterQuery.trimmed().size() >= 3 &&
             tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
             semQuery = m_filterQuery.trimmed(); // plain words search meaning too
-        if (!semQuery.isEmpty()) semEmb = Embed::text(semQuery);
+        if (!semQuery.isEmpty()) semEmb = Embed::textEnsemble(semQuery);
         for (Entry e : m_baseEntries) {
             float score = 1.0f;
             if (!tokens.isEmpty()) {

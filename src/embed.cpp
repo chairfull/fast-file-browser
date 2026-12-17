@@ -265,6 +265,22 @@ QVector<float> text(const QString &query) {
     if (norm > 0) for (float &v : result) v /= float(norm);
     return result;
 }
+QVector<float> textEnsemble(const QString &query) {
+    // CLIP is phrasing/spelling sensitive; averaging caption-style prompts
+    // stabilises matches ("forest" vs "forrest" weirdness).
+    QVector<float> sum;
+    for (const QString &p : {query, "a photo of " + query, "an image of " + query}) {
+        QVector<float> v = text(p);
+        if (v.isEmpty()) continue;
+        if (sum.isEmpty()) sum = v;
+        else for (int i = 0; i < sum.size(); ++i) sum[i] += v[i];
+    }
+    double norm = 0;
+    for (float v : sum) norm += double(v) * v;
+    norm = std::sqrt(norm);
+    if (norm > 0) for (float &v : sum) v /= float(norm);
+    return sum;
+}
 float cosine(const QVector<float> &a, const QVector<float> &b) {
     if (a.size() != b.size() || a.isEmpty()) return -1;
     double s = 0;

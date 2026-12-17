@@ -13,5 +13,6 @@ bool modelAvailable(Model m);
 QString modelsDir();
 QVector<float> image(const QImage &img, Model m);   // L2-normalized, empty on failure
 QVector<float> text(const QString &query);          // MobileCLIP text tower
+QVector<float> textEnsemble(const QString &query);  // averaged prompt phrasings
 float cosine(const QVector<float> &a, const QVector<float> &b);
 } // namespace Embed
