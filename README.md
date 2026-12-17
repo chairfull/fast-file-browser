@@ -44,6 +44,12 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   available, **no audio track by default** for exact seeks). Wheel = scrub
   (Shift = 30s steps), drag progress bar, Space pause, M unmute,
   ←/→ step to prev/next media, Esc closes.
+- **Fuzzy filter** (Ctrl+I, like Dolphin but smarter): filters the current
+  folder as you type. Words match in any order — `fruit apple` finds
+  `apple fruit.jpg` and `fruit_2323_apple.mp4` — with fuzzy subsequence
+  fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
+  `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
+  Esc clears. Also works over search results.
 - **Instant ranked search** (Ctrl+F): filename index built once per folder in
   the background, then ranked per keystroke — exact > prefix > word > substring
   > fuzzy, like web search. Status bar shows ranking time.
