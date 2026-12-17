@@ -1252,6 +1252,7 @@ public:
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
             m_scrollDebounce.start(); // reprioritise thumbs around new viewport
+            refreshHoverAtCursor(); // scrolling moves items under a still cursor
         });
         m_scrollDebounce.setSingleShot(true);
         m_scrollDebounce.setInterval(90);
@@ -1938,7 +1939,26 @@ protected:
         else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
     }
+    void refreshHoverAtCursor() {
+        if (anyDragging()) return;
+        if (m_stepClock.isValid() && m_stepClock.elapsed() < 400) return; // arrow-stepping
+        QPoint pos = mapFromGlobal(QCursor::pos());
+        if (!rect().contains(pos)) return;
+        int i = indexAt(pos);
+        if (i == m_hover) return;
+        bool wasPreviewing = m_preview->isVisible();
+        m_hover = i;
+        update();
+        m_hoverTimer.stop();
+        if (wasPreviewing) {
+            if (i >= 0 && m_entries[i].kind != Kind::Other) showHover();
+            else m_preview->closePreview();
+        } else if (i >= 0 && m_entries[i].kind != Kind::Other) {
+            m_hoverTimer.start();
+        }
+    }
     void stepHover(int delta) {
+        m_stepClock.restart();
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
             i += delta;
@@ -2402,6 +2422,7 @@ private:
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
     QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
+    QElapsedTimer m_stepClock;
     QString m_typeBuffer;
     QFileSystemWatcher *m_watcher;
     HoverPreview *m_preview;
