@@ -24,6 +24,7 @@
 #include <QImageReader>
 #include <QBuffer>
 #include <QProcess>
+#include <QProgressDialog>
 #include <QThreadPool>
 #include <QRunnable>
 #include <QTimer>
@@ -1202,18 +1203,36 @@ static bool removePath(const QString &p) {
     if (fi.isDir() && !fi.isSymLink()) return QDir(p).removeRecursively();
     return QFile::remove(p);
 }
-static bool copyRecursiveSafe(const QString &src, const QString &dst) {
+struct TransferProgress {
+    std::atomic<qint64> doneBytes{0};
+    std::atomic<bool> cancelled{false};
+};
+static bool copyRecursiveSafe(const QString &src, const QString &dst,
+                              TransferProgress *prog = nullptr) {
     QFileInfo fi(src);
     if (fi.isSymLink()) return QFile::link(fi.symLinkTarget(), dst);
     if (fi.isDir()) {
         if (!QDir().mkpath(dst)) return false;
         for (const QFileInfo &child : QDir(src).entryInfoList(
                  QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
-            if (!copyRecursiveSafe(child.filePath(), dst + "/" + child.fileName()))
+            if (!copyRecursiveSafe(child.filePath(), dst + "/" + child.fileName(), prog))
                 return false;
         return true;
     }
-    return QFile::copy(src, dst);
+    QFile in(src), out(dst);
+    if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly)) return false;
+    char buf[1024 * 1024];
+    while (true) {
+        if (prog && prog->cancelled) return false;
+        qint64 n = in.read(buf, sizeof(buf));
+        if (n < 0) return false;
+        if (n == 0) break;
+        if (out.write(buf, n) != n) return false;
+        if (prog) prog->doneBytes += n;
+    }
+    out.close();
+    QFile::setPermissions(dst, fi.permissions());
+    return true;
 }
 static qint64 treeSize(const QString &p) {
     QFileInfo fi(p);
@@ -1266,11 +1285,13 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
                                      bool copy, QVector<UndoOp> *undo = nullptr,
                                      bool forceCopyPath = false,
                                      const QHash<QString, int> *decisions = nullptr,
-                                     QStringList *newConflicts = nullptr) {
+                                     QStringList *newConflicts = nullptr,
+                                     TransferProgress *prog = nullptr) {
     int done = 0, skipped = 0;
     QString dest = QDir::cleanPath(destDir);
     if (!QFileInfo(dest).isDir()) return {0, int(paths.size())};
     for (const QString &rawSrc : paths) {
+        if (prog && prog->cancelled) { ++skipped; continue; }
         QString src = QDir::cleanPath(rawSrc);
         QString dst = dest + "/" + QFileInfo(src).fileName();
         QFileInfo sfi(src);
@@ -1295,12 +1316,13 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         bool ok = false;
         if (!copy && !forceCopyPath && QFile::rename(src, dst)) {
             ok = true; // atomic same-device move
+            if (prog) prog->doneBytes += treeSize(dst);
         } else {
             QString partial = dest + "/.photon-partial-" +
                 QString::number(QCoreApplication::applicationPid()) + "-" +
                 QFileInfo(src).fileName();
             removePath(partial);
-            if (copyRecursiveSafe(src, partial) &&
+            if (copyRecursiveSafe(src, partial, prog) &&
                 treeSize(partial) == treeSize(src) &&
                 QFile::rename(partial, dst)) {
                 ok = copy ? true : removePath(src);
@@ -2856,7 +2878,38 @@ protected:
         }
         QVector<UndoOp> undo;
         QStringList newConflicts;
-        auto r = transferPaths(paths, dest, !move, &undo, false, &decisions, &newConflicts);
+        qint64 totalBytes = 0;
+        for (const QString &p : paths) totalBytes += treeSize(p);
+        QPair<int, int> r;
+        if (totalBytes > 50 * 1024 * 1024) {
+            // Async with progress + cancel; UI stays alive.
+            auto *prog = new TransferProgress;
+            QProgressDialog dlg(move ? "Moving…" : "Copying…", "Cancel", 0, 100, this);
+            dlg.setWindowModality(Qt::WindowModal);
+            dlg.setMinimumDuration(0);
+            auto *watcher = new QFutureWatcher<QPair<int, int>>(this);
+            QTimer poll;
+            connect(&poll, &QTimer::timeout, this, [&] {
+                dlg.setValue(totalBytes ? int(prog->doneBytes * 100 / totalBytes) : 100);
+                if (dlg.wasCanceled()) prog->cancelled = true;
+            });
+            poll.start(100);
+            watcher->setFuture(QtConcurrent::run([paths, dest, move, &undo, decisions, &newConflicts, prog] {
+                return transferPaths(paths, dest, !move, &undo, false, &decisions,
+                                     &newConflicts, prog);
+            }));
+            QEventLoop loop;
+            connect(watcher, &QFutureWatcher<QPair<int, int>>::finished, &loop, &QEventLoop::quit);
+            loop.exec();
+            poll.stop();
+            r = watcher->result();
+            delete watcher;
+            bool cancelled = prog->cancelled;
+            delete prog;
+            if (cancelled) emit status("Transfer cancelled — completed files kept, Ctrl+Z undoes");
+        } else {
+            r = transferPaths(paths, dest, !move, &undo, false, &decisions, &newConflicts);
+        }
         // Folder changed mid-transfer: new conflicts get one dialog at the
         // end (transfer already finished), never a mid-transfer pause.
         if (!newConflicts.isEmpty()) {
