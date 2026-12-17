@@ -1279,6 +1279,30 @@ public:
             m_scrollDebounce.start(); // reprioritise thumbs around new viewport
             refreshHoverAtCursor(); // scrolling moves items under a still cursor
         });
+        connect(&m_scrollAnim, &QTimer::timeout, this, [this] {
+            double diff = m_scrollTarget - m_offset;
+            if (qAbs(diff) < 1.0) {
+                m_scroll->setValue(int(m_scrollTarget));
+                m_scrollAnim.stop();
+                m_scrollVel = 0;
+                return;
+            }
+            double desired = qBound(-90.0, diff * 0.22, 90.0);
+            m_scrollVel += qBound(-6.0, desired - m_scrollVel, 6.0);
+            m_scroll->setValue(qBound(0, int(m_offset + m_scrollVel),
+                                      m_scroll->maximum()));
+        });
+        connect(&m_dragScroll, &QTimer::timeout, this, [this] {
+            QPoint pos = mapFromGlobal(QCursor::pos());
+            if (!rect().contains(pos)) return;
+            const int edge = 56;
+            int speed = 0;
+            if (pos.y() < edge) speed = -int((edge - pos.y()) * 0.55) - 2;
+            else if (pos.y() > height() - edge)
+                speed = int((pos.y() - (height() - edge)) * 0.55) + 2;
+            if (speed)
+                m_scroll->setValue(qBound(0, m_offset + speed, m_scroll->maximum()));
+        });
         m_scrollDebounce.setSingleShot(true);
         m_scrollDebounce.setInterval(90);
         connect(&m_scrollDebounce, &QTimer::timeout, this, [this] {
@@ -2120,7 +2144,9 @@ protected:
             drag->setHotSpot(QPoint(30, 24));
             // Move is the default; Ctrl at release copies; Esc cancels
             // (Qt handles Esc) and the selection stays as it was.
+            m_dragScroll.start(16);
             drag->exec(Qt::CopyAction | Qt::MoveAction, Qt::MoveAction);
+            m_dragScroll.stop();
             m_dragging = false;
             anyDragging() = false;
             m_dropTarget = -1;
@@ -2243,8 +2269,8 @@ protected:
         case Qt::Key_Right: moveSel(1); break;
         case Qt::Key_Up: moveSel(-colsN); break;
         case Qt::Key_Down: moveSel(colsN); break;
-        case Qt::Key_PageDown: moveSel(colsN * 4); break;
-        case Qt::Key_PageUp: moveSel(-colsN * 4); break;
+        case Qt::Key_PageDown: smoothPage(1); break;
+        case Qt::Key_PageUp: smoothPage(-1); break;
         case Qt::Key_Home: m_selected = 0; ensureVisible(0); update(); break;
         case Qt::Key_End: m_selected = int(m_entries.size()) - 1; ensureVisible(m_selected); update(); break;
         case Qt::Key_Return: case Qt::Key_Enter:
@@ -2468,6 +2494,20 @@ public:
         applyFilters();
     }
     bool similarityActive() const { return m_simActive; }
+    void smoothPage(int dir) {
+        int page = qMax(120, height() - 80);
+        if (!m_scrollAnim.isActive()) {
+            m_scrollTarget = m_offset;
+            m_scrollVel = 0;
+            m_scrollAnim.start(16);
+        }
+        m_scrollTarget = qBound(0.0, m_scrollTarget + dir * page,
+                                double(m_scroll->maximum()));
+        int rows = qMax(1, page / (m_grid ? 120 : 26));
+        int target = qBound(0, m_selected + dir * rows * (m_grid ? cols() : 1),
+                            int(m_entries.size()) - 1);
+        if (!m_entries.isEmpty()) { setSingleSelection(target); update(); }
+    }
     void closePreviewIfAny() { m_hoverTimer.stop(); m_preview->closePreview(); }
     void modifierReleased() {
         QPoint pos = mapFromGlobal(QCursor::pos());
@@ -2527,6 +2567,8 @@ private:
     QPoint m_pressPos;
     QStringList m_back, m_forward;
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
+    QTimer m_scrollAnim, m_dragScroll;
+    double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
     QElapsedTimer m_stepClock;
