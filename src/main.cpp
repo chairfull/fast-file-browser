@@ -50,6 +50,7 @@
 #include <QSlider>
 #include <QLibrary>
 #include <QActionGroup>
+#include <QDirIterator>
 #include <QPushButton>
 #include <QGridLayout>
 #include <clocale>
@@ -806,6 +807,8 @@ struct Entry {
     QVector<float> colorHist;
     bool colorKnown = false;
     ImageStats stats;
+    qint64 dirCount = -1; // recursive file count for folders, -1 unknown
+    bool countRequested = false;
 };
 class FileView : public QWidget {
     Q_OBJECT
@@ -847,6 +850,13 @@ public:
     void setGridMode(bool g) { m_grid = g; updateScroll(); update(); requestVisibleThumbs(); }
     bool gridMode() const { return m_grid; }
     void setShowHidden(bool s) { m_showHidden = s; if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false); }
+    void setShowSize(bool s) { m_showSize = s; update(); }
+    void setHideExt(bool s) { m_hideExt = s; update(); }
+    QString displayName(const Entry &e) const {
+        if (!m_hideExt || e.isDir) return e.name;
+        QString base = QFileInfo(e.name).completeBaseName();
+        return base.isEmpty() ? e.name : base;
+    }
 
     void navigate(const QString &path, bool pushHistory = true) {
         QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
@@ -1206,14 +1216,23 @@ protected:
                 p.fillRect(strip, grad);
                 QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
                 p.setPen(Qt::white);
-                QString meta = e.isDir ? "folder" : humanSize(e.size);
-                int metaW = p.fontMetrics().horizontalAdvance(meta) + 8;
+                QString meta;
+                if (m_showSize) {
+                    if (e.isDir)
+                        meta = e.dirCount < 0 ? "…"
+                             : e.dirCount >= 100000 ? "100k+ files"
+                             : QString("%1 file%2").arg(e.dirCount).arg(e.dirCount == 1 ? "" : "s");
+                    else meta = humanSize(e.size);
+                }
+                int metaW = meta.isEmpty() ? 0 : p.fontMetrics().horizontalAdvance(meta) + 8;
                 p.drawText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
                            Qt::AlignLeft | Qt::AlignVCenter,
-                           p.fontMetrics().elidedText(e.name, Qt::ElideMiddle, r.width() - metaW - 6));
-                p.setPen(QColor(255, 255, 255, 190));
-                p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
-                           Qt::AlignRight | Qt::AlignVCenter, meta);
+                           p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6));
+                if (!meta.isEmpty()) {
+                    p.setPen(QColor(255, 255, 255, 190));
+                    p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
+                               Qt::AlignRight | Qt::AlignVCenter, meta);
+                }
                 if (i == m_selected) {
                     p.setPen(QPen(palette().highlight().color(), 3));
                     p.setBrush(Qt::NoBrush);
@@ -1232,10 +1251,13 @@ protected:
                 } else drawGeneric(p, box, e);
                 p.setPen(fg);
                 p.drawText(QRect(r.x() + 46, r.y(), r.width() - 260, r.height()),
-                           Qt::AlignVCenter | Qt::AlignLeft, e.name);
+                           Qt::AlignVCenter | Qt::AlignLeft, displayName(e));
                 p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 170));
                 p.drawText(QRect(r.right() - 210, r.y(), 90, r.height()),
-                           Qt::AlignVCenter | Qt::AlignRight, e.isDir ? "—" : humanSize(e.size));
+                           Qt::AlignVCenter | Qt::AlignRight,
+                           !m_showSize ? "" : e.isDir
+                               ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(e.dirCount))
+                               : humanSize(e.size));
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd"));
@@ -1286,6 +1308,27 @@ protected:
         });
         for (int i : order) {
             Entry &e = m_entries[i];
+            if (e.isDir && e.dirCount < 0 && !e.countRequested) {
+                e.countRequested = true;
+                QString path = e.path;
+                m_pool.start([this, gen, path] {
+                    qint64 count = 0;
+                    QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot,
+                                    QDirIterator::Subdirectories);
+                    while (it.hasNext() && count < 100000) { it.next(); ++count; }
+                    QMetaObject::invokeMethod(this, [this, gen, path, count] {
+                        if (gen != m_generation) return;
+                        for (int j = 0; j < m_entries.size(); ++j)
+                            if (m_entries[j].path == path) {
+                                m_entries[j].dirCount = count;
+                                update(cellRect(j));
+                                break;
+                            }
+                        for (auto &b : m_baseEntries)
+                            if (b.path == path) b.dirCount = count;
+                    }, Qt::QueuedConnection);
+                });
+            }
             if (e.thumbRequested || !e.thumb.isNull()) continue;
             if (e.kind == Kind::Other) continue;
             e.thumbRequested = true;
@@ -1614,6 +1657,7 @@ private:
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1;
     bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
+    bool m_showSize = true, m_hideExt = false;
     QPoint m_pressPos;
     QStringList m_back, m_forward;
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce;
@@ -1875,6 +1919,8 @@ public:
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
+        m_showSize = settings.value("showSize", true).toBool();
+        m_hideExt = settings.value("hideExt", false).toBool();
 
         auto *toolbar = addToolBar("main");
         toolbar->setMovable(false);
@@ -2026,6 +2072,8 @@ public:
         auto *v = new FileView(this);
         v->setGridMode(m_grid);
         v->setShowHidden(m_showHidden);
+        v->setShowSize(m_showSize);
+        v->setHideExt(m_hideExt);
         int i = m_tabs->addTab(v, QFileInfo(dir).fileName().isEmpty() ? dir : QFileInfo(dir).fileName());
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
             int idx = m_tabs->indexOf(v);
@@ -2106,6 +2154,20 @@ private:
                 static_cast<FileView *>(m_tabs->widget(i))->setShowHidden(m_showHidden);
         });
         hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
+        auto *sizeAct = viewMenu->addAction("Show Size / Folder File Count", this, [this] {
+            m_showSize = !m_showSize;
+            QSettings("photon", "photon").setValue("showSize", m_showSize);
+            for (int i = 0; i < m_tabs->count(); ++i)
+                static_cast<FileView *>(m_tabs->widget(i))->setShowSize(m_showSize);
+        });
+        sizeAct->setCheckable(true); sizeAct->setChecked(m_showSize);
+        auto *extAct = viewMenu->addAction("Hide File Extensions", this, [this] {
+            m_hideExt = !m_hideExt;
+            QSettings("photon", "photon").setValue("hideExt", m_hideExt);
+            for (int i = 0; i < m_tabs->count(); ++i)
+                static_cast<FileView *>(m_tabs->widget(i))->setHideExt(m_hideExt);
+        });
+        extAct->setCheckable(true); extAct->setChecked(m_hideExt);
         auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack (.previews.pack in folder)", this, [this] {
             g_sidecarEnabled = !g_sidecarEnabled;
             QSettings("photon", "photon").setValue("sidecar", g_sidecarEnabled);
@@ -2152,7 +2214,7 @@ private:
     ColorPopup *m_colorPopup = nullptr;
     int m_colorBucket = -1;
     QString m_colorName;
-    bool m_grid = true, m_showHidden = false;
+    bool m_grid = true, m_showHidden = false, m_showSize = true, m_hideExt = false;
 };
 
 int main(int argc, char **argv) {
