@@ -1777,7 +1777,9 @@ public:
                 if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
                 if (!m_simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
                     float cos = Embed::cosine(m_simDino, e.dinoEmb);
-                    if (cos < 0.45f && e.path != m_simRefPath) continue;
+                    if (!m_simClip.isEmpty() && !e.clipEmb.isEmpty())
+                        cos = 0.65f * cos + 0.35f * Embed::cosine(m_simClip, e.clipEmb);
+                    if (cos < 0.42f && e.path != m_simRefPath) continue;
                     score = cos * 1000.0f;
                 } else {
                     if (!ensureColor(e) || e.thumb.isNull()) continue;
@@ -1867,10 +1869,10 @@ public:
                           v.size() * int(sizeof(float)));
     }
     void queueEmbeddings() {
-        if (!g_indexingEnabled) { emit embedProgress(-2, -2); return; }
         if (m_searchMode || !isVisible()) return;
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
-        if (!Embed::available()) { emit embedProgress(-1, -1); return; }
+        // Cached embeddings always load (sem:/labels/similarity work with
+        // indexing off); only generating new ones is gated.
         PreviewPack dinoPack, clipPack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
         clipPack.load(m_dir, ".embeddings-clip.pack");
@@ -1883,8 +1885,10 @@ public:
                 e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
             if (e.clipEmb.isEmpty())
                 e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
-            bool needDino = e.dinoEmb.isEmpty() && Embed::modelAvailable(Embed::Model::Dino);
-            bool needClip = e.clipEmb.isEmpty() && Embed::modelAvailable(Embed::Model::Clip);
+            bool needDino = g_indexingEnabled && e.dinoEmb.isEmpty() &&
+                            Embed::modelAvailable(Embed::Model::Dino);
+            bool needClip = g_indexingEnabled && e.clipEmb.isEmpty() &&
+                            Embed::modelAvailable(Embed::Model::Clip);
             if (!needDino && !needClip) continue;
             ++m_embTotal;
             QString path = e.path, name = e.name;
@@ -1931,7 +1935,9 @@ public:
             if (const Entry *b = byPath.value(e.path, nullptr)) {
                 e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb;
             }
-        emit embedProgress(m_embDone, m_embTotal);
+        if (!g_indexingEnabled) emit embedProgress(-2, -2);
+        else if (!Embed::available()) emit embedProgress(-1, -1);
+        else emit embedProgress(m_embDone, m_embTotal);
     }
 signals:
     void pathChanged(const QString &path);
@@ -2804,16 +2810,17 @@ private:
     int m_colorBucket = -1;
     QString m_simRefPath;
     SimDesc m_simDesc;
-    QVector<float> m_simDino;
+    QVector<float> m_simDino, m_simClip;
     bool m_simActive = false;
 public:
     void setSimilarityRef(const QString &path) {
-        QImage img = decodeImage(path, 168);
+        QImage img = decodeImage(path, 512);
         if (img.isNull()) img = makeVideoPoster(path);
         if (img.isNull()) { emit status("No preview for similarity reference"); return; }
         m_simRefPath = path;
         m_simDesc = simDescriptor(img, colorHistogram(img));
         m_simDino = Embed::image(img, Embed::Model::Dino);
+        m_simClip = Embed::image(img, Embed::Model::Clip);
         m_simActive = true;
         emit similarityChanged(path, QPixmap::fromImage(img));
         applyFilters();
