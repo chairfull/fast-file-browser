@@ -46,6 +46,7 @@
 #include <QStorageInfo>
 #include <QStandardPaths>
 #include <QXmlStreamReader>
+#include <QRegularExpression>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -205,6 +206,52 @@ static int scoreMatch(const QString &nameLower, const QString &pathLower, const 
         total += s;
     }
     return total - qMin(int(nameLower.size()), 60); // shorter names win ties
+}
+
+// Ctrl+I filter scoring: every token must match, in any order. Tokens may be
+// plain words (substring, then fuzzy subsequence), globs (*.mp4), or
+// type:video|image|dir, ext:mkv, size:>100mb / size:<2gb.
+static int filterScore(const QString &name, const QString &path, bool isDir,
+                       Kind kind, qint64 size, const QStringList &tokens) {
+    QString nameLower = name.toLower();
+    QString pathLower = path.toLower();
+    int total = 0;
+    for (const QString &tok : tokens) {
+        if (tok.startsWith("type:")) {
+            QString t = tok.mid(5);
+            bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
+                      (t == "image" && kind == Kind::Image) || (t == "file" && !isDir);
+            if (!ok) return 0;
+            total += 100;
+        } else if (tok.startsWith("ext:")) {
+            if (QFileInfo(name).suffix().toLower() != tok.mid(4)) return 0;
+            total += 100;
+        } else if (tok.startsWith("size:")) {
+            QString v = tok.mid(5);
+            bool greater = v.startsWith('>');
+            bool less = v.startsWith('<');
+            if (greater || less) v = v.mid(1);
+            double mult = 1;
+            if (v.endsWith("gb")) { mult = 1e9; v.chop(2); }
+            else if (v.endsWith("mb")) { mult = 1e6; v.chop(2); }
+            else if (v.endsWith("kb")) { mult = 1e3; v.chop(2); }
+            qint64 want = qint64(v.toDouble() * mult);
+            if (greater && !(size > want)) return 0;
+            if (less && !(size < want)) return 0;
+            if (!greater && !less && size != want) return 0;
+            total += 100;
+        } else if (tok.contains('*') || tok.contains('?')) {
+            QRegularExpression re(QRegularExpression::wildcardToRegularExpression(tok),
+                                  QRegularExpression::CaseInsensitiveOption);
+            if (!re.match(name).hasMatch()) return 0;
+            total += 500;
+        } else {
+            int sc = scoreMatch(nameLower, pathLower, {tok});
+            if (sc == 0) return 0;
+            total += sc;
+        }
+    }
+    return total;
 }
 struct IndexEntry { QString rel; QString nameLower; QString pathLower; bool isDir = false; };
 static QVector<IndexEntry> buildIndex(const QString &root, std::atomic<int> *progress = nullptr) {
@@ -582,6 +629,8 @@ public:
         m_preview->closePreview();
         ++m_generation;
         m_entries = std::move(fresh);
+        m_baseEntries = m_entries;
+        m_filterQuery.clear();
         m_pack.load(path);
         int cached = 0;
         for (auto &e : m_entries)
@@ -643,6 +692,8 @@ public:
             e.kind = kindOf(fi.fileName(), e.isDir);
             m_entries.push_back(std::move(e));
         }
+        m_baseEntries = m_entries;
+        m_filterQuery.clear();
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_offset = 0;
         updateScroll(); update();
@@ -650,6 +701,35 @@ public:
                         .arg(hits.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
     }
     void invalidateIndex() { m_index.clear(); m_indexRoot.clear(); }
+    // Ctrl+I fuzzy filter over the current listing (folder or search results).
+    void setFilter(const QString &query) {
+        m_filterQuery = query.trimmed();
+        if (m_filterQuery.isEmpty()) {
+            // Merge back any thumbnails generated while filtered.
+            QHash<QString, QPixmap> thumbs;
+            for (auto &e : m_entries) if (!e.thumb.isNull()) thumbs.insert(e.path, e.thumb);
+            m_entries = m_baseEntries;
+            for (auto &e : m_entries)
+                if (e.thumb.isNull() && thumbs.contains(e.path)) e.thumb = thumbs[e.path];
+        } else {
+            QStringList tokens = m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts);
+            struct Scored { int score; Entry e; };
+            QVector<Scored> hits;
+            for (const Entry &e : m_baseEntries) {
+                int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
+                if (sc > 0) hits.push_back({sc, e});
+            }
+            std::sort(hits.begin(), hits.end(),
+                      [](const Scored &a, const Scored &b) { return a.score > b.score; });
+            m_entries.clear();
+            for (auto &h : hits) m_entries.push_back(h.e);
+            emit status(QString("Filter \"%1\": %2 of %3 shown")
+                            .arg(m_filterQuery).arg(m_entries.size()).arg(m_baseEntries.size()));
+        }
+        m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_offset = 0;
+        updateScroll(); update(); requestVisibleThumbs();
+    }
 
 signals:
     void pathChanged(const QString &path);
@@ -1085,6 +1165,8 @@ protected:
 private:
     QString m_dir;
     QVector<Entry> m_entries;
+    QVector<Entry> m_baseEntries;
+    QString m_filterQuery;
     PreviewPack m_pack;
     QThreadPool m_pool;
     std::atomic<quint64> m_generation{0};
@@ -1283,6 +1365,17 @@ public:
         m_searchDebounce.setInterval(60);
         connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
         connect(&m_searchDebounce, &QTimer::timeout, this, [this] { view()->search(m_searchEdit->text()); });
+        m_filterEdit = new QLineEdit(this);
+        m_filterEdit->setPlaceholderText("Filter: fruit apple · *.mp4 · type:video · size:>100mb  (Esc clears)");
+        m_filterEdit->setMinimumWidth(320);
+        m_filterEdit->hide();
+        m_filterEdit->installEventFilter(this);
+        toolbar->addWidget(m_filterEdit);
+        m_filterDebounce.setSingleShot(true);
+        m_filterDebounce.setInterval(30);
+        connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { m_filterDebounce.start(); });
+        connect(&m_filterDebounce, &QTimer::timeout, this, [this] { view()->setFilter(m_filterEdit->text()); });
+        connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { view()->setFocus(); });
 
         m_tabs = new QTabWidget(this);
         m_tabs->setTabsClosable(true);
@@ -1324,7 +1417,11 @@ public:
             int idx = m_tabs->indexOf(v);
             QString name = QFileInfo(p).fileName();
             m_tabs->setTabText(idx, name.isEmpty() ? p : name);
-            if (v == view()) syncChrome();
+            if (v == view()) {
+                syncChrome();
+                QSignalBlocker block(m_filterEdit);
+                m_filterEdit->clear();
+            }
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
@@ -1350,6 +1447,21 @@ private:
         QString acc;
         for (const QString &part : parts) { acc += "/" + part; addCrumb(part, acc); }
     }
+protected:
+    bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (obj == m_filterEdit && ev->type() == QEvent::KeyPress) {
+            auto *k = static_cast<QKeyEvent *>(ev);
+            if (k->key() == Qt::Key_Escape) {
+                m_filterEdit->clear();
+                view()->setFilter("");
+                m_filterEdit->hide();
+                view()->setFocus();
+                return true;
+            }
+        }
+        return QMainWindow::eventFilter(obj, ev);
+    }
+private:
     void buildMenus() {
         QMenu *file = menuBar()->addMenu("&File");
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
@@ -1399,6 +1511,11 @@ private:
         viewMenu->addAction("Focus Path", QKeySequence("Ctrl+L"), this, [this] {
             m_pathEdit->setFocus(); m_pathEdit->selectAll();
         });
+        viewMenu->addAction("Filter", QKeySequence("Ctrl+I"), this, [this] {
+            m_filterEdit->show();
+            m_filterEdit->setFocus();
+            m_filterEdit->selectAll();
+        });
         viewMenu->addAction("Focus Search", QKeySequence("Ctrl+F"), this, [this] {
             m_searchEdit->setFocus(); m_searchEdit->selectAll();
         });
@@ -1415,8 +1532,8 @@ private:
     QTabWidget *m_tabs;
     QWidget *m_crumbs;
     QHBoxLayout *m_crumbLayout;
-    QLineEdit *m_pathEdit, *m_searchEdit;
-    QTimer m_searchDebounce;
+    QLineEdit *m_pathEdit, *m_searchEdit, *m_filterEdit;
+    QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
     bool m_grid = true, m_showHidden = false;
@@ -1449,6 +1566,21 @@ int main(int argc, char **argv) {
                (long long)hits.size(), (long long)t.elapsed());
         for (int k = 0; k < qMin(10, int(hits.size())); ++k)
             printf("  %d  %s\n", hits[k].first, qPrintable(hits[k].second));
+        return 0;
+    }
+    if (args.contains("--bench-filter")) {
+        int i = args.indexOf("--bench-filter");
+        QString dir = args.value(i + 1), query = args.value(i + 2);
+        QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
+        QVector<QPair<int, QString>> hits;
+        for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot)) {
+            int sc = filterScore(fi.fileName(), fi.fileName(), fi.isDir(),
+                                 kindOf(fi.fileName(), fi.isDir()), fi.size(), tokens);
+            if (sc > 0) hits.push_back({sc, fi.fileName()});
+        }
+        std::sort(hits.begin(), hits.end(), [](auto &a, auto &b) { return a.first > b.first; });
+        printf("filter \"%s\": %lld matches\n", qPrintable(query), (long long)hits.size());
+        for (auto &h : hits) printf("  %d  %s\n", h.first, qPrintable(h.second));
         return 0;
     }
     if (args.contains("--bench-folder")) {
