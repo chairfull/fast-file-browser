@@ -231,6 +231,17 @@ static QImage makeVideoPoster(const QString &path) {
 }
 
 
+static bool tesseractAvailable() {
+    static int avail = -1;
+    if (avail < 0) avail = QStandardPaths::findExecutable("tesseract").isEmpty() ? 0 : 1;
+    return avail == 1;
+}
+static QString ocrImage(const QString &path) {
+    if (!tesseractAvailable()) return {};
+    QByteArray out = runCapture("tesseract",
+        {path, "stdout", "--psm", "11", "-l", "eng"}, 20000);
+    return QString::fromUtf8(out).toLower().simplified();
+}
 static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) {
     // Waveform of the first 30s (bounded decode cost), dark bg.
     QProcess proc;
@@ -1112,6 +1123,7 @@ struct Entry {
     qint64 dirCount = -1; // recursive file count for folders, -1 unknown
     bool countRequested = false;
     QVector<float> dinoEmb, clipEmb;
+    QString ocrText; // lowercased OCR text, cached in .ocr.pack
     bool embRequested = false;
 };
 // ---- safe transfer engine: the only code allowed to move/copy files.
@@ -1164,13 +1176,13 @@ static QString autoRename(const QString &dst) {
 // Cached preview data follows the file: copy its pack record into the
 // destination folder's pack (folders carry their whole pack inside them).
 static const char *kCachePacks[] = {".previews.pack", ".embeddings-dino.pack",
-                                    ".embeddings-clip.pack"};
-struct CachedData { QByteArray payloads[3]; };
+                                    ".embeddings-clip.pack", ".ocr.pack"};
+struct CachedData { QByteArray payloads[4]; };
 static CachedData cachedDataFor(const QString &src) {
     CachedData out;
     QFileInfo sfi(src);
     if (sfi.isDir()) return out;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         PreviewPack pack;
         pack.load(sfi.absolutePath(), kCachePacks[i]);
         out.payloads[i] = pack.readRaw(sfi.fileName(),
@@ -1181,7 +1193,7 @@ static CachedData cachedDataFor(const QString &src) {
 static void storeCachedData(const QString &dst, const CachedData &data) {
     QFileInfo dfi(dst);
     if (!dfi.exists() || dfi.isDir()) return;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         if (data.payloads[i].isEmpty()) continue;
         PreviewPack pack;
         pack.load(dfi.absolutePath(), kCachePacks[i]);
@@ -1744,6 +1756,7 @@ public:
                 if (!e.colorKnown && it->colorKnown) { e.colorHist = it->colorHist; e.colorKnown = true; }
                 if (e.dinoEmb.isEmpty()) e.dinoEmb = it->dinoEmb;
                 if (e.clipEmb.isEmpty()) e.clipEmb = it->clipEmb;
+                if (e.ocrText.isEmpty()) e.ocrText = it->ocrText;
             }
         }
         struct Scored { float score; Entry e; };
@@ -1808,6 +1821,12 @@ public:
                 float cs = colorMatchScore(e.colorHist, m_colorBucket);
                 if (cs < m_colorMinFrac) continue;
                 score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
+            }
+            if (score <= 0 && !tokens.isEmpty() && !e.ocrText.isEmpty()) {
+                bool all = true;
+                for (const QString &t : tokens)
+                    if (!e.ocrText.contains(t)) { all = false; break; }
+                if (all) score = 500.0f; // text inside the image matches
             }
             if (score <= 0) continue;
             hits.push_back({score, e});
@@ -1881,9 +1900,10 @@ public:
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
-        PreviewPack dinoPack, clipPack;
+        PreviewPack dinoPack, clipPack, ocrPack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
         clipPack.load(m_dir, ".embeddings-clip.pack");
+        ocrPack.load(m_dir, ".ocr.pack");
         quint64 gen = ++m_embGen;
         QString dir = m_dir;
         m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
@@ -1893,16 +1913,20 @@ public:
                 e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
             if (e.clipEmb.isEmpty())
                 e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
+            if (e.ocrText.isEmpty())
+                e.ocrText = QString::fromUtf8(ocrPack.readRaw(e.name, e.mtime, e.size));
             ++m_embTotal;
             bool needDino = g_indexingEnabled && e.dinoEmb.isEmpty() &&
                             Embed::modelAvailable(Embed::Model::Dino);
             bool needClip = g_indexingEnabled && e.clipEmb.isEmpty() &&
                             Embed::modelAvailable(Embed::Model::Clip);
-            if (!needDino && !needClip) { ++m_embDone; continue; }
+            bool needOcr = g_indexingEnabled && e.ocrText.isEmpty() &&
+                           e.kind == Kind::Image && tesseractAvailable();
+            if (!needDino && !needClip && !needOcr) { ++m_embDone; continue; }
             QString path = e.path, name = e.name;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
-            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip] {
+            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr] {
                 if (gen != m_embGen) return;
                 QImage img = kind == Kind::Image ? decodeImage(path, 256)
                                                  : makeVideoPoster(path);
@@ -1911,7 +1935,9 @@ public:
                     if (needDino) dino = Embed::image(img, Embed::Model::Dino);
                     if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                 }
-                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip] {
+                QString ocr = needOcr ? ocrImage(path) : QString();
+                if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
+                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr] {
                     if (gen != m_embGen) return;
                     if (!dino.isEmpty()) {
                         PreviewPack p; p.load(dir, ".embeddings-dino.pack");
@@ -1921,11 +1947,16 @@ public:
                         PreviewPack p; p.load(dir, ".embeddings-clip.pack");
                         p.append(name, mtime, size, embToBytes(clip));
                     }
+                    if (!ocr.isEmpty()) {
+                        PreviewPack p; p.load(dir, ".ocr.pack");
+                        p.append(name, mtime, size, ocr.toUtf8());
+                    }
                     for (auto *list : {&m_entries, &m_baseEntries})
                         for (auto &e : *list)
                             if (e.path == path) {
                                 if (!dino.isEmpty()) e.dinoEmb = dino;
                                 if (!clip.isEmpty()) e.clipEmb = clip;
+                                if (!ocr.isEmpty()) e.ocrText = ocr;
                             }
                     ++m_embDone;
                     update();
@@ -1941,7 +1972,7 @@ public:
         for (const auto &b : m_baseEntries) byPath[b.path] = &b;
         for (auto &e : m_entries)
             if (const Entry *b = byPath.value(e.path, nullptr)) {
-                e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb;
+                e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.ocrText = b->ocrText;
             }
         if (!g_indexingEnabled) emit embedProgress(-2, -2);
         else if (!Embed::available()) emit embedProgress(-1, -1);

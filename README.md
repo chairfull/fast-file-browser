@@ -30,7 +30,7 @@ Built for old hardware, spinning disks, and SiriKali/gocryptfs vaults.
 ## Build
 
 ```sh
-sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils
+sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr
 ./build.sh
 ./build/photon
 ```
