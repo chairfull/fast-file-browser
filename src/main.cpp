@@ -1,0 +1,1319 @@
+// Photon — a speed-of-light file browser prototype.
+// Design targets: cached folder paints in one frame, search answers per
+// keystroke, hover preview is a real player, previews live in a sidecar
+// pack inside the directory (encrypted for free inside a gocryptfs vault,
+// immune to mount-point changes, never leaked to ~/.cache).
+#include <QApplication>
+#include <QMainWindow>
+#include <QTabWidget>
+#include <QToolBar>
+#include <QLineEdit>
+#include <QLabel>
+#include <QStatusBar>
+#include <QMenuBar>
+#include <QWidget>
+#include <QScrollBar>
+#include <QPainter>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QKeyEvent>
+#include <QDir>
+#include <QFileInfo>
+#include <QFile>
+#include <QImageReader>
+#include <QBuffer>
+#include <QProcess>
+#include <QThreadPool>
+#include <QRunnable>
+#include <QTimer>
+#include <QElapsedTimer>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QMimeData>
+#include <QDrag>
+#include <QClipboard>
+#include <QInputDialog>
+#include <QMessageBox>
+#include <QSettings>
+#include <QScreen>
+#include <QGuiApplication>
+#include <QFileSystemWatcher>
+#include <QCollator>
+#include <QPlainTextEdit>
+#include <QSocketNotifier>
+#include <QSplitter>
+#include <QVBoxLayout>
+#include <QHBoxLayout>
+#include <QPushButton>
+#include <QtConcurrent>
+#include <QFutureWatcher>
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <pty.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <signal.h>
+#include "mpvwidget.h"
+
+static const char *kPackName = ".previews.pack";
+static bool g_sidecarEnabled = true;
+
+enum class Kind { Dir, Image, Video, Other };
+static Kind kindOf(const QString &name, bool isDir) {
+    if (isDir) return Kind::Dir;
+    static const QStringList img = {"jpg","jpeg","png","gif","webp","bmp","avif","jxl","tif","tiff","svg","heic","heif"};
+    static const QStringList vid = {"mp4","mkv","webm","mov","avi","wmv","flv","m4v","mpg","mpeg","ts","m2ts","ogv","3gp"};
+    QString ext = QFileInfo(name).suffix().toLower();
+    if (img.contains(ext)) return Kind::Image;
+    if (vid.contains(ext)) return Kind::Video;
+    return Kind::Other;
+}
+static QString humanSize(qint64 n) {
+    if (n < 1024) return QString::number(n) + " B";
+    const char *u[] = {"KB","MB","GB","TB"};
+    double v = n;
+    for (auto s : u) { v /= 1024.0; if (v < 1024) return QString::number(v, 'f', v < 10 ? 1 : 0) + " " + s; }
+    return QString::number(v, 'f', 1) + " PB";
+}
+
+// ---------------------------------------------------------------- pack file
+// Append-only record log: name, mtime, size, jpeg bytes. Last record wins.
+// Scan reads only headers (seeking over image data), so opening a folder
+// with 10k cached previews is one sequential pass over a single file.
+struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; };
+struct PreviewPack {
+    QString dir;
+    QHash<QString, PackRecord> index;
+    bool loaded = false;
+    QString filePath() const { return dir + "/" + kPackName; }
+    void load(const QString &d) {
+        dir = d; index.clear(); loaded = true;
+        QFile f(filePath());
+        if (!f.open(QIODevice::ReadOnly)) return;
+        QDataStream in(&f);
+        in.setByteOrder(QDataStream::LittleEndian);
+        char magic[10] = {};
+        if (f.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0) return;
+        while (!f.atEnd()) {
+            quint32 nameLen = 0;
+            in >> nameLen;
+            if (in.status() != QDataStream::Ok || nameLen > 65536) break;
+            QByteArray name = f.read(nameLen);
+            qint64 mtime = 0, size = 0; quint32 imgLen = 0;
+            in >> mtime >> size >> imgLen;
+            if (in.status() != QDataStream::Ok || imgLen > 64u * 1024 * 1024) break;
+            PackRecord r; r.offset = f.pos(); r.len = imgLen; r.mtime = mtime; r.size = size;
+            index.insert(QString::fromUtf8(name), r);
+            f.seek(f.pos() + imgLen);
+        }
+    }
+    // Called from worker threads: opens its own handle.
+    QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
+        auto it = index.constFind(name);
+        if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
+        QFile f(filePath());
+        if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
+        return QImage::fromData(f.read(it->len), "JPEG");
+    }
+    bool has(const QString &name, qint64 mtime, qint64 size) const {
+        auto it = index.constFind(name);
+        return it != index.constEnd() && it->mtime == mtime && it->size == size;
+    }
+    // Main thread only.
+    void append(const QString &name, qint64 mtime, qint64 size, const QByteArray &jpeg) {
+        if (!g_sidecarEnabled || jpeg.isEmpty()) return;
+        QFile f(filePath());
+        bool exists = f.exists();
+        if (!f.open(QIODevice::Append)) return;
+        if (!exists) f.write("PHOTONPK1\n", 10);
+        QByteArray nameUtf8 = name.toUtf8();
+        QDataStream out(&f);
+        out.setByteOrder(QDataStream::LittleEndian);
+        out << quint32(nameUtf8.size());
+        f.write(nameUtf8);
+        out << mtime << size << quint32(jpeg.size());
+        qint64 off = f.pos();
+        f.write(jpeg);
+        index.insert(name, PackRecord{off, quint32(jpeg.size()), mtime, size});
+    }
+};
+
+// ------------------------------------------------------------- thumb worker
+static QImage makeImageThumb(const QString &path) {
+    QImageReader r(path);
+    r.setAutoTransform(true);
+    QSize s = r.size();
+    if (s.isValid()) r.setScaledSize(s.scaled(256, 256, Qt::KeepAspectRatio));
+    return r.read();
+}
+static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
+    QProcess p;
+    p.start(prog, args);
+    if (!p.waitForStarted(3000)) return {};
+    if (!p.waitForFinished(timeoutMs)) { p.kill(); return {}; }
+    return p.readAllStandardOutput();
+}
+static QImage makeVideoPoster(const QString &path) {
+    // One poster frame only — no storyboard, no sampling database.
+    double dur = 0;
+    QByteArray probe = runCapture("ffprobe", {"-v","error","-show_entries","format=duration",
+                                              "-of","csv=p=0", path}, 8000);
+    dur = probe.trimmed().toDouble();
+    double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
+    for (double t : {at, 1.0, 0.0}) {
+        QByteArray jpg = runCapture("ffmpeg", {"-v","error","-ss",QString::number(t,'f',2),
+            "-i",path,"-frames:v","1","-vf","scale=256:-2","-f","image2pipe","-vcodec","mjpeg","-"});
+        QImage img = QImage::fromData(jpg, "JPEG");
+        if (!img.isNull()) return img;
+    }
+    return {};
+}
+static QByteArray toJpeg(const QImage &img) {
+    QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
+    img.save(&buf, "JPEG", 82);
+    return b;
+}
+
+// ------------------------------------------------------------------- search
+// Ranked like a web search: exact > prefix > word-prefix > substring >
+// subsequence fuzzy. Multi-token queries require every token to match.
+static int scoreMatch(const QString &nameLower, const QString &pathLower, const QStringList &tokens) {
+    int total = 0;
+    for (const QString &tok : tokens) {
+        int s = 0;
+        if (nameLower == tok) s = 1000;
+        else if (nameLower.startsWith(tok)) s = 800;
+        else {
+            int pos = nameLower.indexOf(tok);
+            if (pos > 0) {
+                QChar before = nameLower[pos - 1];
+                s = (before == ' ' || before == '_' || before == '-' || before == '.') ? 700 : 600 - qMin(pos, 100);
+            } else if (pathLower.contains(tok)) s = 250;
+            else {
+                // subsequence fuzzy: a p p l e in order
+                int ti = 0;
+                for (QChar c : nameLower) if (ti < tok.size() && c == tok[ti]) ++ti;
+                if (ti == tok.size()) s = 300;
+            }
+        }
+        if (s == 0) return 0;
+        total += s;
+    }
+    return total - qMin(int(nameLower.size()), 60); // shorter names win ties
+}
+struct IndexEntry { QString rel; QString nameLower; QString pathLower; bool isDir = false; };
+static QVector<IndexEntry> buildIndex(const QString &root, std::atomic<int> *progress = nullptr) {
+    QVector<IndexEntry> out;
+    QVector<QString> stack{root};
+    while (!stack.isEmpty()) {
+        QString dir = stack.takeLast();
+        QDir d(dir);
+        const auto infos = d.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden,
+                                           QDir::NoSort);
+        for (const QFileInfo &fi : infos) {
+            if (fi.fileName() == kPackName) continue;
+            QString rel = fi.filePath().mid(root.size() + 1);
+            out.push_back({rel, fi.fileName().toLower(), rel.toLower(), fi.isDir()});
+            if (progress) progress->fetch_add(1);
+            if (fi.isDir() && !fi.isSymLink()) stack.push_back(fi.filePath());
+        }
+    }
+    return out;
+}
+
+// ------------------------------------------------------------- hover preview
+class ProgressBar : public QWidget {
+    Q_OBJECT
+public:
+    explicit ProgressBar(QWidget *p = nullptr) : QWidget(p) { setFixedHeight(18); setMouseTracking(true); }
+    double frac = 0;
+    QString label;
+signals:
+    void seekTo(double frac);
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(20, 20, 24, 220));
+        p.fillRect(0, height() - 4, int(width() * frac), 4, QColor(80, 180, 255));
+        p.setPen(Qt::white);
+        p.drawText(rect().adjusted(8, 0, -8, -2), Qt::AlignVCenter | Qt::AlignLeft, label);
+    }
+    void mousePressEvent(QMouseEvent *e) override { emit seekTo(qBound(0.0, e->position().x() / width(), 1.0)); }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (e->buttons() & Qt::LeftButton) emit seekTo(qBound(0.0, e->position().x() / width(), 1.0));
+    }
+};
+
+class HoverPreview : public QWidget {
+    Q_OBJECT
+public:
+    explicit HoverPreview(QWidget *p = nullptr)
+        : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setMouseTracking(true);
+        auto *lay = new QVBoxLayout(this);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(0);
+        m_image = new QLabel(this);
+        m_image->setAlignment(Qt::AlignCenter);
+        m_image->setStyleSheet("background:#141418;");
+        m_mpv = new MpvWidget(this);
+        m_bar = new ProgressBar(this);
+        lay->addWidget(m_image);
+        lay->addWidget(m_mpv);
+        lay->addWidget(m_bar);
+        connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
+        connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
+            m_bar->frac = dur > 0 ? pos / dur : 0;
+            auto fmt = [](double s) {
+                int t = int(s);
+                return QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0')).arg(t % 60, 2, 10, QChar('0'));
+            };
+            m_bar->label = m_name + "   " + fmt(pos) + " / " + fmt(dur) +
+                           (m_mpv->muted() ? "   [muted: M]" : "   [M mute]") +
+                           "   wheel=seek space=pause";
+            m_bar->update();
+        });
+        connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
+            if (w > 0 && h > 0 && m_isVideo) resizeToFit(w, h);
+        });
+        hide();
+    }
+    void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
+        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
+        QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
+        QSize cap(int(avail.width() * 0.92), int(avail.height() * 0.92));
+        if (!placeholder.isNull()) {
+            QPixmap pm = placeholder.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            m_image->setPixmap(pm);
+            resize(pm.size());
+        }
+        placeAt(cursor);
+        show(); raise();
+        // Decode full image scaled to fit, off the UI thread.
+        QString p = path;
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap] {
+            QImage img = watcher->result();
+            watcher->deleteLater();
+            if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
+            QPixmap pm = QPixmap::fromImage(img).scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            m_image->setPixmap(pm);
+            resize(pm.size());
+            placeAt(cursor);
+        });
+        watcher->setFuture(QtConcurrent::run([p, cap] {
+            QImageReader r(p);
+            r.setAutoTransform(true);
+            QSize s = r.size();
+            if (s.isValid()) r.setScaledSize(s.scaled(cap, Qt::KeepAspectRatio));
+            return r.read();
+        }));
+    }
+    void showVideo(const QString &path, const QPoint &cursor) {
+        m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
+        m_image->hide(); m_mpv->show(); m_bar->show();
+        m_bar->label = m_name;
+        resizeToFit(854, 480);
+        placeAt(cursor);
+        show(); raise();
+        m_mpv->setMuted(true);
+        m_mpv->playFile(path);
+    }
+    void closePreview() { m_mpv->stop(); hide(); m_path.clear(); }
+    bool isVideo() const { return m_isVideo; }
+    QString path() const { return m_path; }
+    MpvWidget *mpv() { return m_mpv; }
+signals:
+    void stepFile(int delta);
+protected:
+    void wheelEvent(QWheelEvent *e) override {
+        if (!m_isVideo) return;
+        double step = (e->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
+        m_mpv->seekRelative(e->angleDelta().y() > 0 ? step : -step);
+        e->accept();
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Space && m_isVideo) m_mpv->togglePause();
+        else if (e->key() == Qt::Key_M && m_isVideo) m_mpv->setMuted(!m_mpv->muted());
+        else if (e->key() == Qt::Key_Escape) closePreview();
+        else if (e->key() == Qt::Key_Right) emit stepFile(1);
+        else if (e->key() == Qt::Key_Left) emit stepFile(-1);
+        else QWidget::keyPressEvent(e);
+    }
+private:
+    void resizeToFit(int w, int h) {
+        QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
+        QSize cap(int(avail.width() * 0.92), int(avail.height() * 0.92) - 18);
+        QSize s = QSize(w, h).scaled(cap, Qt::KeepAspectRatio);
+        if (s.width() < 320) s = QSize(320, 320 * h / qMax(1, w));
+        m_mpv->setFixedSize(s);
+        resize(s.width(), s.height() + 18);
+        if (isVisible()) placeAt(QCursor::pos());
+    }
+    void placeAt(const QPoint &cursor) {
+        QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
+        QPoint pos = cursor + QPoint(28, 20);
+        if (pos.x() + width() > avail.right()) pos.setX(cursor.x() - width() - 28);
+        if (pos.y() + height() > avail.bottom()) pos.setY(avail.bottom() - height());
+        pos.setX(qMax(avail.left(), pos.x()));
+        pos.setY(qMax(avail.top(), pos.y()));
+        move(pos);
+    }
+    QLabel *m_image;
+    MpvWidget *m_mpv;
+    ProgressBar *m_bar;
+    bool m_isVideo = false;
+    QString m_path, m_name;
+};
+
+// --------------------------------------------------------------- F4 terminal
+// Real PTY, minimal VT stripping. Fine for ls/git/make; not a vim host (v1).
+class TerminalPanel : public QWidget {
+    Q_OBJECT
+public:
+    explicit TerminalPanel(QWidget *p = nullptr) : QWidget(p) {
+        auto *lay = new QVBoxLayout(this);
+        lay->setContentsMargins(0, 0, 0, 0);
+        m_out = new QPlainTextEdit(this);
+        m_out->setReadOnly(true);
+        m_out->setMaximumBlockCount(5000);
+        QFont f("monospace"); f.setPointSize(10);
+        m_out->setFont(f);
+        m_out->setStyleSheet("background:#101014;color:#d8d8d8;border:none;");
+        m_out->installEventFilter(this);
+        lay->addWidget(m_out);
+        hide();
+    }
+    void toggle(const QString &cwd) {
+        if (isVisible()) { hide(); return; }
+        show();
+        if (m_master < 0) startShell(cwd);
+        else cdTo(cwd);
+        m_out->setFocus();
+    }
+    void cdTo(const QString &cwd) {
+        if (m_master >= 0 && isVisible()) {
+            QString cmd = "cd '" + QString(cwd).replace("'", "'\\''") + "'\n";
+            ::write(m_master, cmd.toUtf8().constData(), cmd.toUtf8().size());
+        }
+    }
+protected:
+    bool eventFilter(QObject *, QEvent *e) override {
+        if (e->type() != QEvent::KeyPress || m_master < 0) return false;
+        auto *k = static_cast<QKeyEvent *>(e);
+        QByteArray bytes;
+        if (k->key() == Qt::Key_Return || k->key() == Qt::Key_Enter) bytes = "\r";
+        else if (k->key() == Qt::Key_Backspace) bytes = "\x7f";
+        else if (k->key() == Qt::Key_Tab) bytes = "\t";
+        else if (k->key() == Qt::Key_Up) bytes = "\x1b[A";
+        else if (k->key() == Qt::Key_Down) bytes = "\x1b[B";
+        else if (k->key() == Qt::Key_Right) bytes = "\x1b[C";
+        else if (k->key() == Qt::Key_Left) bytes = "\x1b[D";
+        else if (k->modifiers() & Qt::ControlModifier && k->key() >= Qt::Key_A && k->key() <= Qt::Key_Z)
+            bytes = QByteArray(1, char(k->key() - Qt::Key_A + 1));
+        else bytes = k->text().toUtf8();
+        if (!bytes.isEmpty()) ::write(m_master, bytes.constData(), bytes.size());
+        return true;
+    }
+    void resizeEvent(QResizeEvent *) override {
+        if (m_master >= 0) {
+            winsize ws{};
+            ws.ws_col = ushort(qMax(20, width() / 8));
+            ws.ws_row = ushort(qMax(5, height() / 16));
+            ioctl(m_master, TIOCSWINSZ, &ws);
+        }
+    }
+private:
+    void startShell(const QString &cwd) {
+        int slave = -1;
+        if (openpty(&m_master, &slave, nullptr, nullptr, nullptr) != 0) return;
+        pid_t pid = fork();
+        if (pid == 0) {
+            setsid();
+            ioctl(slave, TIOCSCTTY, 0);
+            dup2(slave, 0); dup2(slave, 1); dup2(slave, 2);
+            if (chdir(cwd.toUtf8().constData()) != 0) {}
+            setenv("TERM", "xterm-256color", 1);
+            const char *shell = getenv("SHELL");
+            execl(shell ? shell : "/bin/bash", shell ? shell : "/bin/bash", "-i", nullptr);
+            _exit(127);
+        }
+        ::close(slave);
+        auto *notifier = new QSocketNotifier(m_master, QSocketNotifier::Read, this);
+        connect(notifier, &QSocketNotifier::activated, this, [this] {
+            char buf[8192];
+            ssize_t n = ::read(m_master, buf, sizeof(buf));
+            if (n <= 0) return;
+            QString text = stripAnsi(QByteArray(buf, int(n)));
+            m_out->moveCursor(QTextCursor::End);
+            m_out->insertPlainText(text);
+            m_out->moveCursor(QTextCursor::End);
+        });
+        resizeEvent(nullptr);
+    }
+    QString stripAnsi(const QByteArray &in) {
+        QString out;
+        for (int i = 0; i < in.size(); ++i) {
+            unsigned char c = in[i];
+            if (c == 0x1b) {
+                if (i + 1 < in.size() && in[i + 1] == '[') {
+                    i += 2;
+                    while (i < in.size() && !(in[i] >= '@' && in[i] <= '~')) ++i;
+                } else if (i + 1 < in.size() && in[i + 1] == ']') {
+                    i += 2;
+                    while (i < in.size() && in[i] != 0x07 && !(in[i] == 0x1b)) ++i;
+                } else ++i;
+                continue;
+            }
+            if (c == '\r') continue;
+            if (c == 0x08) { if (!out.isEmpty()) out.chop(1); continue; }
+            out += QChar(c);
+        }
+        return out;
+    }
+    QPlainTextEdit *m_out;
+    int m_master = -1;
+};
+
+// ----------------------------------------------------------------- file view
+struct Entry {
+    QString name, path;
+    bool isDir = false;
+    qint64 size = 0, mtime = 0;
+    Kind kind = Kind::Other;
+    QPixmap thumb;
+    bool thumbRequested = false;
+};
+class FileView : public QWidget {
+    Q_OBJECT
+public:
+    explicit FileView(QWidget *p = nullptr) : QWidget(p) {
+        setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
+        setAcceptDrops(true);
+        m_scroll = new QScrollBar(Qt::Vertical, this);
+        connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
+            m_offset = v; update(); requestVisibleThumbs();
+        });
+        m_pool.setMaxThreadCount(2); // visible-only work, capped: heat budget
+        m_hoverTimer.setSingleShot(true);
+        m_hoverTimer.setInterval(350);
+        connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
+        m_watcher = new QFileSystemWatcher(this);
+        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+            if (!m_searchMode) { m_reloadTimer.start(250); }
+        });
+        m_reloadTimer.setSingleShot(true);
+        connect(&m_reloadTimer, &QTimer::timeout, this, [this] { loadDir(m_dir, false); });
+        m_preview = new HoverPreview(nullptr);
+        connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
+    }
+    ~FileView() override { delete m_preview; }
+
+    QString dir() const { return m_dir; }
+    bool searchMode() const { return m_searchMode; }
+    void setGridMode(bool g) { m_grid = g; updateScroll(); update(); requestVisibleThumbs(); }
+    bool gridMode() const { return m_grid; }
+    void setShowHidden(bool s) { m_showHidden = s; if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false); }
+
+    void navigate(const QString &path, bool pushHistory = true) {
+        QString clean = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+        if (pushHistory && !m_dir.isEmpty() && clean != m_dir) {
+            m_back.push_back(m_dir);
+            m_forward.clear();
+        }
+        loadDir(clean, true);
+    }
+    void goBack() {
+        if (m_back.isEmpty()) return;
+        m_forward.push_back(m_dir);
+        loadDir(m_back.takeLast(), true);
+    }
+    void goForward() {
+        if (m_forward.isEmpty()) return;
+        m_back.push_back(m_dir);
+        loadDir(m_forward.takeLast(), true);
+    }
+    void goUp() { navigate(QFileInfo(m_dir).absolutePath()); }
+    void refresh() { if (!m_searchMode) loadDir(m_dir, false); }
+
+    void loadDir(const QString &path, bool resetScroll) {
+        QElapsedTimer t; t.start();
+        QDir d(path);
+        QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+        if (m_showHidden) filters |= QDir::Hidden;
+        QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
+        QVector<Entry> fresh;
+        fresh.reserve(infos.size());
+        for (const QFileInfo &fi : infos) {
+            if (fi.fileName() == kPackName) continue;
+            Entry e;
+            e.name = fi.fileName(); e.path = fi.filePath(); e.isDir = fi.isDir();
+            e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
+            e.kind = kindOf(e.name, e.isDir);
+            fresh.push_back(std::move(e));
+        }
+        QCollator coll;
+        coll.setNumericMode(true);
+        coll.setCaseSensitivity(Qt::CaseInsensitive);
+        std::sort(fresh.begin(), fresh.end(), [&](const Entry &a, const Entry &b) {
+            if (a.isDir != b.isDir) return a.isDir;
+            return coll.compare(a.name, b.name) < 0;
+        });
+        if (!resetScroll && path == m_dir && fresh.size() == m_entries.size()) {
+            bool same = true;
+            for (int i = 0; i < fresh.size(); ++i)
+                if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
+                    fresh[i].size != m_entries[i].size) { same = false; break; }
+            if (same) { // watcher fired on our own .previews.pack append: no-op
+                m_pack.load(path);
+                return;
+            }
+        }
+        m_searchMode = false;
+        m_dir = path;
+        m_preview->closePreview();
+        ++m_generation;
+        m_entries = std::move(fresh);
+        m_pack.load(path);
+        int cached = 0;
+        for (auto &e : m_entries)
+            if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
+        m_selected = m_entries.isEmpty() ? -1 : 0;
+        if (resetScroll) m_offset = 0;
+        if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
+        m_watcher->addPath(path);
+        updateScroll();
+        update();
+        requestVisibleThumbs();
+        emit pathChanged(m_dir);
+        emit status(QString("%1 items \u00b7 %2 previews cached in sidecar \u00b7 folder painted in %3 ms")
+                        .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
+    }
+
+    // Search: index built once per root in background, then ranked per keystroke.
+    void search(const QString &query) {
+        if (query.trimmed().isEmpty()) { loadDir(m_dir, false); return; }
+        if (m_indexRoot != m_dir || m_index.isEmpty()) {
+            if (!m_indexBuilding) {
+                m_indexBuilding = true;
+                m_indexRoot = m_dir;
+                QString root = m_dir;
+                auto *watcher = new QFutureWatcher<QVector<IndexEntry>>(this);
+                connect(watcher, &QFutureWatcher<QVector<IndexEntry>>::finished, this,
+                        [this, watcher] {
+                            m_index = watcher->result();
+                            m_indexBuilding = false;
+                            watcher->deleteLater();
+                            if (!m_pendingQuery.isEmpty()) search(m_pendingQuery);
+                        });
+                watcher->setFuture(QtConcurrent::run([root] { return buildIndex(root); }));
+            }
+            m_pendingQuery = query;
+            emit status("Building filename index for " + m_dir + " …");
+            return;
+        }
+        QElapsedTimer t; t.start();
+        QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
+        struct Scored { int score; const IndexEntry *e; };
+        QVector<Scored> hits;
+        for (const auto &e : m_index) {
+            int s = scoreMatch(e.nameLower, e.pathLower, tokens);
+            if (s > 0) hits.push_back({s + (e.isDir ? 5 : 0), &e});
+        }
+        std::sort(hits.begin(), hits.end(), [](const Scored &a, const Scored &b) { return a.score > b.score; });
+        if (hits.size() > 500) hits.resize(500);
+        m_searchMode = true;
+        ++m_generation;
+        m_entries.clear();
+        for (auto &h : hits) {
+            Entry e;
+            e.path = m_dir + "/" + h.e->rel;
+            QFileInfo fi(e.path);
+            e.name = h.e->rel; // show relative path in search results
+            e.isDir = h.e->isDir; e.size = fi.size();
+            e.mtime = fi.lastModified().toSecsSinceEpoch();
+            e.kind = kindOf(fi.fileName(), e.isDir);
+            m_entries.push_back(std::move(e));
+        }
+        m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_offset = 0;
+        updateScroll(); update();
+        emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
+                        .arg(hits.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
+    }
+    void invalidateIndex() { m_index.clear(); m_indexRoot.clear(); }
+
+signals:
+    void pathChanged(const QString &path);
+    void status(const QString &text);
+    void openInNewTab(const QString &path);
+
+protected:
+    // ---- layout helpers
+    int cols() const { return qMax(1, (width() - 16) / 168); }
+    int contentHeight() const {
+        if (m_grid) return int((m_entries.size() + cols() - 1) / cols()) * 196 + 16;
+        return int(m_entries.size()) * 30 + 8;
+    }
+    void updateScroll() {
+        m_scroll->setGeometry(width() - 14, 0, 14, height());
+        m_scroll->setRange(0, qMax(0, contentHeight() - height()));
+        m_scroll->setPageStep(height());
+        m_scroll->setSingleStep(m_grid ? 196 : 30);
+        m_scroll->setValue(m_offset);
+    }
+    QRect cellRect(int i) const {
+        if (m_grid) {
+            int c = cols();
+            return QRect(8 + (i % c) * 168, 8 + (i / c) * 196 - m_offset, 160, 188);
+        }
+        return QRect(4, 4 + i * 30 - m_offset, width() - 22, 28);
+    }
+    int indexAt(const QPoint &pos) const {
+        for (int i = 0; i < m_entries.size(); ++i) {
+            QRect r = cellRect(i);
+            if (r.bottom() < 0) continue;
+            if (r.top() > height()) break;
+            if (r.contains(pos)) return i;
+        }
+        return -1;
+    }
+    void sortEntries() {
+        QCollator coll;
+        coll.setNumericMode(true);
+        coll.setCaseSensitivity(Qt::CaseInsensitive);
+        std::sort(m_entries.begin(), m_entries.end(), [&](const Entry &a, const Entry &b) {
+            if (a.isDir != b.isDir) return a.isDir;
+            return coll.compare(a.name, b.name) < 0;
+        });
+    }
+
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(), palette().base());
+        for (int i = 0; i < m_entries.size(); ++i) {
+            QRect r = cellRect(i);
+            if (r.bottom() < 0) continue;
+            if (r.top() > height()) break;
+            const Entry &e = m_entries[i];
+            if (i == m_selected) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(palette().highlight());
+                p.drawRoundedRect(r, 8, 8);
+            } else if (i == m_hover) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(128, 128, 128, 40));
+                p.drawRoundedRect(r, 8, 8);
+            }
+            QColor fg = (i == m_selected) ? palette().highlightedText().color() : palette().text().color();
+            if (m_grid) {
+                QRect box(r.x() + 6, r.y() + 6, r.width() - 12, 118);
+                if (!e.thumb.isNull()) {
+                    QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatio);
+                    QRect tr(QPoint(box.center().x() - s.width() / 2, box.center().y() - s.height() / 2), s);
+                    p.drawPixmap(tr, e.thumb);
+                    if (e.kind == Kind::Video) { // play badge
+                        p.setBrush(QColor(0, 0, 0, 140)); p.setPen(Qt::NoPen);
+                        p.drawEllipse(tr.center(), 16, 16);
+                        p.setBrush(Qt::white);
+                        QPolygon tri;
+                        tri << tr.center() + QPoint(-5, -8) << tr.center() + QPoint(-5, 8) << tr.center() + QPoint(9, 0);
+                        p.drawPolygon(tri);
+                    }
+                } else {
+                    drawGeneric(p, box, e);
+                }
+                p.setPen(fg);
+                QRect nameRect(r.x() + 4, r.y() + 128, r.width() - 8, 40);
+                p.drawText(nameRect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                           elideMiddle(e.name, 44));
+                p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 160));
+                p.drawText(QRect(r.x() + 4, r.y() + 168, r.width() - 8, 16),
+                           Qt::AlignHCenter, e.isDir ? "folder" : humanSize(e.size));
+            } else {
+                QRect box(r.x() + 2, r.y() + 2, 36, 24);
+                if (!e.thumb.isNull()) {
+                    QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatio);
+                    p.drawPixmap(QRect(QPoint(box.center().x() - s.width() / 2,
+                                              box.center().y() - s.height() / 2), s), e.thumb);
+                } else drawGeneric(p, box, e);
+                p.setPen(fg);
+                p.drawText(QRect(r.x() + 46, r.y(), r.width() - 260, r.height()),
+                           Qt::AlignVCenter | Qt::AlignLeft, e.name);
+                p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 170));
+                p.drawText(QRect(r.right() - 210, r.y(), 90, r.height()),
+                           Qt::AlignVCenter | Qt::AlignRight, e.isDir ? "—" : humanSize(e.size));
+                p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
+                           Qt::AlignVCenter | Qt::AlignRight,
+                           QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd"));
+            }
+        }
+        if (m_entries.isEmpty()) {
+            p.setPen(palette().text().color());
+            p.drawText(rect(), Qt::AlignCenter, m_searchMode ? "No results" : "Empty folder");
+        }
+    }
+    static QString elideMiddle(const QString &s, int max) {
+        if (s.size() <= max) return s;
+        return s.left(max / 2 - 1) + "…" + s.right(max / 2 - 1);
+    }
+    void drawGeneric(QPainter &p, const QRect &box, const Entry &e) {
+        p.setPen(Qt::NoPen);
+        if (e.isDir) {
+            p.setBrush(QColor(240, 190, 80));
+            QRect b = box.adjusted(box.width() / 5, box.height() / 4, -box.width() / 5, -box.height() / 5);
+            p.drawRoundedRect(b, 6, 6);
+            p.setBrush(QColor(250, 210, 110));
+            p.drawRoundedRect(QRect(b.x(), b.y() - 8, b.width() / 2, 14), 4, 4);
+        } else {
+            p.setBrush(QColor(150, 155, 165, 90));
+            QRect b = box.adjusted(box.width() / 3, 6, -box.width() / 3, -6);
+            p.drawRoundedRect(b, 4, 4);
+            QString ext = QFileInfo(e.name).suffix().toUpper().left(5);
+            p.setPen(palette().text().color());
+            QFont f = p.font(); f.setPointSize(8); p.setFont(f);
+            p.drawText(b, Qt::AlignCenter, ext);
+        }
+    }
+
+    // ---- thumbnails: visible only, cancellable by generation
+    void requestVisibleThumbs() {
+        if (m_searchMode) return; // search results: no sidecar writes across dirs (v1)
+        quint64 gen = m_generation;
+        PreviewPack packCopy = m_pack; // index snapshot for workers
+        for (int i = 0; i < m_entries.size(); ++i) {
+            QRect r = cellRect(i);
+            if (r.bottom() < -400 || r.top() > height() + 400) continue; // visible + one screen margin
+            Entry &e = m_entries[i];
+            if (e.thumbRequested || !e.thumb.isNull()) continue;
+            if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+            e.thumbRequested = true;
+            QString name = e.name, path = e.path;
+            qint64 mtime = e.mtime, size = e.size;
+            Kind kind = e.kind;
+            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind] {
+                QImage img = packCopy.readThumb(name, mtime, size);
+                bool generated = false;
+                QByteArray jpeg;
+                if (img.isNull()) {
+                    img = (kind == Kind::Image) ? makeImageThumb(path) : makeVideoPoster(path);
+                    generated = !img.isNull();
+                    if (generated) jpeg = toJpeg(img);
+                }
+                if (img.isNull()) return;
+                QMetaObject::invokeMethod(this, [this, gen, name, mtime, size, img, jpeg, generated] {
+                    if (gen != m_generation) return; // stale folder: drop, don't write
+                    if (generated) m_pack.append(name, mtime, size, jpeg);
+                    for (auto &e : m_entries) {
+                        if (e.name == name && e.mtime == mtime) {
+                            e.thumb = QPixmap::fromImage(img);
+                            update(cellRect(int(&e - &m_entries[0])));
+                            break;
+                        }
+                    }
+                }, Qt::QueuedConnection);
+            });
+        }
+    }
+
+    // ---- hover / Imagus
+    void showHover() {
+        if (m_hover < 0 || m_hover >= m_entries.size()) return;
+        const Entry &e = m_entries[m_hover];
+        if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
+        else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
+        if (m_preview->isVisible()) m_preview->setFocus();
+    }
+    void stepHover(int delta) {
+        int i = m_hover;
+        for (int n = 0; n < m_entries.size(); ++n) {
+            i += delta;
+            if (i < 0 || i >= m_entries.size()) return;
+            if (m_entries[i].kind == Kind::Image || m_entries[i].kind == Kind::Video) {
+                m_hover = i; m_selected = i;
+                ensureVisible(i);
+                update();
+                showHover();
+                return;
+            }
+        }
+    }
+    void ensureVisible(int i) {
+        QRect r = cellRect(i);
+        if (r.top() < 0) m_scroll->setValue(m_offset + r.top() - 8);
+        else if (r.bottom() > height()) m_scroll->setValue(m_offset + r.bottom() - height() + 8);
+    }
+
+    // ---- input
+    void mouseMoveEvent(QMouseEvent *ev) override {
+        int i = indexAt(ev->pos());
+        if (i != m_hover) {
+            m_hover = i;
+            update();
+            m_hoverTimer.stop();
+            if (m_preview->isVisible()) {
+                // Keep preview while cursor is on the same item or inside preview.
+                bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
+                if (!sameItem && !m_preview->geometry().contains(ev->globalPosition().toPoint()))
+                    m_preview->closePreview();
+            }
+            if (i >= 0 && (m_entries[i].kind == Kind::Image || m_entries[i].kind == Kind::Video)
+                && !m_preview->isVisible())
+                m_hoverTimer.start();
+        }
+        if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
+            (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging) {
+            m_dragging = true;
+            auto *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(m_entries[m_selected].path)});
+            auto *drag = new QDrag(this);
+            drag->setMimeData(mime);
+            drag->exec(Qt::CopyAction | Qt::MoveAction);
+            m_dragging = false;
+        }
+    }
+    void mousePressEvent(QMouseEvent *ev) override {
+        setFocus();
+        m_pressPos = ev->pos();
+        int i = indexAt(ev->pos());
+        if (ev->button() == Qt::BackButton) { goBack(); return; }
+        if (ev->button() == Qt::ForwardButton) { goForward(); return; }
+        if (i >= 0) { m_selected = i; update(); }
+        if (ev->button() == Qt::RightButton && i >= 0) contextMenu(ev->globalPosition().toPoint());
+    }
+    void mouseDoubleClickEvent(QMouseEvent *ev) override {
+        int i = indexAt(ev->pos());
+        if (i >= 0) openEntry(i, ev->modifiers() & Qt::ControlModifier);
+    }
+    void wheelEvent(QWheelEvent *ev) override {
+        if (m_preview->isVisible() && m_preview->isVideo()) {
+            // Wheel over the grid while previewing scrubs the movie (Imagus-style).
+            double step = (ev->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
+            m_preview->mpv()->seekRelative(ev->angleDelta().y() > 0 ? step : -step);
+            ev->accept();
+            return;
+        }
+        m_scroll->setValue(m_offset - ev->angleDelta().y() / 2);
+    }
+    void leaveEvent(QEvent *) override {
+        m_hoverTimer.stop();
+        if (m_preview->isVisible() &&
+            !m_preview->geometry().contains(QCursor::pos()))
+            m_preview->closePreview();
+        m_hover = -1;
+        update();
+    }
+    void resizeEvent(QResizeEvent *) override { updateScroll(); requestVisibleThumbs(); }
+
+    void openEntry(int i, bool newTab = false) {
+        const Entry e = m_entries[i];
+        m_preview->closePreview();
+        if (e.isDir) {
+            if (newTab) emit openInNewTab(e.path);
+            else navigate(e.path);
+        } else {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(e.path));
+        }
+    }
+
+    void keyPressEvent(QKeyEvent *ev) override {
+        int colsN = m_grid ? cols() : 1;
+        auto moveSel = [&](int d) {
+            if (m_entries.isEmpty()) return;
+            m_selected = qBound(0, m_selected + d, int(m_entries.size()) - 1);
+            ensureVisible(m_selected);
+            update();
+            requestVisibleThumbs();
+        };
+        switch (ev->key()) {
+        case Qt::Key_Left: moveSel(-1); break;
+        case Qt::Key_Right: moveSel(1); break;
+        case Qt::Key_Up: moveSel(-colsN); break;
+        case Qt::Key_Down: moveSel(colsN); break;
+        case Qt::Key_PageDown: moveSel(colsN * 4); break;
+        case Qt::Key_PageUp: moveSel(-colsN * 4); break;
+        case Qt::Key_Home: m_selected = 0; ensureVisible(0); update(); break;
+        case Qt::Key_End: m_selected = int(m_entries.size()) - 1; ensureVisible(m_selected); update(); break;
+        case Qt::Key_Return: case Qt::Key_Enter:
+            if (m_selected >= 0) openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
+            break;
+        case Qt::Key_Backspace: goUp(); break;
+        case Qt::Key_Space:
+            if (m_selected >= 0) { m_hover = m_selected; showHover(); }
+            break;
+        case Qt::Key_F2: renameSelected(); break;
+        case Qt::Key_Delete:
+            if (ev->modifiers() & Qt::ShiftModifier) deleteSelected();
+            else trashSelected();
+            break;
+        case Qt::Key_C:
+            if (ev->modifiers() & Qt::ControlModifier) copySelected(false);
+            else typeAhead(ev->text());
+            break;
+        case Qt::Key_X:
+            if (ev->modifiers() & Qt::ControlModifier) copySelected(true);
+            else typeAhead(ev->text());
+            break;
+        case Qt::Key_V:
+            if (ev->modifiers() & Qt::ControlModifier) pasteHere();
+            else typeAhead(ev->text());
+            break;
+        default:
+            if (!(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) && !ev->text().isEmpty())
+                typeAhead(ev->text());
+            else QWidget::keyPressEvent(ev);
+        }
+    }
+    void typeAhead(const QString &text) {
+        if (text.isEmpty()) return;
+        if (m_typeTimer.elapsed() > 900) m_typeBuffer.clear();
+        m_typeBuffer += text.toLower();
+        m_typeTimer.restart();
+        for (int i = 0; i < m_entries.size(); ++i) {
+            if (m_entries[i].name.toLower().startsWith(m_typeBuffer)) {
+                m_selected = i; ensureVisible(i); update();
+                break;
+            }
+        }
+    }
+
+    // ---- file ops (careful, boring, tested paths only)
+    void contextMenu(const QPoint &globalPos) {
+        const Entry e = m_entries[m_selected];
+        QMenu menu(this);
+        menu.addAction("Open", this, [this] { openEntry(m_selected); });
+        if (e.isDir) menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
+        menu.addSeparator();
+        menu.addAction("Copy\tCtrl+C", this, [this] { copySelected(false); });
+        menu.addAction("Cut\tCtrl+X", this, [this] { copySelected(true); });
+        menu.addAction("Paste\tCtrl+V", this, [this] { pasteHere(); });
+        menu.addSeparator();
+        menu.addAction("Rename…\tF2", this, [this] { renameSelected(); });
+        menu.addAction("Move to Trash\tDel", this, [this] { trashSelected(); });
+        menu.addAction("Copy Path", this, [e] { QGuiApplication::clipboard()->setText(e.path); });
+        menu.addSeparator();
+        menu.addAction("Properties", this, [this, e] {
+            QMessageBox::information(this, e.name,
+                QString("Path: %1\nSize: %2\nModified: %3")
+                    .arg(e.path, e.isDir ? "—" : humanSize(e.size),
+                         QDateTime::fromSecsSinceEpoch(e.mtime).toString()));
+        });
+        menu.exec(globalPos);
+    }
+    void renameSelected() {
+        if (m_selected < 0) return;
+        Entry e = m_entries[m_selected];
+        bool ok = false;
+        QString name = QInputDialog::getText(this, "Rename", "New name:", QLineEdit::Normal,
+                                             QFileInfo(e.path).fileName(), &ok);
+        if (!ok || name.isEmpty() || name.contains('/')) return;
+        QString dest = QFileInfo(e.path).absolutePath() + "/" + name;
+        if (QFile::exists(dest)) { emit status("Rename failed: target exists"); return; }
+        if (QFile::rename(e.path, dest)) { invalidateIndex(); refresh(); }
+        else emit status("Rename failed");
+    }
+    void trashSelected() {
+        if (m_selected < 0) return;
+        if (QFile::moveToTrash(m_entries[m_selected].path)) { invalidateIndex(); refresh(); }
+        else emit status("Trash failed");
+    }
+    void deleteSelected() {
+        if (m_selected < 0) return;
+        Entry e = m_entries[m_selected];
+        if (QMessageBox::question(this, "Delete permanently?",
+                "Permanently delete " + e.name + "?") != QMessageBox::Yes) return;
+        bool ok = e.isDir ? QDir(e.path).removeRecursively() : QFile::remove(e.path);
+        if (ok) { invalidateIndex(); refresh(); }
+    }
+    static QStringList &clipPaths() { static QStringList p; return p; }
+    static bool &clipCut() { static bool c = false; return c; }
+    void copySelected(bool cut) {
+        if (m_selected < 0) return;
+        clipPaths() = {m_entries[m_selected].path};
+        clipCut() = cut;
+        auto *mime = new QMimeData;
+        mime->setUrls({QUrl::fromLocalFile(m_entries[m_selected].path)});
+        QGuiApplication::clipboard()->setMimeData(mime);
+        emit status(cut ? "Cut " + m_entries[m_selected].name : "Copied " + m_entries[m_selected].name);
+    }
+    static bool copyRecursive(const QString &src, const QString &dst) {
+        QFileInfo fi(src);
+        if (fi.isDir()) {
+            QDir().mkpath(dst);
+            for (const QFileInfo &child : QDir(src).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
+                if (!copyRecursive(child.filePath(), dst + "/" + child.fileName())) return false;
+            return true;
+        }
+        return QFile::copy(src, dst);
+    }
+    void pastePaths(const QStringList &paths, bool move) {
+        int done = 0, skipped = 0;
+        for (const QString &src : paths) {
+            QString dst = m_dir + "/" + QFileInfo(src).fileName();
+            if (QFile::exists(dst)) { ++skipped; continue; }
+            bool ok = move ? (QFile::rename(src, dst) || (copyRecursive(src, dst) &&
+                        (QFileInfo(src).isDir() ? QDir(src).removeRecursively() : QFile::remove(src))))
+                           : copyRecursive(src, dst);
+            if (ok) ++done; else ++skipped;
+        }
+        invalidateIndex();
+        refresh();
+        emit status(QString("Pasted %1, skipped %2 (existing/failed)").arg(done).arg(skipped));
+    }
+    void pasteHere() {
+        if (!clipPaths().isEmpty()) { pastePaths(clipPaths(), clipCut()); if (clipCut()) clipPaths().clear(); }
+    }
+    void dragEnterEvent(QDragEnterEvent *ev) override {
+        if (ev->mimeData()->hasUrls()) ev->acceptProposedAction();
+    }
+    void dropEvent(QDropEvent *ev) override {
+        QStringList paths;
+        for (const QUrl &u : ev->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
+        if (!paths.isEmpty()) pastePaths(paths, ev->modifiers() & Qt::ShiftModifier);
+    }
+
+private:
+    QString m_dir;
+    QVector<Entry> m_entries;
+    PreviewPack m_pack;
+    QThreadPool m_pool;
+    std::atomic<quint64> m_generation{0};
+    QScrollBar *m_scroll;
+    int m_offset = 0, m_selected = -1, m_hover = -1;
+    bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
+    QPoint m_pressPos;
+    QStringList m_back, m_forward;
+    QTimer m_hoverTimer, m_reloadTimer;
+    QElapsedTimer m_typeTimer;
+    QString m_typeBuffer;
+    QFileSystemWatcher *m_watcher;
+    HoverPreview *m_preview;
+    QVector<IndexEntry> m_index;
+    QString m_indexRoot, m_pendingQuery;
+    bool m_indexBuilding = false;
+};
+
+// ---------------------------------------------------------------- main window
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(const QString &startDir) {
+        setWindowTitle("Photon");
+        resize(1280, 820);
+        QSettings settings("photon", "photon");
+        g_sidecarEnabled = settings.value("sidecar", true).toBool();
+        m_showHidden = settings.value("showHidden", false).toBool();
+        m_grid = settings.value("grid", true).toBool();
+
+        auto *toolbar = addToolBar("main");
+        toolbar->setMovable(false);
+        toolbar->addAction("←", this, [this] { view()->goBack(); });
+        toolbar->addAction("→", this, [this] { view()->goForward(); });
+        toolbar->addAction("↑", this, [this] { view()->goUp(); });
+        m_crumbs = new QWidget(this);
+        m_crumbLayout = new QHBoxLayout(m_crumbs);
+        m_crumbLayout->setContentsMargins(4, 0, 4, 0);
+        m_crumbLayout->setSpacing(2);
+        toolbar->addWidget(m_crumbs);
+        m_pathEdit = new QLineEdit(this);
+        m_pathEdit->setPlaceholderText("Path (Ctrl+L)");
+        m_pathEdit->setMinimumWidth(220);
+        toolbar->addWidget(m_pathEdit);
+        connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] {
+            QString p = QDir::cleanPath(m_pathEdit->text().replace("~", QDir::homePath()));
+            if (QFileInfo(p).isDir()) { view()->navigate(p); view()->setFocus(); }
+            else statusBar()->showMessage("Not a directory: " + p, 3000);
+        });
+        m_searchEdit = new QLineEdit(this);
+        m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
+        m_searchEdit->setMinimumWidth(200);
+        toolbar->addWidget(m_searchEdit);
+        m_searchDebounce.setSingleShot(true);
+        m_searchDebounce.setInterval(60);
+        connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
+        connect(&m_searchDebounce, &QTimer::timeout, this, [this] { view()->search(m_searchEdit->text()); });
+
+        m_tabs = new QTabWidget(this);
+        m_tabs->setTabsClosable(true);
+        m_tabs->setMovable(true);
+        connect(m_tabs, &QTabWidget::tabCloseRequested, this, [this](int i) {
+            if (m_tabs->count() > 1) { QWidget *w = m_tabs->widget(i); m_tabs->removeTab(i); delete w; }
+        });
+        connect(m_tabs, &QTabWidget::currentChanged, this, [this] { syncChrome(); });
+
+        m_terminal = new TerminalPanel(this);
+        m_terminal->setMinimumHeight(180);
+        auto *split = new QSplitter(Qt::Vertical, this);
+        split->addWidget(m_tabs);
+        split->addWidget(m_terminal);
+        split->setStretchFactor(0, 1);
+        setCentralWidget(split);
+
+        buildMenus();
+        addTab(startDir);
+        statusBar()->showMessage("Photon ready");
+    }
+    FileView *view() { return static_cast<FileView *>(m_tabs->currentWidget()); }
+    void addTab(const QString &dir) {
+        auto *v = new FileView(this);
+        v->setGridMode(m_grid);
+        v->setShowHidden(m_showHidden);
+        int i = m_tabs->addTab(v, QFileInfo(dir).fileName().isEmpty() ? dir : QFileInfo(dir).fileName());
+        connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
+            int idx = m_tabs->indexOf(v);
+            QString name = QFileInfo(p).fileName();
+            m_tabs->setTabText(idx, name.isEmpty() ? p : name);
+            if (v == view()) syncChrome();
+            m_terminal->cdTo(p);
+        });
+        connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
+        connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
+        m_tabs->setCurrentIndex(i);
+        v->navigate(dir, false);
+        v->setFocus();
+    }
+private:
+    void syncChrome() {
+        if (!view()) return;
+        QString path = view()->dir();
+        m_pathEdit->setText(path);
+        while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
+        QStringList parts = path.split('/', Qt::SkipEmptyParts);
+        auto addCrumb = [&](const QString &label, const QString &target) {
+            auto *b = new QPushButton(label, m_crumbs);
+            b->setFlat(true);
+            connect(b, &QPushButton::clicked, this, [this, target] { view()->navigate(target); });
+            m_crumbLayout->addWidget(b);
+        };
+        addCrumb("/", "/");
+        QString acc;
+        for (const QString &part : parts) { acc += "/" + part; addCrumb(part, acc); }
+    }
+    void buildMenus() {
+        QMenu *file = menuBar()->addMenu("&File");
+        file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
+        file->addAction("New Folder", QKeySequence("Ctrl+Shift+N"), this, [this] {
+            bool ok = false;
+            QString name = QInputDialog::getText(this, "New Folder", "Name:", QLineEdit::Normal, "", &ok);
+            if (ok && !name.isEmpty()) {
+                QDir(view()->dir()).mkdir(name);
+                view()->invalidateIndex();
+                view()->refresh();
+            }
+        });
+        file->addAction("Close Tab", QKeySequence("Ctrl+W"), this, [this] {
+            if (m_tabs->count() > 1) { int i = m_tabs->currentIndex(); QWidget *w = m_tabs->widget(i); m_tabs->removeTab(i); delete w; }
+        });
+        file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        QMenu *viewMenu = menuBar()->addMenu("&View");
+        auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
+            m_grid = !m_grid;
+            QSettings("photon", "photon").setValue("grid", m_grid);
+            for (int i = 0; i < m_tabs->count(); ++i)
+                static_cast<FileView *>(m_tabs->widget(i))->setGridMode(m_grid);
+        });
+        gridAct->setCheckable(true); gridAct->setChecked(m_grid);
+        auto *hiddenAct = viewMenu->addAction("Show Hidden Files", QKeySequence("Ctrl+H"), this, [this] {
+            m_showHidden = !m_showHidden;
+            QSettings("photon", "photon").setValue("showHidden", m_showHidden);
+            for (int i = 0; i < m_tabs->count(); ++i)
+                static_cast<FileView *>(m_tabs->widget(i))->setShowHidden(m_showHidden);
+        });
+        hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
+        auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack (.previews.pack in folder)", this, [this] {
+            g_sidecarEnabled = !g_sidecarEnabled;
+            QSettings("photon", "photon").setValue("sidecar", g_sidecarEnabled);
+            statusBar()->showMessage(g_sidecarEnabled
+                ? "Sidecar previews ON: thumbnails stored inside each folder"
+                : "Sidecar previews OFF: previews regenerate, nothing written");
+        });
+        sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
+        viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
+                            [this] { m_terminal->toggle(view()->dir()); });
+        viewMenu->addAction("Refresh", QKeySequence("F5"), this, [this] { view()->refresh(); });
+        viewMenu->addAction("Focus Path", QKeySequence("Ctrl+L"), this, [this] {
+            m_pathEdit->setFocus(); m_pathEdit->selectAll();
+        });
+        viewMenu->addAction("Focus Search", QKeySequence("Ctrl+F"), this, [this] {
+            m_searchEdit->setFocus(); m_searchEdit->selectAll();
+        });
+        QMenu *help = menuBar()->addMenu("&Help");
+        help->addAction("About Photon", this, [this] {
+            QMessageBox::about(this, "Photon",
+                "Speed-of-light file browser prototype.\n\n"
+                "Hover an image/video: full preview at cursor, video plays muted, "
+                "wheel scrubs, M unmutes, arrows step files.\n"
+                "Previews are cached in .previews.pack inside each folder — inside a "
+                "gocryptfs vault they stay encrypted and survive mount-point changes.");
+        });
+    }
+    QTabWidget *m_tabs;
+    QWidget *m_crumbs;
+    QHBoxLayout *m_crumbLayout;
+    QLineEdit *m_pathEdit, *m_searchEdit;
+    QTimer m_searchDebounce;
+    TerminalPanel *m_terminal;
+    bool m_grid = true, m_showHidden = false;
+};
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    QApplication::setApplicationName("photon");
+    QStringList args = app.arguments();
+    QString startDir = QDir::homePath();
+    for (int i = 1; i < args.size(); ++i)
+        if (!args[i].startsWith('-') && QFileInfo(args[i]).isDir()) startDir = QDir::cleanPath(args[i]);
+
+    if (args.contains("--bench-search")) {
+        int i = args.indexOf("--bench-search");
+        QString root = args.value(i + 1), query = args.value(i + 2, "apple");
+        QElapsedTimer t; t.start();
+        auto index = buildIndex(root);
+        qint64 buildMs = t.elapsed();
+        t.restart();
+        QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
+        QVector<QPair<int, QString>> hits;
+        for (auto &e : index) {
+            int s = scoreMatch(e.nameLower, e.pathLower, tokens);
+            if (s > 0) hits.push_back({s + (e.isDir ? 5 : 0), e.rel});
+        }
+        std::sort(hits.begin(), hits.end(), [](auto &a, auto &b) { return a.first > b.first; });
+        printf("index: %lld names in %lld ms · query \"%s\": %lld hits ranked in %lld ms\n",
+               (long long)index.size(), (long long)buildMs, qPrintable(query),
+               (long long)hits.size(), (long long)t.elapsed());
+        for (int k = 0; k < qMin(10, int(hits.size())); ++k)
+            printf("  %d  %s\n", hits[k].first, qPrintable(hits[k].second));
+        return 0;
+    }
+    if (args.contains("--bench-folder")) {
+        int i = args.indexOf("--bench-folder");
+        QString dir = args.value(i + 1);
+        QElapsedTimer t; t.start();
+        QFileInfoList infos = QDir(dir).entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::NoSort);
+        qint64 listMs = t.elapsed();
+        t.restart();
+        PreviewPack pack; pack.load(dir);
+        printf("folder: %lld entries listed in %lld ms · sidecar index: %lld previews scanned in %lld ms\n",
+               (long long)infos.size(), (long long)listMs,
+               (long long)pack.index.size(), (long long)t.elapsed());
+        return 0;
+    }
+
+    MainWindow win(startDir);
+    win.show();
+    if (args.contains("--screenshot")) {
+        int i = args.indexOf("--screenshot");
+        QString out = args.value(i + 1, "photon.png");
+        QTimer::singleShot(1500, &app, [&win, out] {
+            win.grab().save(out);
+            printf("screenshot saved: %s\n", qPrintable(out));
+            QApplication::quit();
+        });
+    }
+    return app.exec();
+}
+#include "main.moc"
