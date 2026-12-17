@@ -1766,8 +1766,8 @@ public:
             float score = 1.0f;
             if (!tokens.isEmpty()) {
                 int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
-                if (sc == 0) continue;
-                score = float(sc);
+                if (sc == 0 && semEmb.isEmpty()) continue;
+                score = float(sc); // 0 = name miss; semantic may rescue below
             }
             for (const QString &tag : tagTokens) {
                 if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
@@ -1809,6 +1809,7 @@ public:
                 if (cs < m_colorMinFrac) continue;
                 score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
             }
+            if (score <= 0) continue;
             hits.push_back({score, e});
         }
         if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty() ||
