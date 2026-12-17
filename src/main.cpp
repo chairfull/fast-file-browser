@@ -2111,7 +2111,8 @@ protected:
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
             bool searchMode = m_searchMode;
-            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode] {
+            bool force = m_forceRegen.contains(path);
+            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode, force] {
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
                 if (searchMode) {
@@ -2122,7 +2123,7 @@ protected:
                     // Pack keys are bare filenames; search entry names are rel paths.
                     img = pack.readThumb(QFileInfo(path).fileName(), mtime, size);
                     if (img.isNull()) return;
-                } else {
+                } else if (!force) {
                     img = packCopy.readThumb(name, mtime, size);
                 }
                 bool generated = false;
@@ -2632,6 +2633,26 @@ public:
         applyFilters();
     }
     bool similarityActive() const { return m_simActive; }
+    void regeneratePreviews(bool textOnly) {
+        int n = 0;
+        for (auto &e : m_entries) {
+            if (textOnly && e.kind != Kind::Text) continue;
+            if (e.kind == Kind::Other) continue;
+            m_forceRegen.insert(e.path);
+            e.thumb = QPixmap();
+            e.thumbRequested = false;
+            e.colorKnown = false;
+            ++n;
+        }
+        for (auto &e : m_baseEntries) {
+            if (textOnly && e.kind != Kind::Text) continue;
+            e.thumb = QPixmap(); e.thumbRequested = false; e.colorKnown = false;
+        }
+        ++m_generation;
+        update();
+        requestVisibleThumbs();
+        emit status(QString("Regenerating %1 previews…").arg(n));
+    }
     void smoothPage(int dir) {
         int page = qMax(120, height() - 80);
         if (!m_scrollAnim.isActive()) {
@@ -2641,10 +2662,6 @@ public:
         }
         m_scrollTarget = qBound(0.0, m_scrollTarget + dir * page,
                                 double(m_scroll->maximum()));
-        int rows = qMax(1, page / (m_grid ? 120 : 26));
-        int target = qBound(0, m_selected + dir * rows * (m_grid ? cols() : 1),
-                            int(m_entries.size()) - 1);
-        if (!m_entries.isEmpty()) { setSingleSelection(target); update(); }
     }
     void closePreviewIfAny() { m_hoverTimer.stop(); m_preview->closePreview(); }
     void modifierReleased() {
@@ -2706,6 +2723,7 @@ private:
     QStringList m_back, m_forward;
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
     QTimer m_scrollAnim, m_dragScroll;
+    QSet<QString> m_forceRegen;
     double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
@@ -3350,6 +3368,13 @@ private:
             else if (tw == m_tabs2) m_tabs2->hide();
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        QMenu *debug = edit->addMenu("Debug");
+        debug->addAction("Regenerate Text Previews", this, [this] {
+            if (view()) view()->regeneratePreviews(true);
+        });
+        debug->addAction("Regenerate All Previews in Folder", this, [this] {
+            if (view()) view()->regeneratePreviews(false);
+        });
         QMenu *viewMenu = menuBar()->addMenu("&View");
         auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
             m_grid = !m_grid;
