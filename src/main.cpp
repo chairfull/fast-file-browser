@@ -69,7 +69,7 @@
 static const char *kPackName = ".previews.pack";
 static bool g_sidecarEnabled = true;
 
-enum class Kind { Dir, Image, Video, Other };
+enum class Kind { Dir, Image, Video, Text, Other };
 static Kind kindOf(const QString &name, bool isDir) {
     if (isDir) return Kind::Dir;
     static const QStringList img = {"jpg","jpeg","png","gif","webp","bmp","avif","jxl","tif","tiff","svg","heic","heif"};
@@ -77,6 +77,10 @@ static Kind kindOf(const QString &name, bool isDir) {
     QString ext = QFileInfo(name).suffix().toLower();
     if (img.contains(ext)) return Kind::Image;
     if (vid.contains(ext)) return Kind::Video;
+    static const QStringList txt = {"txt","md","log","json","xml","csv","tsv","ini","cfg","conf",
+        "sh","bash","py","js","ts","c","h","cpp","hpp","rs","go","java","html","css","yml","yaml",
+        "toml","srt","nfo","gd","lua","pl","rb","php","sql","diff","patch","gitignore","env"};
+    if (txt.contains(ext)) return Kind::Text;
     return Kind::Other;
 }
 static QString humanSize(qint64 n) {
@@ -179,6 +183,72 @@ static QImage makeVideoPoster(const QString &path) {
     }
     return {};
 }
+
+static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    QByteArray data = f.read(16384);
+    // Reject binary: NUL bytes in the head mean it isn't text.
+    if (data.left(1024).contains('\0')) return {};
+    QString text = QString::fromUtf8(data);
+    QImage img(size, QImage::Format_RGB32);
+    img.fill(QColor(24, 24, 28));
+    QPainter p(&img);
+    QFont font("monospace");
+    font.setPixelSize(size.width() > 200 ? 13 : 7);
+    p.setFont(font);
+    p.setPen(QColor(210, 215, 220));
+    int lineH = size.width() > 200 ? 16 : 9;
+    int y = lineH;
+    for (const QString &line : text.split('\n')) {
+        p.drawText(4, y, line.left(120));
+        y += lineH;
+        if (y > size.height()) break;
+    }
+    return img;
+}
+// Folder mini-grid: 2x2 montage of the first image/video previews inside.
+static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = QSize(150, 118)) {
+    QDir dir(path);
+    QFileInfoList infos = dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot,
+                                            QDir::Name | QDir::IgnoreCase);
+    QVector<QImage> thumbs;
+    PreviewPack subPack;
+    bool subPackLoaded = false;
+    // Images first (cheap), then videos (poster from subfolder pack if present).
+    for (int pass = 0; pass < 2 && thumbs.size() < cells * cells; ++pass) {
+        for (const QFileInfo &fi : infos) {
+            if (thumbs.size() >= cells * cells) break;
+            Kind k = kindOf(fi.fileName(), false);
+            if (pass == 0 && k != Kind::Image) continue;
+            if (pass == 1 && k != Kind::Video) continue;
+            QImage img;
+            if (k == Kind::Image) {
+                img = makeImageThumb(fi.absoluteFilePath());
+            } else {
+                if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
+                img = subPack.readThumb(fi.fileName(), fi.lastModified().toSecsSinceEpoch(), fi.size());
+                if (img.isNull()) img = makeVideoPoster(fi.absoluteFilePath());
+            }
+            if (!img.isNull()) thumbs.push_back(img);
+        }
+    }
+    if (thumbs.isEmpty()) return {};
+    QImage out(size, QImage::Format_RGB32);
+    out.fill(QColor(30, 30, 34));
+    QPainter p(&out);
+    int cw = size.width() / cells, ch = size.height() / cells;
+    for (int i = 0; i < thumbs.size(); ++i) {
+        QRect cell((i % cells) * cw, (i / cells) * ch, cw, ch);
+        QSize s = thumbs[i].size().scaled(cell.size(), Qt::KeepAspectRatioByExpanding);
+        QRect tr(QPoint(cell.center().x() - s.width() / 2, cell.center().y() - s.height() / 2), s);
+        p.save();
+        p.setClipRect(cell.adjusted(0, 0, -1, -1));
+        p.drawImage(tr, thumbs[i]);
+        p.restore();
+    }
+    return out;
+}
 static QByteArray toJpeg(const QImage &img) {
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
     img.save(&buf, "JPEG", 82);
@@ -225,7 +295,7 @@ static int filterScore(const QString &name, const QString &path, bool isDir,
         if (tok.startsWith("type:")) {
             QString t = tok.mid(5);
             bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
-                      (t == "image" && kind == Kind::Image) || (t == "file" && !isDir);
+                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "file" && !isDir);
             if (!ok) return 0;
             total += 100;
         } else if (tok.startsWith("ext:")) {
@@ -374,6 +444,30 @@ public:
             QSize s = r.size();
             if (s.isValid()) r.setScaledSize(s.scaled(cap, Qt::KeepAspectRatio));
             return r.read();
+        }));
+    }
+    void showGenerated(const QString &path, const QPoint &cursor, bool isFolder) {
+        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
+        QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
+        QSize cap(qMin(760, int(avail.width() * 0.88)), int(avail.height() * 0.88));
+        // Placeholder from current thumb if any, then generate bigger async.
+        setFixedSize(cap.width() / 2, cap.height() / 2);
+        placeAt(cursor);
+        show(); raise();
+        QString p = path;
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor] {
+            QImage img = watcher->result();
+            watcher->deleteLater();
+            if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
+            m_image->setPixmap(QPixmap::fromImage(img));
+            setFixedSize(img.size());
+            placeAt(cursor);
+        });
+        watcher->setFuture(QtConcurrent::run([p, cap, isFolder] {
+            return isFolder ? makeFolderThumb(p, 3, QSize(cap.width(), cap.width() * 3 / 4))
+                            : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
     }
     void showVideo(const QString &path, const QPoint &cursor) {
@@ -984,6 +1078,12 @@ protected:
                     p.setClipRect(box);
                     p.drawPixmap(tr, e.thumb);
                     p.restore();
+                    if (e.isDir) {
+                        p.setBrush(QColor(240, 190, 80, 230)); p.setPen(Qt::NoPen);
+                        p.drawRoundedRect(QRect(box.x() + 3, box.y() + 3, 22, 15), 3, 3);
+                        p.setBrush(QColor(250, 215, 130));
+                        p.drawRoundedRect(QRect(box.x() + 3, box.y() + 1, 11, 6), 2, 2);
+                    }
                     if (e.kind == Kind::Video) {
                         p.setBrush(QColor(0, 0, 0, 120)); p.setPen(Qt::NoPen);
                         p.drawEllipse(box.center() + QPoint(0, -10), 15, 15);
@@ -1086,7 +1186,7 @@ protected:
         for (int i : order) {
             Entry &e = m_entries[i];
             if (e.thumbRequested || !e.thumb.isNull()) continue;
-            if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+            if (e.kind == Kind::Other) continue;
             e.thumbRequested = true;
             QString name = e.name, path = e.path;
             qint64 mtime = e.mtime, size = e.size;
@@ -1097,7 +1197,10 @@ protected:
                 bool generated = false;
                 QByteArray jpeg;
                 if (img.isNull()) {
-                    img = (kind == Kind::Image) ? makeImageThumb(path) : makeVideoPoster(path);
+                    img = kind == Kind::Image ? makeImageThumb(path)
+                        : kind == Kind::Video ? makeVideoPoster(path)
+                        : kind == Kind::Text ? makeTextThumb(path)
+                        : makeFolderThumb(path);
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
                 }
@@ -1125,13 +1228,15 @@ protected:
         m_preview->setAnchor(QRect(mapToGlobal(cell.topLeft()), cell.size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
+        else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), true);
+        else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), false);
     }
     void stepHover(int delta) {
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
             i += delta;
             if (i < 0 || i >= m_entries.size()) return;
-            if (m_entries[i].kind == Kind::Image || m_entries[i].kind == Kind::Video) {
+            if (m_entries[i].kind != Kind::Other) {
                 m_hover = i; m_selected = i;
                 ensureVisible(i);
                 update();
@@ -1158,7 +1263,7 @@ protected:
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
                 if (!sameItem) m_preview->closePreview();
             }
-            if (i >= 0 && (m_entries[i].kind == Kind::Image || m_entries[i].kind == Kind::Video)
+            if (i >= 0 && m_entries[i].kind != Kind::Other
                 && !m_preview->isVisible()) {
                 // Sweeping across items while previewing swaps instantly;
                 // first hover still needs the dwell so it doesn't flash.

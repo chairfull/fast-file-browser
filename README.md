@@ -50,6 +50,9 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
   `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
   Esc clears. Also works over search results.
+- **Folder + text previews**: folders show a 2×2 mini-grid montage of their
+  first image/video contents (hover: 3×3), text files show a monospace
+  rendering of their first lines (hover: full-page readable preview).
 - **Colour filter/search** (🎨 button): palette picker + hue strip + "at
   least N%" amount slider. Works over the current folder, the Ctrl+I filter,
   and Ctrl+F search results (colours read from sidecar thumbnails, so search
