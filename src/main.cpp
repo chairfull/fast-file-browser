@@ -47,6 +47,9 @@
 #include <QStandardPaths>
 #include <QXmlStreamReader>
 #include <QRegularExpression>
+#include <QSlider>
+#include <QPushButton>
+#include <QGridLayout>
 #include <clocale>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -539,6 +542,63 @@ private:
 };
 
 // ----------------------------------------------------------------- file view
+
+// Colour histogram: 12 hue buckets + grey/black/white (indices 12/13/14).
+// Computed from the small thumbnail, so it's nearly free.
+static QVector<float> colorHistogram(const QImage &img) {
+    QVector<float> hist(15, 0.0f);
+    if (img.isNull()) return hist;
+    QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
+                       .convertToFormat(QImage::Format_RGB32);
+    int total = 0;
+    for (int y = 0; y < small.height(); ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
+        for (int x = 0; x < small.width(); ++x) {
+            QColor c = QColor::fromRgb(line[x]);
+            float h, sat, v;
+            c.getHsvF(&h, &sat, &v);
+            int bucket;
+            if (v < 0.14f) bucket = 13;                    // black
+            else if (sat < 0.16f) bucket = v > 0.85f ? 14 : 12; // white / grey
+            else bucket = qBound(0, int(h * 12), 11);
+            hist[bucket] += 1.0f;
+            ++total;
+        }
+    }
+    if (total) for (float &f : hist) f /= total;
+    return hist;
+}
+static float colorMatchScore(const QVector<float> &hist, int bucket) {
+    if (hist.size() != 15) return 0;
+    float score = hist[bucket];
+    if (bucket < 12) { // neighbouring hues count half
+        score += 0.5f * hist[(bucket + 11) % 12];
+        score += 0.5f * hist[(bucket + 1) % 12];
+    }
+    return score;
+}
+static const QVector<QPair<QString, QColor>> &colorPalette() {
+    static QVector<QPair<QString, QColor>> pal = {
+        {"Red", QColor(220, 40, 40)}, {"Orange", QColor(240, 130, 30)},
+        {"Yellow", QColor(240, 210, 40)}, {"Lime", QColor(140, 210, 40)},
+        {"Green", QColor(40, 180, 70)}, {"Teal", QColor(30, 190, 170)},
+        {"Cyan", QColor(40, 190, 230)}, {"Blue", QColor(50, 90, 230)},
+        {"Purple", QColor(130, 60, 220)}, {"Magenta", QColor(220, 50, 200)},
+        {"Pink", QColor(245, 130, 180)}, {"Brown", QColor(140, 90, 50)},
+        {"Grey", QColor(140, 140, 140)}, {"Black", QColor(20, 20, 20)},
+        {"White", QColor(245, 245, 245)},
+    };
+    return pal;
+}
+static int bucketForColor(const QColor &c) {
+    float h, sat, v;
+    c.getHsvF(&h, &sat, &v);
+    if (v < 0.14f) return 13;
+    if (sat < 0.16f) return v > 0.85f ? 14 : 12;
+    // Brown/pink are dark/light orange/red: hue bucket handles them.
+    return qBound(0, int(h * 12), 11);
+}
+
 struct Entry {
     QString name, path;
     bool isDir = false;
@@ -546,6 +606,8 @@ struct Entry {
     Kind kind = Kind::Other;
     QPixmap thumb;
     bool thumbRequested = false;
+    QVector<float> colorHist;
+    bool colorKnown = false;
 };
 class FileView : public QWidget {
     Q_OBJECT
@@ -711,6 +773,7 @@ public:
         }
         m_baseEntries = m_entries;
         m_filterQuery.clear();
+        if (m_colorBucket >= 0) { applyFilters(); return; }
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_offset = 0;
         updateScroll(); update();
@@ -723,34 +786,85 @@ public:
             if (m_entries[i].path == path) { m_hover = i; m_selected = i; showHover(); return true; }
         return false;
     }
-    // Ctrl+I fuzzy filter over the current listing (folder or search results).
+    // Ctrl+I fuzzy filter + colour filter over the current listing
+    // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
         m_filterQuery = query.trimmed();
-        if (m_filterQuery.isEmpty()) {
-            // Merge back any thumbnails generated while filtered.
-            QHash<QString, QPixmap> thumbs;
-            for (auto &e : m_entries) if (!e.thumb.isNull()) thumbs.insert(e.path, e.thumb);
-            m_entries = m_baseEntries;
-            for (auto &e : m_entries)
-                if (e.thumb.isNull() && thumbs.contains(e.path)) e.thumb = thumbs[e.path];
-        } else {
-            QStringList tokens = m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts);
-            struct Scored { int score; Entry e; };
-            QVector<Scored> hits;
-            for (const Entry &e : m_baseEntries) {
-                int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
-                if (sc > 0) hits.push_back({sc, e});
+        applyFilters();
+    }
+    void setColorFilter(int bucket, float minFrac, const QString &name) {
+        m_colorBucket = bucket;
+        m_colorMinFrac = minFrac;
+        m_colorName = name;
+        applyFilters();
+    }
+    void applyFilters() {
+        // Merge back thumbnails/colours generated while filtered.
+        QHash<QString, Entry> prev;
+        for (auto &e : m_entries) prev.insert(e.path, e);
+        for (auto &e : m_baseEntries) {
+            auto it = prev.find(e.path);
+            if (it != prev.end()) {
+                if (e.thumb.isNull()) e.thumb = it->thumb;
+                if (!e.colorKnown && it->colorKnown) { e.colorHist = it->colorHist; e.colorKnown = true; }
             }
+        }
+        struct Scored { float score; Entry e; };
+        QVector<Scored> hits;
+        QStringList tokens = m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts);
+        for (Entry e : m_baseEntries) {
+            float score = 1.0f;
+            if (!tokens.isEmpty()) {
+                int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
+                if (sc == 0) continue;
+                score = float(sc);
+            }
+            if (m_colorBucket >= 0) {
+                if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+                if (!ensureColor(e)) continue; // no preview yet: colour unknown
+                float cs = colorMatchScore(e.colorHist, m_colorBucket);
+                if (cs < m_colorMinFrac) continue;
+                score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
+            }
+            hits.push_back({score, e});
+        }
+        if (!tokens.isEmpty() || m_colorBucket >= 0)
             std::sort(hits.begin(), hits.end(),
                       [](const Scored &a, const Scored &b) { return a.score > b.score; });
-            m_entries.clear();
-            for (auto &h : hits) m_entries.push_back(h.e);
+        m_entries.clear();
+        for (auto &h : hits) m_entries.push_back(h.e);
+        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) {
+            QString what = m_filterQuery;
+            if (m_colorBucket >= 0)
+                what += (what.isEmpty() ? "" : " + ") + m_colorName +
+                        QString(" ≥%1%").arg(int(m_colorMinFrac * 100));
             emit status(QString("Filter \"%1\": %2 of %3 shown")
-                            .arg(m_filterQuery).arg(m_entries.size()).arg(m_baseEntries.size()));
+                            .arg(what).arg(m_entries.size()).arg(m_baseEntries.size()));
         }
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_offset = 0;
         updateScroll(); update(); requestVisibleThumbs();
+    }
+    bool ensureColor(Entry &e) {
+        if (e.colorKnown) return true;
+        if (!e.thumb.isNull()) {
+            e.colorHist = colorHistogram(e.thumb.toImage());
+            e.colorKnown = true;
+            return true;
+        }
+        // Search results have no thumb loaded: read it from that folder's pack.
+        QString dir = QFileInfo(e.path).absolutePath();
+        auto it = m_packCache.find(dir);
+        if (it == m_packCache.end()) {
+            PreviewPack pack;
+            pack.load(dir);
+            it = m_packCache.insert(dir, pack);
+        }
+        QImage img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
+        if (img.isNull()) return false;
+        e.colorHist = colorHistogram(img);
+        e.colorKnown = true;
+        return true;
     }
 
 signals:
@@ -1233,6 +1347,10 @@ private:
     QVector<Entry> m_entries;
     QVector<Entry> m_baseEntries;
     QString m_filterQuery;
+    int m_colorBucket = -1;
+    float m_colorMinFrac = 0.15f;
+    QString m_colorName;
+    QHash<QString, PreviewPack> m_packCache;
     PreviewPack m_pack;
     QThreadPool m_pool;
     std::atomic<quint64> m_generation{0};
@@ -1393,11 +1511,106 @@ private:
     QFileSystemWatcher *m_watcher;
 };
 
+
+// ---------------------------------------------------------- colour picker
+class HueStrip : public QWidget {
+    Q_OBJECT
+public:
+    explicit HueStrip(QWidget *p = nullptr) : QWidget(p) { setFixedHeight(26); }
+signals:
+    void huePicked(float hue); // 0..1
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        for (int x = 0; x < width(); ++x) {
+            p.setPen(QColor::fromHsvF(float(x) / qMax(1, width()), 0.85f, 0.95f));
+            p.drawLine(x, 0, x, height());
+        }
+    }
+    void mousePressEvent(QMouseEvent *e) override { pick(e); }
+    void mouseMoveEvent(QMouseEvent *e) override { if (e->buttons()) pick(e); }
+private:
+    void pick(QMouseEvent *e) {
+        emit huePicked(qBound(0.0f, float(e->pos().x()) / qMax(1, width()), 0.999f));
+    }
+};
+
+class ColorPopup : public QWidget {
+    Q_OBJECT
+public:
+    explicit ColorPopup(QWidget *p = nullptr)
+        : QWidget(p, Qt::Popup | Qt::FramelessWindowHint) {
+        auto *lay = new QVBoxLayout(this);
+        lay->setContentsMargins(8, 8, 8, 8);
+        lay->setSpacing(6);
+        auto *title = new QLabel("Filter by colour", this);
+        QFont f = title->font(); f.setBold(true); title->setFont(f);
+        lay->addWidget(title);
+        auto *grid = new QGridLayout;
+        grid->setSpacing(4);
+        int i = 0;
+        for (auto &entry : colorPalette()) {
+            auto *b = new QPushButton(this);
+            b->setFixedSize(34, 26);
+            b->setToolTip(entry.first);
+            b->setStyleSheet(QString("background:%1;border:1px solid #888;border-radius:4px;")
+                                 .arg(entry.second.name()));
+            QString name = entry.first;
+            QColor col = entry.second;
+            connect(b, &QPushButton::clicked, this, [this, name, col] {
+                emit colorChosen(bucketForColor(col), name, col);
+            });
+            grid->addWidget(b, i / 5, i % 5);
+            ++i;
+        }
+        lay->addLayout(grid);
+        lay->addWidget(new QLabel("…or pick a hue:", this));
+        auto *strip = new HueStrip(this);
+        connect(strip, &HueStrip::huePicked, this, [this](float hue) {
+            QColor col = QColor::fromHsvF(hue, 0.85f, 0.95f);
+            emit colorChosen(qBound(0, int(hue * 12), 11),
+                             QString("hue %1°").arg(int(hue * 360)), col);
+        });
+        lay->addWidget(strip);
+        auto *row = new QHBoxLayout;
+        row->addWidget(new QLabel("At least", this));
+        m_amount = new QSlider(Qt::Horizontal, this);
+        m_amount->setRange(3, 60);
+        m_amount->setValue(15);
+        m_amountLabel = new QLabel("15%", this);
+        connect(m_amount, &QSlider::valueChanged, this, [this](int v) {
+            m_amountLabel->setText(QString("%1%").arg(v));
+            emit amountChanged(v / 100.0f);
+        });
+        row->addWidget(m_amount);
+        row->addWidget(m_amountLabel);
+        lay->addLayout(row);
+        auto *clear = new QPushButton("Clear colour filter", this);
+        connect(clear, &QPushButton::clicked, this, [this] { emit cleared(); hide(); });
+        lay->addWidget(clear);
+    }
+    float amount() const { return m_amount->value() / 100.0f; }
+signals:
+    void colorChosen(int bucket, const QString &name, const QColor &col);
+    void amountChanged(float frac);
+    void cleared();
+private:
+    QSlider *m_amount;
+    QLabel *m_amountLabel;
+};
+
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     void hoverFile(const QString &path) { view()->hoverPath(path); }
+    void clearColorFilter() {
+        m_colorBucket = -1;
+        m_colorBtn->setChecked(false);
+        m_colorBtn->setText("🎨 Colour");
+        m_colorBtn->setStyleSheet("");
+        view()->setColorFilter(-1, 0.15f, "");
+    }
     explicit MainWindow(const QString &startDir) {
         setWindowTitle("Photon");
         resize(1280, 820);
@@ -1444,6 +1657,37 @@ public:
         connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { m_filterDebounce.start(); });
         connect(&m_filterDebounce, &QTimer::timeout, this, [this] { view()->setFilter(m_filterEdit->text()); });
         connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { view()->setFocus(); });
+        m_colorBtn = new QPushButton("🎨 Colour", this);
+        m_colorBtn->setCheckable(true);
+        m_colorBtn->setToolTip("Filter/search by colour (palette + hue picker)");
+        toolbar->addWidget(m_colorBtn);
+        m_colorPopup = new ColorPopup(this);
+        connect(m_colorBtn, &QPushButton::clicked, this, [this] {
+            if (m_colorBucket >= 0 && !m_colorBtn->isChecked()) {
+                clearColorFilter();
+                return;
+            }
+            m_colorBtn->setChecked(m_colorBucket >= 0);
+            QPoint pos = m_colorBtn->mapToGlobal(QPoint(0, m_colorBtn->height()));
+            m_colorPopup->move(pos);
+            m_colorPopup->show();
+            m_colorPopup->raise();
+        });
+        connect(m_colorPopup, &ColorPopup::colorChosen, this,
+                [this](int bucket, const QString &name, const QColor &col) {
+                    m_colorBucket = bucket;
+                    m_colorName = name;
+                    m_colorBtn->setChecked(true);
+                    m_colorBtn->setText("🎨 " + name);
+                    m_colorBtn->setStyleSheet(
+                        QString("background:%1;color:%2;")
+                            .arg(col.name(), col.lightness() > 140 ? "#000" : "#fff"));
+                    view()->setColorFilter(bucket, m_colorPopup->amount(), name);
+                });
+        connect(m_colorPopup, &ColorPopup::amountChanged, this, [this](float frac) {
+            if (m_colorBucket >= 0) view()->setColorFilter(m_colorBucket, frac, m_colorName);
+        });
+        connect(m_colorPopup, &ColorPopup::cleared, this, [this] { clearColorFilter(); });
 
         m_tabs = new QTabWidget(this);
         m_tabs->setTabsClosable(true);
@@ -1612,6 +1856,10 @@ private:
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
+    QPushButton *m_colorBtn = nullptr;
+    ColorPopup *m_colorPopup = nullptr;
+    int m_colorBucket = -1;
+    QString m_colorName;
     bool m_grid = true, m_showHidden = false;
 };
 
@@ -1660,6 +1908,20 @@ int main(int argc, char **argv) {
         std::sort(hits.begin(), hits.end(), [](auto &a, auto &b) { return a.first > b.first; });
         printf("filter \"%s\": %lld matches\n", qPrintable(query), (long long)hits.size());
         for (auto &h : hits) printf("  %d  %s\n", h.first, qPrintable(h.second));
+        return 0;
+    }
+    if (args.contains("--bench-color")) {
+        int i = args.indexOf("--bench-color");
+        QString dir = args.value(i + 1), want = args.value(i + 2).toLower();
+        int bucket = -1;
+        for (auto &e : colorPalette()) if (e.first.toLower() == want) bucket = bucketForColor(e.second);
+        if (bucket < 0) { printf("unknown colour %s\n", qPrintable(want)); return 1; }
+        for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files)) {
+            if (kindOf(fi.fileName(), false) != Kind::Image) continue;
+            QImage img = makeImageThumb(fi.absoluteFilePath());
+            float score = colorMatchScore(colorHistogram(img), bucket);
+            printf("  %.2f  %s\n", score, qPrintable(fi.fileName()));
+        }
         return 0;
     }
     if (args.contains("--bench-folder")) {

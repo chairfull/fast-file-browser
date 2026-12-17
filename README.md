@@ -50,6 +50,10 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg
   fallback (`aple frut` still finds them), globs (`*.mp4`), and operators
   `type:video|image|dir`, `ext:mkv`, `size:>100mb`. Best matches first.
   Esc clears. Also works over search results.
+- **Colour filter/search** (🎨 button): palette picker + hue strip + "at
+  least N%" amount slider. Works over the current folder, the Ctrl+I filter,
+  and Ctrl+F search results (colours read from sidecar thumbnails, so search
+  results need previews generated once). Best colour matches first.
 - **Instant ranked search** (Ctrl+F): filename index built once per folder in
   the background, then ranked per keystroke — exact > prefix > word > substring
   > fuzzy, like web search. Status bar shows ranking time.
