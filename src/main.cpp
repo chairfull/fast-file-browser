@@ -47,6 +47,7 @@
 #include <QStandardPaths>
 #include <QXmlStreamReader>
 #include <QRegularExpression>
+#include <clocale>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
 #include <QPushButton>
@@ -329,20 +330,29 @@ public:
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             if (w > 0 && h > 0 && m_isVideo) resizeToFit(w, h);
         });
+        m_watchdog.setInterval(60);
+        connect(&m_watchdog, &QTimer::timeout, this, [this] {
+            // Never get stuck: if the cursor is neither on the preview nor on
+            // the cell that spawned it, close. Covers leaving the window,
+            // Alt-Tab, and the preview covering the cursor then moving away.
+            QPoint pos = QCursor::pos();
+            if (!geometry().contains(pos) && !m_anchor.contains(pos)) closePreview();
+        });
         hide();
     }
+    void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
     void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QRect avail = QGuiApplication::screenAt(cursor)->availableGeometry();
-        QSize cap(int(avail.width() * 0.92), int(avail.height() * 0.92));
+        QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88));
         if (!placeholder.isNull()) {
             QPixmap pm = placeholder.scaled(cap, Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             resize(pm.size());
         }
         placeAt(cursor);
-        show(); raise();
+        show(); raise(); m_watchdog.start();
         // Decode full image scaled to fit, off the UI thread.
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
@@ -369,17 +379,21 @@ public:
         m_bar->label = m_name;
         resizeToFit(854, 480);
         placeAt(cursor);
-        show(); raise();
+        show(); raise(); m_watchdog.start();
         m_mpv->setMuted(true);
         m_mpv->playFile(path);
     }
-    void closePreview() { m_mpv->stop(); hide(); m_path.clear(); }
+    void closePreview() { m_watchdog.stop(); m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
     bool isVideo() const { return m_isVideo; }
     QString path() const { return m_path; }
     MpvWidget *mpv() { return m_mpv; }
 signals:
     void stepFile(int delta);
+    void closed();
 protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::RightButton || e->button() == Qt::MiddleButton) closePreview();
+    }
     void wheelEvent(QWheelEvent *e) override {
         if (!m_isVideo) return;
         double step = (e->modifiers() & Qt::ShiftModifier) ? 30.0 : 5.0;
@@ -397,7 +411,7 @@ protected:
 private:
     void resizeToFit(int w, int h) {
         QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
-        QSize cap(int(avail.width() * 0.92), int(avail.height() * 0.92) - 18);
+        QSize cap(int(avail.width() * 0.88), int(avail.height() * 0.88) - 18);
         QSize s = QSize(w, h).scaled(cap, Qt::KeepAspectRatio);
         if (s.width() < 320) s = QSize(320, 320 * h / qMax(1, w));
         m_mpv->setFixedSize(s);
@@ -418,6 +432,8 @@ private:
     ProgressBar *m_bar;
     bool m_isVideo = false;
     QString m_path, m_name;
+    QRect m_anchor;
+    QTimer m_watchdog;
 };
 
 // --------------------------------------------------------------- F4 terminal
@@ -448,7 +464,7 @@ public:
     void cdTo(const QString &cwd) {
         if (m_master >= 0 && isVisible()) {
             QString cmd = "cd '" + QString(cwd).replace("'", "'\\''") + "'\n";
-            ::write(m_master, cmd.toUtf8().constData(), cmd.toUtf8().size());
+            ssize_t n = ::write(m_master, cmd.toUtf8().constData(), cmd.toUtf8().size()); (void)n;
         }
     }
 protected:
@@ -466,7 +482,7 @@ protected:
         else if (k->modifiers() & Qt::ControlModifier && k->key() >= Qt::Key_A && k->key() <= Qt::Key_Z)
             bytes = QByteArray(1, char(k->key() - Qt::Key_A + 1));
         else bytes = k->text().toUtf8();
-        if (!bytes.isEmpty()) ::write(m_master, bytes.constData(), bytes.size());
+        if (!bytes.isEmpty()) { ssize_t n = ::write(m_master, bytes.constData(), bytes.size()); (void)n; }
         return true;
     }
     void resizeEvent(QResizeEvent *) override {
@@ -738,24 +754,24 @@ signals:
 
 protected:
     // ---- layout helpers
-    int cols() const { return qMax(1, (width() - 16) / 168); }
+    int cols() const { return qMax(1, (width() - 4) / 152); }
     int contentHeight() const {
-        if (m_grid) return int((m_entries.size() + cols() - 1) / cols()) * 196 + 16;
-        return int(m_entries.size()) * 30 + 8;
+        if (m_grid) return int((m_entries.size() + cols() - 1) / cols()) * 120 + 4;
+        return int(m_entries.size()) * 25 + 4;
     }
     void updateScroll() {
         m_scroll->setGeometry(width() - 14, 0, 14, height());
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
         m_scroll->setPageStep(height());
-        m_scroll->setSingleStep(m_grid ? 196 : 30);
+        m_scroll->setSingleStep(m_grid ? 120 : 25);
         m_scroll->setValue(m_offset);
     }
     QRect cellRect(int i) const {
         if (m_grid) {
             int c = cols();
-            return QRect(8 + (i % c) * 168, 8 + (i / c) * 196 - m_offset, 160, 188);
+            return QRect(2 + (i % c) * 152, 2 + (i / c) * 120 - m_offset, 150, 118);
         }
-        return QRect(4, 4 + i * 30 - m_offset, width() - 22, 28);
+        return QRect(2, 2 + i * 25 - m_offset, width() - 18, 24);
     }
     int indexAt(const QPoint &pos) const {
         for (int i = 0; i < m_entries.size(); ++i) {
@@ -784,40 +800,64 @@ protected:
             if (r.bottom() < 0) continue;
             if (r.top() > height()) break;
             const Entry &e = m_entries[i];
-            if (i == m_selected) {
+            if (!m_grid && i == m_selected) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(palette().highlight());
-                p.drawRoundedRect(r, 8, 8);
-            } else if (i == m_hover) {
+                p.drawRoundedRect(r, 4, 4);
+            } else if (!m_grid && i == m_hover) {
                 p.setPen(Qt::NoPen);
                 p.setBrush(QColor(128, 128, 128, 40));
-                p.drawRoundedRect(r, 8, 8);
+                p.drawRoundedRect(r, 4, 4);
             }
             QColor fg = (i == m_selected) ? palette().highlightedText().color() : palette().text().color();
             if (m_grid) {
-                QRect box(r.x() + 6, r.y() + 6, r.width() - 12, 118);
+                QRect box = r;
                 if (!e.thumb.isNull()) {
-                    QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatio);
+                    // Fill the cell (crop overflow) — minimal blank space.
+                    QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatioByExpanding);
                     QRect tr(QPoint(box.center().x() - s.width() / 2, box.center().y() - s.height() / 2), s);
+                    p.save();
+                    p.setClipRect(box);
                     p.drawPixmap(tr, e.thumb);
-                    if (e.kind == Kind::Video) { // play badge
-                        p.setBrush(QColor(0, 0, 0, 140)); p.setPen(Qt::NoPen);
-                        p.drawEllipse(tr.center(), 16, 16);
+                    p.restore();
+                    if (e.kind == Kind::Video) {
+                        p.setBrush(QColor(0, 0, 0, 120)); p.setPen(Qt::NoPen);
+                        p.drawEllipse(box.center() + QPoint(0, -10), 15, 15);
                         p.setBrush(Qt::white);
                         QPolygon tri;
-                        tri << tr.center() + QPoint(-5, -8) << tr.center() + QPoint(-5, 8) << tr.center() + QPoint(9, 0);
+                        QPoint c = box.center() + QPoint(0, -10);
+                        tri << c + QPoint(-5, -8) << c + QPoint(-5, 8) << c + QPoint(9, 0);
                         p.drawPolygon(tri);
                     }
                 } else {
                     drawGeneric(p, box, e);
                 }
-                p.setPen(fg);
-                QRect nameRect(r.x() + 4, r.y() + 128, r.width() - 8, 40);
-                p.drawText(nameRect, Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
-                           elideMiddle(e.name, 44));
-                p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 160));
-                p.drawText(QRect(r.x() + 4, r.y() + 168, r.width() - 8, 16),
-                           Qt::AlignHCenter, e.isDir ? "folder" : humanSize(e.size));
+                // Name + size overlaid on the preview itself (hover shows it clear).
+                QRect strip(r.x(), r.bottom() - 27, r.width(), 28);
+                QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
+                grad.setColorAt(0, QColor(0, 0, 0, 0));
+                grad.setColorAt(0.45, QColor(0, 0, 0, 150));
+                grad.setColorAt(1, QColor(0, 0, 0, 190));
+                p.fillRect(strip, grad);
+                QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
+                p.setPen(Qt::white);
+                QString meta = e.isDir ? "folder" : humanSize(e.size);
+                int metaW = p.fontMetrics().horizontalAdvance(meta) + 8;
+                p.drawText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
+                           Qt::AlignLeft | Qt::AlignVCenter,
+                           p.fontMetrics().elidedText(e.name, Qt::ElideMiddle, r.width() - metaW - 6));
+                p.setPen(QColor(255, 255, 255, 190));
+                p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
+                           Qt::AlignRight | Qt::AlignVCenter, meta);
+                if (i == m_selected) {
+                    p.setPen(QPen(palette().highlight().color(), 3));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRect(r.adjusted(1, 1, -1, -1));
+                } else if (i == m_hover) {
+                    p.setPen(QPen(QColor(255, 255, 255, 160), 2));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRect(r.adjusted(1, 1, -1, -1));
+                }
             } else {
                 QRect box(r.x() + 2, r.y() + 2, 36, 24);
                 if (!e.thumb.isNull()) {
@@ -849,13 +889,13 @@ protected:
         p.setPen(Qt::NoPen);
         if (e.isDir) {
             p.setBrush(QColor(240, 190, 80));
-            QRect b = box.adjusted(box.width() / 5, box.height() / 4, -box.width() / 5, -box.height() / 5);
+            QRect b = box.adjusted(box.width() / 8, box.height() / 6, -box.width() / 8, -box.height() / 4);
             p.drawRoundedRect(b, 6, 6);
             p.setBrush(QColor(250, 210, 110));
             p.drawRoundedRect(QRect(b.x(), b.y() - 8, b.width() / 2, 14), 4, 4);
         } else {
             p.setBrush(QColor(150, 155, 165, 90));
-            QRect b = box.adjusted(box.width() / 3, 6, -box.width() / 3, -6);
+            QRect b = box.adjusted(box.width() / 4, 4, -box.width() / 4, -22);
             p.drawRoundedRect(b, 4, 4);
             QString ext = QFileInfo(e.name).suffix().toUpper().left(5);
             p.setPen(palette().text().color());
@@ -908,6 +948,8 @@ protected:
     void showHover() {
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
+        QRect cell = cellRect(m_hover);
+        m_preview->setAnchor(QRect(mapToGlobal(cell.topLeft()), cell.size()));
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         if (m_preview->isVisible()) m_preview->setFocus();
@@ -1540,6 +1582,7 @@ private:
 };
 
 int main(int argc, char **argv) {
+    std::setlocale(LC_NUMERIC, "C"); // libmpv requires C numeric locale
     QApplication app(argc, argv);
     QApplication::setApplicationName("photon");
     QStringList args = app.arguments();
