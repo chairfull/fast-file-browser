@@ -821,18 +821,11 @@ public:
             cp.fillRect(0, 0, 20, 20, QColor(235, 235, 235));
             cp.fillRect(0, 0, 10, 10, QColor(175, 175, 175));
             cp.fillRect(10, 10, 10, 10, QColor(175, 175, 175));
-            QByteArray png; QBuffer buf(&png); buf.open(QIODevice::WriteOnly);
-            chk.save(&buf, "PNG");
-            m_image->setStyleSheet(QString(
-                "background-image:url(data:image/png;base64,%1);"
-                "background-repeat:repeat;").arg(QString::fromLatin1(png.toBase64())));
+            QPalette pal = m_image->palette();
+            pal.setBrush(QPalette::Window, QBrush(chk));
+            m_image->setPalette(pal);
+            m_image->setAutoFillBackground(true);
         }
-        m_mpv = new MpvWidget(this);
-        m_bar = new ProgressBar(this);
-        lay->addWidget(m_image);
-        lay->addWidget(m_mpv);
-        lay->addWidget(m_bar);
-        connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
         m_info = new QLabel(this);
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
