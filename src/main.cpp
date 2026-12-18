@@ -652,7 +652,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
 }
 static QByteArray toJpeg(const QImage &img) {
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
-    img.save(&buf, "JPEG", 82);
+    if (img.hasAlphaChannel()) img.save(&buf, "PNG"); // keep transparency
+    else img.save(&buf, "JPEG", 82);
     return b;
 }
 
@@ -872,9 +873,11 @@ public:
             "drawing", "cartoon", "landscape", "portrait", "group of people",
             "water", "fire", "weapon", "boat", "airplane", "train"};
         static QVector<QVector<float>> labelEmbs;
-        if (labelEmbs.isEmpty())
+        if (labelEmbs.isEmpty() || labelEmbs[0].isEmpty()) {
+            labelEmbs.clear();
             for (const char *l : kLabels)
                 labelEmbs.push_back(Embed::textEnsemble(l));
+        }
         QVector<QPair<float, QString>> scored;
         for (int i = 0; i < labelEmbs.size(); ++i)
             if (!labelEmbs[i].isEmpty())
@@ -4480,7 +4483,7 @@ class FocusOverlay : public QWidget {
 public:
     explicit FocusOverlay(QWidget *p = nullptr) : QWidget(p) {
         setAttribute(Qt::WA_StyledBackground);
-        setStyleSheet("background: rgba(10,10,14,215);");
+        setStyleSheet("background: transparent;");
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(12, 8, 12, 8);
         m_title = new QLabel(this);
@@ -4553,7 +4556,20 @@ public:
         });
         hide();
     }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        if (!m_backdrop.isNull()) {
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.drawPixmap(rect(), m_backdrop);
+        }
+        p.fillRect(rect(), QColor(10, 10, 14, 170));
+    }
     void openFocus(const Entry &e) {
+        if (parentWidget()) {
+            QPixmap shot = parentWidget()->grab();
+            m_backdrop = shot.scaled(qMax(1, width() / 24), qMax(1, height() / 24),
+                                     Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        }
         m_path = e.path;
         m_title->setText(e.name);
         m_zoom = 1.0;
@@ -4698,6 +4714,7 @@ private:
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
     QWidget *m_selBox = nullptr;
+    QPixmap m_backdrop;
     QStackedWidget *m_stack;
     QTextEdit *m_text;
     QScrollArea *m_pdfScroll;
