@@ -899,7 +899,12 @@ public:
         QStringList out;
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG") && !scored.isEmpty())
             qWarning() << "[labels] top" << scored[0].second << scored[0].first;
-        if (scored.isEmpty() || scored[0].first < 0.08f) return out;
+        if (scored.isEmpty()) return out;
+        if (scored[0].first < 0.08f) {
+            out << QString("? %1 %2%").arg(scored[0].second)
+                       .arg(int(scored[0].first * 100));
+            return out;
+        }
         for (int i = 0; i < qMin(3, int(scored.size())); ++i) {
             if (scored[i].first < scored[0].first - 0.05f) break;
             out << QString("%1 %2%").arg(scored[i].second)
@@ -3625,6 +3630,20 @@ protected:
             watcher->setFuture(QtConcurrent::run([path = e.path] { return pinboardAdd(path); }));
         });
         menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+        if (e.kind == Kind::Image || e.kind == Kind::Video)
+            menu.addAction("🧠 Force Re-index (tags)", this, [this, e] {
+                for (auto *list : {&m_entries, &m_baseEntries})
+                    for (auto &en : *list)
+                        if (en.path == e.path) {
+                            en.dinoEmb.clear(); en.clipEmb.clear(); en.ocrText.clear();
+                        }
+                m_embDone = m_embTotal; // allow queueEmbeddings to run again
+                bool was = g_indexingEnabled;
+                g_indexingEnabled = true;
+                queueEmbeddings();
+                g_indexingEnabled = was;
+                emit status("Re-indexing " + e.name);
+            });
         if (e.kind == Kind::Image)
             menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
         if (m_simActive)
