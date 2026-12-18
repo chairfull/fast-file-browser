@@ -805,6 +805,7 @@ public:
                      Qt::WindowDoesNotAcceptFocus) {
         setAttribute(Qt::WA_ShowWithoutActivating);
         setAttribute(Qt::WA_TranslucentBackground);
+        setStyleSheet("background: transparent;");
         // The preview must never take mouseover events: the grid underneath
         // keeps receiving moves, so sweeping left/right swaps previews and
         // leaving the item/window simply hides it. Wheel scrub is handled
@@ -817,6 +818,7 @@ public:
         lay->setSpacing(0);
         m_image = new QLabel(this);
         m_image->setAlignment(Qt::AlignCenter);
+        m_image->setStyleSheet("background: transparent;");
         m_mpv = new MpvWidget(this);
         m_bar = new ProgressBar(this);
         lay->addWidget(m_image);
