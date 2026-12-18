@@ -2978,7 +2978,6 @@ protected:
                     p.save();
                     p.setClipPath(shape);
                     p.drawPixmap(tr, e.thumb);
-                    p.drawRect(box);
                     p.restore();
                     p.setPen(QPen(QColor(240, 190, 80), 2));
                     p.setBrush(Qt::NoBrush);
