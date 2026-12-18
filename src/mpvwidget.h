@@ -25,6 +25,7 @@ public:
     double position() const { return m_pos; }
     double duration() const { return m_dur; }
     bool paused() const { return m_paused; }
+    void setZoomPan(double zoom, QPoint pan) { m_zoom = zoom; m_pan = pan; update(); }
     void setTransform(bool flipH, bool flipV, int rot90, bool invert) {
         m_flipH = flipH; m_flipV = flipV; m_rot = rot90; m_invert = invert;
         update();
@@ -50,4 +51,6 @@ private:
     bool m_hwFallbackTried = false;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0;
+    double m_zoom = 1.0;
+    QPoint m_pan;
 };

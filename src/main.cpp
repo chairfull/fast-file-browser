@@ -4656,9 +4656,11 @@ public:
         auto *videoPage = new QWidget(this);
         auto *vlay = new QVBoxLayout(videoPage);
         m_mpv = new MpvWidget(this);
+        m_mpv->installEventFilter(this);
         vlay->addWidget(m_mpv, 1);
         auto *controls = new QHBoxLayout();
         auto *playBtn = new QPushButton("⏯", this);
+        playBtn->setStyleSheet("color:white;background:#333;border-radius:4px;padding:4px 10px;");
         connect(playBtn, &QPushButton::clicked, this, [this] { m_mpv->togglePause(); });
         controls->addWidget(playBtn);
         m_seek = new QSlider(Qt::Horizontal, this);
@@ -4675,6 +4677,8 @@ public:
         });
         controls->addWidget(speed);
         auto *areaBtn = new QPushButton("Search area…", this);
+        areaBtn->setStyleSheet("color:white;background:#333;border-radius:4px;padding:4px 10px;");
+        speed->setStyleSheet("color:white;background:#333;");
         connect(areaBtn, &QPushButton::clicked, this, [this] {
             emit cropSearchRequested(m_path);
             closeFocus();
@@ -4745,7 +4749,21 @@ public:
         raise();
         setFocus();
     }
+    void applyTransform() {
+        renderImage();
+        m_mpv->setTransform(m_flipH, m_flipV, m_rot / 90, m_invert);
+    }
     bool eventFilter(QObject *o, QEvent *e) override {
+        if (o == m_mpv && e->type() == QEvent::Wheel) {
+            auto *we = static_cast<QWheelEvent *>(e);
+            m_zoom = qBound(0.1, m_zoom * (we->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
+            m_mpv->setZoomPan(m_zoom, m_pan);
+            m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
+            m_zoomLabel->adjustSize();
+            m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
+            m_zoomLabel->show(); m_zoomLabel->raise();
+            return true;
+        }
         if (o == m_text && e->type() == QEvent::Wheel) {
             auto *we = static_cast<QWheelEvent *>(e);
             QFont f = m_text->font();
@@ -4768,10 +4786,10 @@ signals:
 protected:
     void keyPressEvent(QKeyEvent *e) override {
         if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Escape) closeFocus();
-        else if (e->key() == Qt::Key_Q) { m_flipH = !m_flipH; renderImage(); }
-        else if (e->key() == Qt::Key_W) { m_flipV = !m_flipV; renderImage(); }
-        else if (e->key() == Qt::Key_E) { m_rot = (m_rot + 90) % 360; renderImage(); }
-        else if (e->key() == Qt::Key_I) { m_invert = !m_invert; renderImage(); }
+        else if (e->key() == Qt::Key_Q) { m_flipH = !m_flipH; applyTransform(); }
+        else if (e->key() == Qt::Key_W) { m_flipV = !m_flipV; applyTransform(); }
+        else if (e->key() == Qt::Key_E) { m_rot = (m_rot + 90) % 360; applyTransform(); }
+        else if (e->key() == Qt::Key_I) { m_invert = !m_invert; applyTransform(); }
         else QWidget::keyPressEvent(e);
     }
     void wheelEvent(QWheelEvent *e) override {

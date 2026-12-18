@@ -91,7 +91,8 @@ void MpvWidget::paintEvent(QPaintEvent *) {
     if (m_frame.isNull()) return;
     QImage img = m_frame;
     if (m_invert) { img = img.copy(); img.invertPixels(); }
-    p.translate(width() / 2.0, height() / 2.0);
+    p.translate(width() / 2.0 + m_pan.x(), height() / 2.0 + m_pan.y());
+    p.scale(m_zoom, m_zoom);
     p.rotate(m_rot * 90);
     p.scale(m_flipH ? -1 : 1, m_flipV ? -1 : 1);
     // Frame is rendered at widget size; when rotated 90/270 the widget was
