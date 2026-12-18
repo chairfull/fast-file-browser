@@ -620,7 +620,9 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     }
     if (thumbs.isEmpty()) return {};
     int rowsUsed = (int(thumbs.size()) + cells - 1) / cells;
-    if (rowsUsed < cells) size.setHeight(size.height() * rowsUsed / cells);
+    // Hover (4x4) shrinks to content; grid (2x2) stays full-size so the
+    // silhouette clip doesn't stretch a half-height montage tall.
+    if (cells > 2 && rowsUsed < cells) size.setHeight(size.height() * rowsUsed / cells);
     QImage out(size, QImage::Format_RGB32);
     out.fill(QColor(30, 30, 34));
     QPainter p(&out);
