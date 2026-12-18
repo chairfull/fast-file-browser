@@ -164,9 +164,16 @@ struct PreviewPack {
     }
     // file = legacy pack name selecting the record type; data now lives in
     // the single .photon.pack, legacy files are read as fallback.
+    // Exception: legacy embedding packs predate model versioning (DINOv2-S /
+    // MobileCLIP2-S0 vectors, untyped). Reading them would resurrect stale
+    // vectors as current-model records and block re-indexing, so only the
+    // typed dino2:/clip2: records in the unified pack count. Legacy thumbs
+    // and OCR are model-independent and still fall back.
     void load(const QString &d, const QString &file = ".previews.pack") {
         dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
-        if (file != kPackName) loadFile(dir + "/" + file, false);
+        bool legacyEmbeddings = prefix == "dino2:" || prefix == "clip2:";
+        if (file != kPackName && !legacyEmbeddings)
+            loadFile(dir + "/" + file, false);
         loadFile(filePath(), true); // unified wins over legacy
     }
     QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
