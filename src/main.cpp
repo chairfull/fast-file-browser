@@ -4809,6 +4809,7 @@ public:
             addTab(startDir);
         // Views load before they're visible, so boot indexing never kicked
         // off. Start it once the window is up.
+        Embed::warmup(); // model sessions load in background, UI stays live
         QTimer::singleShot(600, this, [this] {
             if (view()) view()->queueEmbeddings();
         });
@@ -5293,7 +5294,7 @@ private:
             connect(proc, &QProcess::finished, this, [this, proc, poll, dlg](int code) {
                 poll->stop(); poll->deleteLater();
                 dlg->close(); dlg->deleteLater();
-                if (code == 0) Embed::resetSessions(); // files replaced under us
+                if (code == 0) { Embed::resetSessions(); Embed::warmup(); }
                 m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
                 statusBar()->showMessage(code == 0
                     ? "Embedding models ready — reopen folder to index"

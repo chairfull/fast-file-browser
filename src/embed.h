@@ -10,7 +10,8 @@ namespace Embed {
 enum class Model { Dino, Clip };
 bool available();                 // ORT lib + at least one model present
 bool modelAvailable(Model m);
-void resetSessions();             // drop loaded sessions (model files replaced)
+void resetSessions();
+void warmup();                    // load sessions off the UI thread             // drop loaded sessions (model files replaced)
 QString modelsDir();
 QVector<float> image(const QImage &img, Model m);   // L2-normalized, empty on failure
 QVector<float> text(const QString &query);          // MobileCLIP text tower

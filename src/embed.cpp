@@ -1,3 +1,4 @@
+#include <QThreadPool>
 #include "embed.h"
 #include "onnxruntime_c_api.h"
 #include <QDir>
@@ -306,3 +307,14 @@ float cosine(const QVector<float> &a, const QVector<float> &b) {
     return float(s); // both L2-normalized
 }
 } // namespace Embed
+
+void warmup() {
+    // Session creation (hundreds of MB) must never block the UI thread.
+    QThreadPool::globalInstance()->start([] {
+        QImage tiny(64, 64, QImage::Format_RGB32);
+        tiny.fill(Qt::gray);
+        if (modelAvailable(Model::Dino)) image(tiny, Model::Dino);
+        if (modelAvailable(Model::Clip)) image(tiny, Model::Clip);
+        text("warmup");
+    });
+}
