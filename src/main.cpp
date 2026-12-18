@@ -2319,6 +2319,17 @@ public:
         m_preview = new HoverPreview(nullptr);
         connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
     }
+    bool poolsIdle() {
+        return m_embPool.activeThreadCount() == 0 &&
+               m_pool.activeThreadCount() == 0 &&
+               m_countPool.activeThreadCount() == 0;
+    }
+    void prepareClose() {
+        if (m_indexCancel) m_indexCancel->store(true);
+        ++m_embGen; ++m_generation;
+        m_embPool.clear(); m_pool.clear(); m_countPool.clear();
+        m_preview->closePreview();
+    }
     ~FileView() override {
         // Don't let pool destructors wait out hundreds of queued jobs.
         if (m_indexCancel) m_indexCancel->store(true);
@@ -5215,7 +5226,7 @@ public:
                                          : "Move tab to left pane",
                            this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
             menu.addAction("Close tab", this, [this, tw, idx] {
-                if (tw->count() > 1) { QWidget *w = tw->widget(idx); tw->removeTab(idx); delete w; }
+                if (tw->count() > 1) { QWidget *w = tw->widget(idx); tw->removeTab(idx); closeViewAsync(w); }
                 else if (tw == m_tabs2) { m_tabs2->hide(); }
             });
             menu.exec(tw->tabBar()->mapToGlobal(pos));
@@ -5223,7 +5234,7 @@ public:
         connect(tw, &QTabWidget::tabCloseRequested, this, [this, tw](int i) {
             QWidget *w = tw->widget(i);
             tw->removeTab(i);
-            delete w;
+            closeViewAsync(w);
             if (tw->count() == 0) {
                 if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
                 syncChrome(); // zero tabs is allowed
@@ -5302,6 +5313,17 @@ public:
         }
         return false;
     }
+    void closeViewAsync(QWidget *w) {
+        auto *v = static_cast<FileView *>(w);
+        v->prepareClose();
+        v->hide();
+        v->setParent(this);
+        auto *timer = new QTimer(this);
+        connect(timer, &QTimer::timeout, this, [timer, v] {
+            if (v->poolsIdle()) { timer->stop(); timer->deleteLater(); v->deleteLater(); }
+        });
+        timer->start(100);
+    }
     void addTab(const QString &dir, QTabWidget *tw = nullptr) {
         if (!tw) tw = m_activeTabs;
         auto *v = new FileView(this);
@@ -5317,7 +5339,7 @@ public:
             QString name = QFileInfo(p).fileName();
             owner->setTabText(idx, name.isEmpty() ? p : name);
             owner->tabBar()->setTabTextColor(idx, p.startsWith("📌")
-                ? QColor(255, 80, 180) : palette().text().color());
+                ? QColor(255, 80, 180) : QColor());
             if (v == view()) {
                 syncChrome();
                 QSignalBlocker block(m_filterEdit);
