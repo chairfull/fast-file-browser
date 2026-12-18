@@ -804,6 +804,7 @@ public:
         : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
                      Qt::WindowDoesNotAcceptFocus) {
         setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_TranslucentBackground);
         // The preview must never take mouseover events: the grid underneath
         // keeps receiving moves, so sweeping left/right swaps previews and
         // leaving the item/window simply hides it. Wheel scrub is handled
@@ -819,9 +820,9 @@ public:
         {   // checkerboard so transparency reads as transparency
             QPixmap chk(20, 20);
             QPainter cp(&chk);
-            cp.fillRect(0, 0, 20, 20, QColor(235, 235, 235));
-            cp.fillRect(0, 0, 10, 10, QColor(175, 175, 175));
-            cp.fillRect(10, 10, 10, 10, QColor(175, 175, 175));
+            cp.fillRect(0, 0, 20, 20, QColor(235, 235, 235, 150));
+            cp.fillRect(0, 0, 10, 10, QColor(175, 175, 175, 120));
+            cp.fillRect(10, 10, 10, 10, QColor(175, 175, 175, 120));
             QPalette pal = m_image->palette();
             pal.setBrush(QPalette::Window, QBrush(chk));
             m_image->setPalette(pal);
@@ -1000,8 +1001,8 @@ public:
         resetTransform(); m_basePixmap = QPixmap();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QSize cap = capSize();
-        m_image->setPixmap(QPixmap()); // never show the previous file's preview
-        m_image->setText(m_name);
+        m_image->setPixmap(QPixmap());
+        m_image->setText(QString());
         if (!placeholder.isNull()) {
             QPixmap pm = placeholder.scaled(fitSize(placeholder.size(), cap),
                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -1036,8 +1037,8 @@ public:
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
         QSize cap = capSize();
         if (!g_previewFill) cap.setWidth(qMin(760, cap.width()));
-        m_image->setPixmap(QPixmap()); // clear previous preview immediately
-        m_image->setText(m_name);
+        m_image->setPixmap(QPixmap());
+        m_image->setText(QString());
         setFixedSize(cap.width() / 2, cap.height() / 2);
         placeAt(cursor);
         show(); raise();
