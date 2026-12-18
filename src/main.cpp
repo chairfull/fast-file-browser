@@ -4694,6 +4694,10 @@ public:
         hide();
     }
     void openFocus(const Entry &e) {
+        m_rot = 0; m_flipH = m_flipV = m_invert = false;
+        m_zoom = 1.0; m_pan = QPoint();
+        m_mpv->setTransform(false, false, 0, false);
+        m_mpv->setZoomPan(1.0, QPoint());
         if (parentWidget()) {
             QPixmap shot = parentWidget()->grab();
             QPixmap step1 = shot.scaled(qMax(1, shot.width() / 8),
