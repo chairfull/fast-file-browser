@@ -3674,17 +3674,43 @@ protected:
         menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
         if (e.kind == Kind::Image || e.kind == Kind::Video)
             menu.addAction("🧠 Force Re-index (tags)", this, [this, e] {
-                for (auto *list : {&m_entries, &m_baseEntries})
-                    for (auto &en : *list)
-                        if (en.path == e.path) {
-                            en.dinoEmb.clear(); en.clipEmb.clear(); en.ocrText.clear();
+                // Single file only, regardless of the indexing toggle.
+                QString dir = m_dir, path = e.path, name = e.name;
+                qint64 mtime = e.mtime, size = e.size;
+                Kind kind = e.kind;
+                emit status("Re-indexing " + name + " …");
+                m_embPool.start([this, dir, path, name, mtime, size, kind] {
+                    QImage img = kind == Kind::Image
+                        ? decodeImage(path, g_indexDecodeSize)
+                        : makeVideoPoster(path);
+                    QVector<float> dino, clip;
+                    if (!img.isNull()) {
+                        dino = Embed::image(img, Embed::Model::Dino);
+                        clip = Embed::image(img, Embed::Model::Clip);
+                    }
+                    QMetaObject::invokeMethod(this, [this, dir, path, name, mtime, size, dino, clip] {
+                        if (!dino.isEmpty()) {
+                            PreviewPack p; p.load(dir, ".embeddings-dino.pack");
+                            p.append(name, mtime, size, embToBytes(dino));
                         }
-                m_embDone = m_embTotal; // allow queueEmbeddings to run again
-                bool was = g_indexingEnabled;
-                g_indexingEnabled = true;
-                queueEmbeddings();
-                g_indexingEnabled = was;
-                emit status("Re-indexing " + e.name);
+                        if (!clip.isEmpty()) {
+                            PreviewPack p; p.load(dir, ".embeddings-clip.pack");
+                            p.append(name, mtime, size, embToBytes(clip));
+                        }
+                        for (auto *list : {&m_entries, &m_baseEntries})
+                            for (auto &en : *list)
+                                if (en.path == path) {
+                                    if (!dino.isEmpty()) en.dinoEmb = dino;
+                                    if (!clip.isEmpty()) en.clipEmb = clip;
+                                }
+                        update();
+                        emit status(QString("Re-indexed %1: dino %2d, clip %3d%4")
+                            .arg(name).arg(dino.size()).arg(clip.size())
+                            .arg(clip.isEmpty()
+                                ? " — CLIP FAILED (model missing/variant mismatch?)"
+                                : ""));
+                    }, Qt::QueuedConnection);
+                });
             });
         if (e.kind == Kind::Image)
             menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
