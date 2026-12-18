@@ -932,9 +932,14 @@ public:
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
         }
-        if (!m_clipEmb.isEmpty()) {
-            QStringList labels = zeroShotLabels(m_clipEmb);
-            if (!labels.isEmpty()) lines << "🏷 " + labels.join(", ");
+        {
+            QStringList labels = m_clipEmb.isEmpty()
+                ? QStringList() : zeroShotLabels(m_clipEmb);
+            lines << "🏷 " + (labels.isEmpty() ? QString("(none)") : labels.join(", "));
+            lines << QString("clip dim %1 · norm %2")
+                         .arg(m_clipEmb.size())
+                         .arg(m_clipEmb.isEmpty() ? 0.0
+                              : Embed::cosine(m_clipEmb, m_clipEmb), 0, 'f', 3);
         }
         lines << relativeTime(fi.lastModified()) + "  (" +
                      fi.lastModified().toString("yyyy-MM-dd") + ")";
