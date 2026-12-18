@@ -600,13 +600,15 @@ class HoverPreview : public QWidget {
     Q_OBJECT
 public:
     explicit HoverPreview(QWidget *p = nullptr)
-        : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint) {
+        : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
+                     Qt::WindowDoesNotAcceptFocus) {
         setAttribute(Qt::WA_ShowWithoutActivating);
         // The preview must never take mouseover events: the grid underneath
         // keeps receiving moves, so sweeping left/right swaps previews and
         // leaving the item/window simply hides it. Wheel scrub is handled
         // by the view; the progress bar is display-only.
         setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_ShowWithoutActivating); // never steal focus/activate
         setFocusPolicy(Qt::NoFocus);
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(0, 0, 0, 0);
@@ -775,6 +777,7 @@ public:
         return s;
     }
     void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
+        setUpdatesEnabled(false);
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
@@ -789,6 +792,7 @@ public:
         }
         placeAt(cursor);
         show(); raise();
+        setUpdatesEnabled(true);
         // Decode full image scaled to fit, off the UI thread.
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
@@ -808,6 +812,7 @@ public:
         }));
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
+        setUpdatesEnabled(false);
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
         m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
@@ -818,6 +823,7 @@ public:
         setFixedSize(cap.width() / 2, cap.height() / 2);
         placeAt(cursor);
         show(); raise();
+        setUpdatesEnabled(true);
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor] {
@@ -843,6 +849,7 @@ public:
         }));
     }
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
+        setUpdatesEnabled(false);
         m_isVideo = true; // scrub/pause/progress machinery applies
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); m_mpv->hide();
@@ -855,10 +862,12 @@ public:
         m_bar->show();
         placeAt(cursor);
         show(); raise();
+        setUpdatesEnabled(true);
         m_mpv->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
     void showVideo(const QString &path, const QPoint &cursor) {
+        setUpdatesEnabled(false);
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform();
         m_image->hide(); m_mpv->show(); m_bar->show();
@@ -866,6 +875,7 @@ public:
         resizeToFit(854, 480);
         placeAt(cursor);
         show(); raise();
+        setUpdatesEnabled(true);
         m_mpv->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
@@ -951,7 +961,7 @@ private:
             pos.setY(cursor.y() - height() - 20); // flip above cursor
         pos.setX(qBound(avail.left(), pos.x(), qMax(avail.left(), avail.right() - width())));
         pos.setY(qBound(avail.top(), pos.y(), qMax(avail.top(), avail.bottom() - height())));
-        move(pos);
+        setGeometry(QRect(pos, size())); // move+size atomically, no align frame
         updateInfo();
     }
     QLabel *m_image;
