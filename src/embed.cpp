@@ -6,6 +6,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMutex>
+#include <QSettings>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <dlfcn.h>
@@ -69,7 +70,8 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (!loadOrt() || !QFile::exists(modelPath(file))) return nullptr;
     OrtSessionOptions *opts = nullptr;
     ignoreStatus(g_api->CreateSessionOptions(&opts));
-    ignoreStatus(g_api->SetIntraOpNumThreads(opts, 0)); // all cores; toggle exists for heat
+    int threads = QSettings("photon", "photon").value("indexThreads", 3).toInt();
+    ignoreStatus(g_api->SetIntraOpNumThreads(opts, threads)); // 0 = all cores
     ignoreStatus(g_api->SetInterOpNumThreads(opts, 1));
     QByteArray path = modelPath(file).toUtf8();
     OrtStatus *st = g_api->CreateSession(g_env, path.constData(), opts, &slot);

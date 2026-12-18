@@ -94,7 +94,7 @@ static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_indexingEnabled = true;
-static int g_indexPauseMs = 0;      // cooldown between indexed files
+static int g_indexPauseMs = 250; // default cooldown, PC runs hot      // cooldown between indexed files
 static int g_indexDecodeSize = 256; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
 static QString g_dinoVariant = "b";  // s | b // View toggle: background embedding indexing
@@ -3779,7 +3779,7 @@ public:
         g_soundEnabled = settings.value("sound", false).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
-        g_indexPauseMs = settings.value("indexPauseMs", 0).toInt();
+        g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
         g_indexDecodeSize = settings.value("indexDecodeSize", 256).toInt();
         g_clipVariant = settings.value("clipVariant", "s2").toString();
         g_dinoVariant = settings.value("dinoVariant", "b").toString();
@@ -4282,6 +4282,11 @@ private:
             pause->setSuffix(" ms");
             pause->setValue(g_indexPauseMs);
             form->addRow("Pause between files (cooldown):", pause);
+            auto *threads = new QSpinBox(&dlg);
+            threads->setRange(0, 16);
+            threads->setValue(QSettings("photon", "photon").value("indexThreads", 3).toInt());
+            threads->setToolTip("0 = all cores. Applies after restart or model re-download.");
+            form->addRow("Indexing threads (0 = all):", threads);
             auto *decode = new QComboBox(&dlg);
             decode->addItems({"256", "384", "512", "768"});
             decode->setCurrentText(QString::number(g_indexDecodeSize));
@@ -4307,6 +4312,7 @@ private:
             g_dinoVariant = dino->currentIndex() == 0 ? "s" : "b";
             QSettings settings("photon", "photon");
             settings.setValue("indexPauseMs", g_indexPauseMs);
+            settings.setValue("indexThreads", threads->value());
             settings.setValue("indexDecodeSize", g_indexDecodeSize);
             settings.setValue("clipVariant", g_clipVariant);
             settings.setValue("dinoVariant", g_dinoVariant);
