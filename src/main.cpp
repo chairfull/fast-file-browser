@@ -5337,16 +5337,6 @@ private:
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
-        QAction *indexAct = viewMenu->addAction("Background Indexing");
-        indexAct->setCheckable(true);
-        indexAct->setChecked(g_indexingEnabled);
-        connect(indexAct, &QAction::toggled, this, [this](bool on) {
-            g_indexingEnabled = on;
-            QSettings().setValue("indexingEnabled", on);
-            forEachView([on](FileView *fv) {
-                if (on) fv->queueEmbeddings(); else fv->stopIndexing();
-            });
-        });
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
         fillAct->setCheckable(true);
         fillAct->setChecked(g_previewFill);
@@ -5406,7 +5396,29 @@ private:
             soundBtn->setText(on ? "🔊 Sound" : "🔇 Muted");
             QSettings("photon", "photon").setValue("sound", on);
         });
-        menuBar()->setCornerWidget(soundBtn, Qt::TopRightCorner);
+        auto *indexBtn = new QPushButton(
+            g_indexingEnabled ? "🧠 Indexing" : "🧠 Indexing off", this);
+        indexBtn->setCheckable(true);
+        indexBtn->setChecked(g_indexingEnabled);
+        indexBtn->setFlat(true);
+        indexBtn->setFocusPolicy(Qt::NoFocus);
+        indexBtn->setToolTip("Background indexing (embeddings/OCR). "
+                             "Off stops it immediately; cached data still works.");
+        connect(indexBtn, &QPushButton::toggled, this, [this, indexBtn](bool on) {
+            g_indexingEnabled = on;
+            indexBtn->setText(on ? "🧠 Indexing" : "🧠 Indexing off");
+            QSettings("photon", "photon").setValue("indexingEnabled", on);
+            forEachView([on](FileView *fv) {
+                if (on) fv->queueEmbeddings(); else fv->stopIndexing();
+            });
+        });
+        auto *corner = new QWidget(this);
+        auto *cornerLay = new QHBoxLayout(corner);
+        cornerLay->setContentsMargins(0, 0, 0, 0);
+        cornerLay->setSpacing(2);
+        cornerLay->addWidget(indexBtn);
+        cornerLay->addWidget(soundBtn);
+        menuBar()->setCornerWidget(corner, Qt::TopRightCorner);
         QMenu *help = menuBar()->addMenu("&Help");
         help->addAction("About Photon", this, [this] {
             QMessageBox::about(this, "Photon",
