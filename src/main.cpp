@@ -896,7 +896,9 @@ public:
         std::sort(scored.begin(), scored.end(),
                   [](const auto &a, const auto &b) { return a.first > b.first; });
         QStringList out;
-        if (scored.isEmpty() || scored[0].first < 0.16f) return out; // no confident label
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG") && !scored.isEmpty())
+            qWarning() << "[labels] top" << scored[0].second << scored[0].first;
+        if (scored.isEmpty() || scored[0].first < 0.08f) return out;
         for (int i = 0; i < qMin(3, int(scored.size())); ++i) {
             if (scored[i].first < scored[0].first - 0.05f) break;
             out << QString("%1 %2%").arg(scored[i].second)
@@ -3528,7 +3530,7 @@ protected:
         };
         if (m_preview->isVisible()) {
             if (ev->key() == Qt::Key_Escape) { m_preview->closePreview(); return; }
-            if (ev->key() == Qt::Key_Space && m_preview->isVideo()) { m_preview->mpv()->togglePause(); return; }
+            // Space always focuses (video controls live there), even mid-preview
             if (ev->key() == Qt::Key_M && m_preview->isVideo()) {
                 m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return;
             }
