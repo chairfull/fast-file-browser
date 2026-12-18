@@ -306,8 +306,6 @@ float cosine(const QVector<float> &a, const QVector<float> &b) {
     for (int i = 0; i < a.size(); ++i) s += double(a[i]) * b[i];
     return float(s); // both L2-normalized
 }
-} // namespace Embed
-
 void warmup() {
     // Session creation (hundreds of MB) must never block the UI thread.
     QThreadPool::globalInstance()->start([] {
@@ -318,3 +316,4 @@ void warmup() {
         text("warmup");
     });
 }
+} // namespace Embed
