@@ -2410,6 +2410,7 @@ public:
     }
 
     void loadDir(const QString &path, bool resetScroll) {
+        m_pinboardName.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
         if (resetScroll) m_pendingQuery.clear();
@@ -4162,6 +4163,7 @@ public:
         }));
     }
     QString m_pinboardName;
+    QString pinboardName() const { return m_pinboardName; }
     void openPinboard(const QString &name = "default") {
         m_pinboardName = name;
         QJsonArray items = loadPinboard(name);
@@ -4993,7 +4995,11 @@ public:
         vsplit->setStretchFactor(0, 1);
         m_places = new PlacesPanel(this);
         connect(m_places, &PlacesPanel::navigateTo, this, [this](const QString &p) {
-            if (m_tabs->count() == 0 && m_tabs2->count() == 0) addTab(p, m_tabs);
+            if (p == "photon://pinboard") {
+                addTab(QDir::homePath());
+                if (view()) view()->openPinboard();
+            } else if (m_tabs->count() == 0 && m_tabs2->count() == 0) addTab(p, m_tabs);
+            else if (view() && !view()->pinboardName().isEmpty()) addTab(p);
             else { view()->navigate(p); view()->setFocus(); }
         });
         connect(m_places, &PlacesPanel::openInNewTab, this, [this](const QString &p) { addTab(p); });
