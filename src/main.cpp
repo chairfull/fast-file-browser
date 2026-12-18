@@ -4341,26 +4341,37 @@ private:
                                g_clipVariant + "/";
             QString script =
                 "cd '" + dir + "' && "
-                "curl -sL -o dino.onnx " + dinoUrl + " && "
-                "curl -sL -o clip-vision.onnx " + clipBase + "vision_model.onnx && "
-                "curl -sL -o clip-text.onnx " + clipBase + "text_model.onnx && "
-                "curl -sL -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
+                "curl -sL -C - -o dino.onnx " + dinoUrl + " && "
+                "curl -sL -C - -o clip-vision.onnx " + clipBase + "vision_model.onnx && "
+                "curl -sL -C - -o clip-text.onnx " + clipBase + "text_model.onnx && "
+                "curl -sL -C - -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1 && "
                 "echo " + g_clipVariant + " > clip-variant.txt && " +
                 "echo " + g_dinoVariant + " > dino-variant.txt";
             auto *proc = new QProcess(this);
+            auto *dlg = new QProgressDialog(
+                "Downloading embedding models…\nResumes if interrupted.", "Cancel",
+                0, 750, this);
+            dlg->setWindowTitle("Photon models");
+            dlg->setMinimumDuration(0);
+            dlg->show();
+            connect(dlg, &QProgressDialog::canceled, proc, &QProcess::kill);
             auto *poll = new QTimer(this);
-            connect(poll, &QTimer::timeout, this, [this, dir] {
+            connect(poll, &QTimer::timeout, this, [this, dir, dlg] {
                 qint64 bytes = 0;
                 for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files))
                     bytes += fi.size();
-                m_embLabel->setText(QString("🧠 downloading %1 MB")
-                                        .arg(bytes / (1024 * 1024)));
+                int mb = int(bytes / (1024 * 1024));
+                dlg->setValue(qMin(mb, 750));
+                dlg->setLabelText(QString("Downloading embedding models… %1 MB\n"
+                                          "Resumes if interrupted.").arg(mb));
+                m_embLabel->setText(QString("🧠 downloading %1 MB").arg(mb));
             });
             poll->start(1000);
-            connect(proc, &QProcess::finished, this, [this, proc, poll](int code) {
+            connect(proc, &QProcess::finished, this, [this, proc, poll, dlg](int code) {
                 poll->stop(); poll->deleteLater();
+                dlg->close(); dlg->deleteLater();
                 if (code == 0) Embed::resetSessions(); // files replaced under us
                 m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
                 statusBar()->showMessage(code == 0
@@ -4383,7 +4394,7 @@ private:
             forEachView([this](FileView *fv) { fv->setShowHidden(m_showHidden); });
         });
         hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
-        auto *sizeAct = viewMenu->addAction("Show File Size (folder count always shown)", this, [this] {
+        auto *sizeAct = viewMenu->addAction("Show File Size", this, [this] {
             m_showSize = !m_showSize;
             QSettings("photon", "photon").setValue("showSize", m_showSize);
             forEachView([this](FileView *fv) { fv->setShowSize(m_showSize); });
@@ -4395,7 +4406,7 @@ private:
             forEachView([this](FileView *fv) { fv->setHideExt(m_hideExt); });
         });
         extAct->setCheckable(true); extAct->setChecked(m_hideExt);
-        auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack (.previews.pack in folder)", this, [this] {
+        auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack", this, [this] {
             g_sidecarEnabled = !g_sidecarEnabled;
             QSettings("photon", "photon").setValue("sidecar", g_sidecarEnabled);
             statusBar()->showMessage(g_sidecarEnabled
@@ -4404,7 +4415,7 @@ private:
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
-        QAction *indexAct = viewMenu->addAction("Background Indexing (embeddings)");
+        QAction *indexAct = viewMenu->addAction("Background Indexing");
         indexAct->setCheckable(true);
         indexAct->setChecked(g_indexingEnabled);
         connect(indexAct, &QAction::toggled, this, [this](bool on) {
