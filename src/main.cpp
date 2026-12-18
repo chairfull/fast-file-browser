@@ -4832,7 +4832,9 @@ private:
         if (m_img.isNull() || m_stack->currentIndex() != 0) return;
         QSize avail = m_imageLabel->size();
         if (avail.isEmpty()) avail = QSize(900, 650);
-        QSize fit = m_img.size().scaled(avail, Qt::KeepAspectRatio);
+        QSize srcSize = (m_rot % 180) ? QSize(m_img.height(), m_img.width())
+                                      : m_img.size();
+        QSize fit = srcSize.scaled(avail, Qt::KeepAspectRatio);
         QSize shown(int(fit.width() * m_zoom), int(fit.height() * m_zoom));
         m_shownSize = shown;
         QImage img = m_img;
