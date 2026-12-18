@@ -3890,6 +3890,7 @@ public:
         m_embLabel->setToolTip("Embedding indexing progress for this folder");
         statusBar()->addPermanentWidget(m_embLabel, 0);
         buildMenus();
+        applyTheme(settings.value("theme", "System").toString());
         qApp->installEventFilter(this);
         if (startDir == QDir::homePath() && !restoreSession())
             addTab(startDir);
@@ -4130,6 +4131,32 @@ public:
         v->setFocus();
     }
 private:
+    void applyTheme(const QString &name) {
+        if (name == "System") {
+            qApp->setPalette(QPalette());
+            qApp->setStyleSheet("");
+        } else if (name == "Light") {
+            QPalette p;
+            p.setColor(QPalette::Window, QColor(245, 245, 245));
+            p.setColor(QPalette::WindowText, Qt::black);
+            p.setColor(QPalette::Base, Qt::white);
+            p.setColor(QPalette::Text, Qt::black);
+            p.setColor(QPalette::Button, QColor(235, 235, 235));
+            p.setColor(QPalette::ButtonText, Qt::black);
+            qApp->setPalette(p);
+        } else {
+            QPalette p;
+            p.setColor(QPalette::Window, QColor(32, 32, 36));
+            p.setColor(QPalette::WindowText, QColor(230, 230, 230));
+            p.setColor(QPalette::Base, QColor(24, 24, 28));
+            p.setColor(QPalette::Text, QColor(230, 230, 230));
+            p.setColor(QPalette::Button, QColor(45, 45, 50));
+            p.setColor(QPalette::ButtonText, QColor(230, 230, 230));
+            p.setColor(QPalette::Highlight, QColor(60, 110, 180));
+            qApp->setPalette(p);
+        }
+        update();
+    }
     void syncChrome() {
         if (!view()) return;
         QString path = view()->dir();
@@ -4384,6 +4411,19 @@ private:
         viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
                             [this] { m_terminal->toggle(view()->dir()); });
         viewMenu->addAction("Refresh", QKeySequence("F5"), this, [this] { view()->refresh(); });
+        QMenu *themeMenu = viewMenu->addMenu("Theme");
+        auto *themeGroup = new QActionGroup(this);
+        for (const QString &name : {"System", "Light", "Dark"}) {
+            auto *act = themeMenu->addAction(name);
+            act->setCheckable(true);
+            themeGroup->addAction(act);
+            if (QSettings("photon", "photon").value("theme", "System").toString() == name)
+                act->setChecked(true);
+            connect(act, &QAction::triggered, this, [this, name] {
+                QSettings("photon", "photon").setValue("theme", name);
+                applyTheme(name);
+            });
+        }
         viewMenu->addAction("Focus Path", QKeySequence("Ctrl+L"), this, [this] {
             m_pathEdit->setFocus(); m_pathEdit->selectAll();
         });
