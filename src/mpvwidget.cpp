@@ -127,7 +127,18 @@ void MpvWidget::handleEvents() {
             else if (!strcmp(prop->name, "duration")) m_dur = *static_cast<double *>(prop->data);
             else if (!strcmp(prop->name, "pause")) m_paused = *static_cast<int *>(prop->data) != 0;
             else if (!strcmp(prop->name, "dwidth")) { m_vw = int(*static_cast<int64_t *>(prop->data)); emit videoSizeChanged(m_vw, m_vh); }
-            else if (!strcmp(prop->name, "dheight")) { m_vh = int(*static_cast<int64_t *>(prop->data)); emit videoSizeChanged(m_vw, m_vh); }
+            else if (!strcmp(prop->name, "dheight")) {
+                m_vh = int(*static_cast<int64_t *>(prop->data));
+                emit videoSizeChanged(m_vw, m_vh);
+                // R9/UVD VAAPI caps height at 1152: tall videos fail hw setup
+                // repeatedly. Switch this file to software decode once.
+                if ((m_vh > 1152 || m_vw > 2048) && !m_hwFallbackTried &&
+                    !m_currentPath.isEmpty()) {
+                    m_hwFallbackTried = true;
+                    mpv_set_property_string(m_mpv, "hwdec", "no");
+                    playFile(m_currentPath);
+                }
+            }
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr, "[mpv] pos=%.2f dur=%.2f %dx%d\n", m_pos, m_dur, m_vw, m_vh);
             emit positionChanged(m_pos, m_dur);
@@ -137,6 +148,11 @@ void MpvWidget::handleEvents() {
 
 void MpvWidget::playFile(const QString &path) {
     if (!m_mpv) return;
+    if (path != m_currentPath) { // new file: restore hw decode
+        m_hwFallbackTried = false;
+        mpv_set_property_string(m_mpv, "hwdec",
+            qEnvironmentVariable("PHOTON_HWDEC", "vaapi-copy").toUtf8().constData());
+    }
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
     m_frame = QImage();
     QByteArray p = path.toUtf8();

@@ -291,7 +291,11 @@ static QByteArray runCapture(const QString &prog, const QStringList &args, int t
     QProcess p;
     p.start(prog, args);
     if (!p.waitForStarted(3000)) return {};
-    if (!p.waitForFinished(timeoutMs)) { p.kill(); return {}; }
+    if (!p.waitForFinished(timeoutMs)) {
+        p.kill();
+        p.waitForFinished(3000); // reap: no "destroyed while running"
+        return {};
+    }
     return p.readAllStandardOutput();
 }
 static QImage makeVideoPoster(const QString &path) {
