@@ -3047,10 +3047,12 @@ protected:
                             }
                     }
                     if (g_blurAdult && adultScoreEmb(e.clipEmb) > 0.04f) {
-                        QPixmap tiny = e.thumb.scaled(12, 9, Qt::IgnoreAspectRatio,
+                        QPixmap step = e.thumb.scaled(48, 36, Qt::IgnoreAspectRatio,
                                                       Qt::SmoothTransformation);
+                        step = step.scaled(16, 12, Qt::IgnoreAspectRatio,
+                                           Qt::SmoothTransformation);
                         p.setRenderHint(QPainter::SmoothPixmapTransform);
-                        p.drawPixmap(box2, tiny);
+                        p.drawPixmap(box2, step);
                     } else p.drawPixmap(tr, e.thumb);
                     p.restore();
                     if (e.kind == Kind::Video) {
@@ -3697,7 +3699,7 @@ protected:
                 qint64 mtime = e.mtime, size = e.size;
                 Kind kind = e.kind;
                 emit status("Re-indexing " + name + " …");
-                m_embPool.start([this, dir, path, name, mtime, size, kind] {
+                QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, g_indexDecodeSize)
                         : makeVideoPoster(path);
