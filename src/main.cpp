@@ -3518,7 +3518,9 @@ protected:
             break;
         case Qt::Key_Backspace: goUp(); break;
         case Qt::Key_Space:
-            if (m_selected >= 0) emit focusRequested(m_entries[m_selected]);
+            int idx = m_hover >= 0 ? m_hover : m_selected;
+            if (idx >= 0) { m_selected = idx; m_selection = {idx}; update();
+                            emit focusRequested(m_entries[idx]); }
             break;
         case Qt::Key_F2: renameSelected(); break;
         case Qt::Key_Delete:
@@ -4480,6 +4482,9 @@ public:
         m_text = new QTextEdit(this);
         m_text->setReadOnly(true);
         m_text->setStyleSheet("background:#1a1a1e;color:#e8e8e8;font-family:monospace;");
+        m_text->setTextInteractionFlags(Qt::TextSelectableByMouse |
+                                        Qt::TextSelectableByKeyboard);
+        m_text->installEventFilter(this); // wheel = zoom, Ctrl+C copies
         m_stack->addWidget(m_text);
         // pdf page
         m_pdfScroll = new QScrollArea(this);
@@ -4571,6 +4576,16 @@ public:
         show();
         raise();
         setFocus();
+    }
+    bool eventFilter(QObject *o, QEvent *e) override {
+        if (o == m_text && e->type() == QEvent::Wheel) {
+            auto *we = static_cast<QWheelEvent *>(e);
+            QFont f = m_text->font();
+            f.setPointSize(qBound(7, f.pointSize() + (we->angleDelta().y() > 0 ? 1 : -1), 40));
+            m_text->setFont(f);
+            return true;
+        }
+        return QWidget::eventFilter(o, e);
     }
     void closeFocus() {
         m_mpv->stop();
