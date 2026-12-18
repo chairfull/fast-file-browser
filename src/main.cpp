@@ -3517,10 +3517,11 @@ protected:
             if (m_selected >= 0) openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
             break;
         case Qt::Key_Backspace: goUp(); break;
-        case Qt::Key_Space:
+        case Qt::Key_Space: {
             int idx = m_hover >= 0 ? m_hover : m_selected;
             if (idx >= 0) { m_selected = idx; m_selection = {idx}; update();
                             emit focusRequested(m_entries[idx]); }
+        }
             break;
         case Qt::Key_F2: renameSelected(); break;
         case Qt::Key_Delete:
