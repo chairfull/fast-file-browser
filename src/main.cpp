@@ -85,6 +85,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <pty.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -164,12 +165,12 @@ static QRecursiveMutex &packWriteMutex() {
 // detach the lock from the pack inode.
 struct PackDirLock {
     int fd = -1;
-    explicit PackDirLock(const QString &dir) {
+    explicit PackDirLock(const QString &dir, bool shared = false) {
         if (dir.isEmpty()) return;
         QByteArray p = QFile::encodeName(dir);
         fd = ::open(p.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) return;
-        while (::flock(fd, LOCK_EX) != 0) {
+        while (::flock(fd, shared ? LOCK_SH : LOCK_EX) != 0) {
             if (errno == EINTR) continue;
             ::close(fd);
             fd = -1;
@@ -240,6 +241,7 @@ struct PreviewPack {
     // and OCR are model-independent and still fall back.
     void load(const QString &d, const QString &file = ".previews.pack") {
         QMutexLocker lock(&packWriteMutex());
+        PackDirLock dirLock(d, true);
         dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
         bool legacyEmbeddings = prefix.startsWith("dino-") || prefix.startsWith("clip-");
         if (file != kPackName && !legacyEmbeddings)
@@ -280,18 +282,25 @@ struct PreviewPack {
         int header = rec.size();
         rec.append(jpeg);
         QMutexLocker lock(&packWriteMutex());
-        PackDirLock dirLock(QFileInfo(filePath()).absolutePath());
-        QFile f(filePath());
-        if (!f.open(QIODevice::Append)) return;
-        qint64 off = f.size();
-        if (off == 0) {
-            if (f.write("PHOTONPK1\n", 10) != 10) return;
-            off = 10;
+        QString path = filePath();
+        PackDirLock dirLock(QFileInfo(path).absolutePath());
+        QFile f(path);
+        if (!f.open(QIODevice::ReadWrite)) return;
+        qint64 start = f.size();
+        if (!f.seek(start)) return;
+        QByteArray chunk = rec;
+        qint64 recOff = start;
+        if (start == 0) {
+            chunk.prepend("PHOTONPK1\n");
+            recOff = 10;
         }
-        if (f.write(rec) != rec.size()) return;
-        f.flush();
-        stamp = off + rec.size();
-        index.insert(name, PackRecord{off + header, quint32(jpeg.size()), mtime, size, filePath()});
+        if (f.write(chunk) != chunk.size() || !f.flush()) {
+            f.resize(start);
+            f.flush();
+            return;
+        }
+        stamp = recOff + rec.size();
+        index.insert(name, PackRecord{recOff + header, quint32(jpeg.size()), mtime, size, path});
     }
 };
 static QPair<bool, QString> compactPackFile(const QString &path) {
@@ -1425,27 +1434,38 @@ static bool removePath(const QString &p) {
     }
     return QFile::remove(p);
 }
+static void restoreDirModes(const QVector<QPair<QString, mode_t>> &modes) {
+    // Restore deepest dirs first while their parents are still writable.
+    for (int i = modes.size() - 1; i >= 0; --i) {
+        QByteArray enc = QFile::encodeName(modes[i].first);
+        struct stat st;
+        if (::lstat(enc.constData(), &st) == 0 && S_ISDIR(st.st_mode))
+            ::chmod(enc.constData(), modes[i].second);
+    }
+}
 static void collectDirModes(const QString &p, QVector<QPair<QString, mode_t>> &out) {
-    QFileInfo fi(p);
-    if (fi.isSymLink() || !fi.isDir()) return;
+    QByteArray enc = QFile::encodeName(p);
     struct stat st;
-    if (::lstat(QFile::encodeName(p).constData(), &st) == 0)
-        out.push_back({p, st.st_mode & 07777});
+    if (::lstat(enc.constData(), &st) != 0 || !S_ISDIR(st.st_mode)) return;
+    mode_t mode = st.st_mode & 07777;
+    out.push_back({p, mode});
+    // A 000/0400 directory cannot be listed before it is made searchable.
+    // Parents stay writable until restoreDirModes() runs deepest-first.
+    if ((mode & (S_IRUSR | S_IXUSR)) != (S_IRUSR | S_IXUSR)) {
+        if (::chmod(enc.constData(), mode | S_IRWXU) != 0) return;
+    }
     for (const QFileInfo &c : QDir(p).entryInfoList(
-             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
-        if (c.isDir() && !c.isSymLink()) collectDirModes(c.filePath(), out);
+             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
+        if (c.isSymLink() || !c.isDir()) continue;
+        collectDirModes(c.filePath(), out);
+    }
 }
 static bool removePathWithPerms(const QString &p) {
     QVector<QPair<QString, mode_t>> modes;
     collectDirModes(p, modes);
     makeTreeWritable(p);
     bool ok = removePath(p);
-    if (!ok) {
-        // Restore deepest dirs first while their parents are still writable.
-        for (int i = modes.size() - 1; i >= 0; --i)
-            if (QFileInfo(modes[i].first).isDir())
-                ::chmod(QFile::encodeName(modes[i].first).constData(), modes[i].second);
-    }
+    if (!ok) restoreDirModes(modes);
     return ok;
 }
 static bool removePartial(const QString &p) {
@@ -2095,15 +2115,25 @@ static bool savePinboard(const QJsonArray &items, const QString &name = "default
     return f.commit();
 }
 static QString pinboardAdd(const QString &path) {
+    QString abs = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+    {
+        QMutexLocker lock(&pinboardMutex());
+        QJsonArray items = loadPinboard();
+        for (const QJsonValue &v : items)
+            if (v.toObject()["path"].toString() == abs) return "Already pinned";
+    }
+    // Hash large files outside the lock; re-check after re-acquiring so two
+    // concurrent adds of the same path still leave one entry.
+    QString sha256 = fileSha256(abs);
+    qint64 size = QFileInfo(abs).size();
     QMutexLocker lock(&pinboardMutex());
     QJsonArray items = loadPinboard();
-    QString abs = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     for (const QJsonValue &v : items)
         if (v.toObject()["path"].toString() == abs) return "Already pinned";
     QJsonObject o;
     o["path"] = abs;
-    o["sha256"] = fileSha256(abs);
-    o["size"] = QFileInfo(abs).size();
+    o["sha256"] = sha256;
+    o["size"] = size;
     o["added"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     items.append(o);
     if (!savePinboard(items)) return "Pin failed";
@@ -5363,7 +5393,33 @@ private:
     bool m_grid = true, m_showHidden = false, m_showSize = true, m_hideExt = false;
 };
 
+static int runPackLockChild(int argc, char **argv, int i) {
+    if (i + 1 >= argc) return 2;
+    int fd = ::open(argv[i + 1], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 3;
+    int operation = (i + 2 < argc && std::strcmp(argv[i + 2], "shared") == 0)
+                        ? LOCK_SH : LOCK_EX;
+    while (::flock(fd, operation) != 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return 4;
+    }
+    const char ready[] = "LOCKED\n";
+    if (::write(STDOUT_FILENO, ready, sizeof(ready) - 1) != ssize_t(sizeof(ready) - 1)) {
+        ::close(fd);
+        return 5;
+    }
+    char c = 0;
+    while (::read(STDIN_FILENO, &c, 1) == 1 && c != '\n') {}
+    ::flock(fd, LOCK_UN);
+    ::close(fd);
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
+            return runPackLockChild(argc, argv, i);
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("photon");
     QCoreApplication::setApplicationName("photon");
@@ -5559,6 +5615,26 @@ int main(int argc, char **argv) {
         std::atomic<bool> cancelIndex{true};
         check(buildIndex(a, true, nullptr, &cancelIndex).isEmpty(),
               "index build responds to cancellation");
+        // Cancellation set after traversal starts, not only before it.
+        {
+            QString scan = tmp.path() + "/scan";
+            const int scanDirs = 300;
+            for (int i = 0; i < scanDirs; ++i) {
+                QString d = scan + "/d" + QString::number(i);
+                QDir().mkpath(d);
+                write(d + "/f.txt", "x");
+            }
+            std::atomic<int> scanProgress{0};
+            std::atomic<bool> scanCancel{false};
+            std::thread canceller([&] {
+                while (scanProgress.load() < 1) std::this_thread::yield();
+                scanCancel.store(true);
+            });
+            auto canceled = buildIndex(scan, false, &scanProgress, &scanCancel);
+            canceller.join();
+            check(canceled.isEmpty() && scanProgress.load() < scanDirs * 2,
+                  "index build cancels during traversal");
+        }
         // PreviewPack self-appends must not look like external writes.
         {
             PreviewPack p; p.load(c);
@@ -5585,6 +5661,65 @@ int main(int argc, char **argv) {
                   after.readRaw("b.bin", 200, 6) == "world!" && modeKept,
                   "pack compaction keeps latest, shrinks file, preserves mode");
         }
+        // Cross-process flock: loads share, appends exclude, loads wait on EX.
+        {
+            QString lockDir = tmp.path() + "/pack-lock";
+            QDir().mkpath(lockDir);
+            auto startHolder = [&](const QString &mode, QProcess &proc) {
+                proc.start(QCoreApplication::applicationFilePath(),
+                           QStringList{"--test-pack-lock-child", lockDir, mode});
+                if (!proc.waitForStarted(2000)) return false;
+                QByteArray out;
+                QElapsedTimer t; t.start();
+                while (!out.contains("LOCKED") && t.elapsed() < 3000) {
+                    if (proc.waitForReadyRead(200)) out += proc.readAllStandardOutput();
+                    if (proc.state() == QProcess::NotRunning) break;
+                }
+                return out.contains("LOCKED");
+            };
+            auto releaseHolder = [](QProcess &proc) {
+                if (proc.state() == QProcess::NotRunning) return;
+                proc.write("\n");
+                proc.closeWriteChannel();
+                proc.waitForFinished(2000);
+            };
+            auto waitFuture = [](auto &future, int ms) {
+                QElapsedTimer t; t.start();
+                while (!future.isFinished() && t.elapsed() < ms) QThread::msleep(10);
+                return future.isFinished();
+            };
+            QProcess sharedHolder;
+            bool sharedReady = startHolder("shared", sharedHolder);
+            auto loadFuture = QtConcurrent::run([lockDir] {
+                PreviewPack p; p.load(lockDir); return p.loaded;
+            });
+            bool loadWhileShared = waitFuture(loadFuture, 2000) &&
+                                   loadFuture.result();
+            auto appendFuture = QtConcurrent::run([lockDir] {
+                PreviewPack p; p.load(lockDir);
+                p.append("lock.bin", 7, 4, QByteArray("lock"));
+                return p.readRaw("lock.bin", 7, 4) == "lock";
+            });
+            QThread::msleep(150);
+            bool appendBlocked = !appendFuture.isFinished();
+            releaseHolder(sharedHolder);
+            bool appendDone = waitFuture(appendFuture, 2000) &&
+                              appendFuture.result();
+            check(sharedReady && loadWhileShared && appendBlocked && appendDone,
+                  "pack load shares lock; append waits for exclusive");
+            QProcess exclusiveHolder;
+            bool exclusiveReady = startHolder("exclusive", exclusiveHolder);
+            auto blockedLoad = QtConcurrent::run([lockDir] {
+                PreviewPack p; p.load(lockDir); return p.loaded;
+            });
+            QThread::msleep(150);
+            bool loadBlocked = !blockedLoad.isFinished();
+            releaseHolder(exclusiveHolder);
+            bool loadDone = waitFuture(blockedLoad, 2000) &&
+                            blockedLoad.result();
+            check(exclusiveReady && loadBlocked && loadDone,
+                  "pack load waits behind exclusive cross-process lock");
+        }
         // Concurrent pinboard additions must not lose either update.
         {
             qputenv("PHOTON_PINBOARD_DIR", (tmp.path() + "/pins").toUtf8());
@@ -5608,6 +5743,40 @@ int main(int argc, char **argv) {
             check(bothAdded && bothStored && movedOk && !hasOld && hasNew,
                   "pinboard concurrent add and move preserve both entries");
         }
+        // 000-mode nested dirs must be collected for mode restoration.
+        {
+            QString modeRoot = tmp.path() + "/modes";
+            QString outer = modeRoot + "/outer";
+            QString inner = outer + "/inner";
+            QDir().mkpath(inner);
+            write(inner + "/f.txt", "x");
+            ::chmod(QFile::encodeName(inner).constData(), 0000);
+            ::chmod(QFile::encodeName(outer).constData(), 0000);
+            ::chmod(QFile::encodeName(modeRoot).constData(), 0000);
+            QVector<QPair<QString, mode_t>> modes;
+            collectDirModes(modeRoot, modes);
+            QHash<QString, mode_t> saved;
+            for (const auto &m : modes) saved.insert(m.first, m.second);
+            bool collected = modes.size() == 3 && saved.contains(modeRoot) &&
+                             saved.contains(outer) && saved.contains(inner) &&
+                             saved.value(modeRoot) == 0 && saved.value(outer) == 0 &&
+                             saved.value(inner) == 0;
+            restoreDirModes(modes);
+            auto modeOf = [](const QString &p) {
+                struct stat st{};
+                return ::lstat(QFile::encodeName(p).constData(), &st) == 0
+                           ? int(st.st_mode & 0777) : -1;
+            };
+            bool restored = modeOf(modeRoot) == 0;
+            ::chmod(QFile::encodeName(modeRoot).constData(), 0700);
+            restored = restored && modeOf(outer) == 0;
+            ::chmod(QFile::encodeName(outer).constData(), 0700);
+            restored = restored && modeOf(inner) == 0;
+            bool removed = removePathWithPerms(modeRoot) &&
+                           !QFileInfo::exists(modeRoot);
+            check(collected && restored && removed,
+                  "000-mode nested dirs collected, restored, and removable");
+        }
         // Read-only source trees must move cross-device without losing entries.
         {
             QDir().mkpath(a + "/ro/sub");
@@ -5629,6 +5798,27 @@ int main(int argc, char **argv) {
             ::chmod(QFile::encodeName(b + "/ro/sub").constData(), 0755);
             ::chmod(QFile::encodeName(b + "/ro/sub/data.txt").constData(), 0644);
         }
+        // Real rename EXDEV fallback when /dev/shm is a separate filesystem.
+        {
+            struct stat stTmp{}, stShm{};
+            bool crossDev = ::stat(QFile::encodeName(tmp.path()).constData(), &stTmp) == 0 &&
+                            ::stat("/dev/shm", &stShm) == 0 &&
+                            stTmp.st_dev != stShm.st_dev;
+            if (crossDev) {
+                QTemporaryDir shmTmp("/dev/shm/photon-exdev-XXXXXX");
+                if (shmTmp.isValid()) {
+                    QString src = tmp.path() + "/exdev";
+                    QDir().mkpath(src + "/dir");
+                    write(src + "/dir/file.txt", "cross-device");
+                    auto rex = transferPaths({src}, shmTmp.path(), false);
+                    QFile moved(shmTmp.path() + "/exdev/dir/file.txt");
+                    bool movedOk = moved.open(QIODevice::ReadOnly) &&
+                                   moved.readAll() == "cross-device";
+                    check(rex.first == 1 && !QFileInfo::exists(src) && movedOk,
+                          "real cross-device move via rename EXDEV fallback");
+                }
+            }
+        }
         // Symlink timestamps come from lstat(source), not the target.
         {
             write(a + "/ts-target.txt", "target");
@@ -5644,6 +5834,48 @@ int main(int argc, char **argv) {
                         sd.st_atim.tv_sec == 1000000000 && sd.st_mtim.tv_sec == 1100000000 &&
                         sd.st_mtim.tv_sec == ss.st_mtim.tv_sec;
             check(rts.first == 1 && tsok, "symlink copy preserves lstat timestamps");
+        }
+        // Offscreen GUI conflict dialog: auto-skip, bulk choose, accept.
+        {
+            write(a + "/cd-same.txt", "same-content");
+            write(b + "/cd-same.txt", "same-content");
+            write(a + "/cd-diff.txt", "AAAA");
+            write(b + "/cd-diff.txt", "BBBB");
+            ConflictDialog dlg({a + "/cd-same.txt", a + "/cd-diff.txt"}, b, true);
+            auto combos = dlg.findChildren<QComboBox *>();
+            bool autoSkipped = false;
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < 3000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                int infoReady = 0;
+                for (QLabel *l : dlg.findChildren<QLabel *>())
+                    if (l->text().contains("incoming:")) ++infoReady;
+                if (combos.size() == 2 && infoReady == 2 &&
+                    combos[0]->currentIndex() == ConflictSkip) {
+                    autoSkipped = true;
+                    break;
+                }
+                QThread::msleep(10);
+            }
+            bool diffDefaultOk = combos.size() == 2 &&
+                                 combos[1]->currentIndex() == ConflictRename;
+            QPushButton *replaceAll = nullptr;
+            for (QPushButton *btn : dlg.findChildren<QPushButton *>())
+                if (btn->text() == "Replace all") replaceAll = btn;
+            if (replaceAll) replaceAll->click();
+            auto decisions = dlg.decisions();
+            bool bulkOk = replaceAll && combos.size() == 2 &&
+                          combos[0]->currentIndex() == ConflictReplace &&
+                          combos[1]->currentIndex() == ConflictReplace &&
+                          decisions.value(a + "/cd-same.txt") == ConflictReplace &&
+                          decisions.value(a + "/cd-diff.txt") == ConflictReplace;
+            QPushButton *acceptBtn = nullptr;
+            for (QPushButton *btn : dlg.findChildren<QPushButton *>())
+                if (btn->text() == "Copy with these choices") acceptBtn = btn;
+            if (acceptBtn) acceptBtn->click();
+            bool accepted = acceptBtn && dlg.result() == QDialog::Accepted;
+            check(autoSkipped && diffDefaultOk && bulkOk && accepted,
+                  "conflict dialog auto-skips identical and bulk choices apply");
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
