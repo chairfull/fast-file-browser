@@ -6,6 +6,7 @@
 #include <QtGlobal>
 #include <cstring>
 #include <QProcess>
+#include <QSettings>
 #include <cstdio>
 
 MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
