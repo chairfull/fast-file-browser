@@ -2154,11 +2154,19 @@ static bool savePinboard(const QJsonArray &items, const QString &name = "default
     f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
     return f.commit();
 }
-static QString pinboardAdd(const QString &path) {
+static QStringList pinboardNames() {
+    QStringList out;
+    for (const QFileInfo &fi : QDir(pinboardDir()).entryInfoList({"*.json"}, QDir::Files))
+        out << fi.completeBaseName();
+    if (!out.contains("default")) out.prepend("default");
+    out.sort();
+    return out;
+}
+static QString pinboardAdd(const QString &path, const QString &board = "default") {
     QString abs = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
     {
         QMutexLocker lock(&pinboardMutex());
-        QJsonArray items = loadPinboard();
+        QJsonArray items = loadPinboard(board);
         for (const QJsonValue &v : items)
             if (v.toObject()["path"].toString() == abs) return "Already pinned";
     }
@@ -2167,7 +2175,7 @@ static QString pinboardAdd(const QString &path) {
     QString sha256 = fileSha256(abs);
     qint64 size = QFileInfo(abs).size();
     QMutexLocker lock(&pinboardMutex());
-    QJsonArray items = loadPinboard();
+    QJsonArray items = loadPinboard(board);
     for (const QJsonValue &v : items)
         if (v.toObject()["path"].toString() == abs) return "Already pinned";
     QJsonObject o;
@@ -2176,7 +2184,7 @@ static QString pinboardAdd(const QString &path) {
     o["size"] = size;
     o["added"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
     items.append(o);
-    if (!savePinboard(items)) return "Pin failed";
+    if (!savePinboard(items, board)) return "Pin failed";
     return "Pinned " + QFileInfo(abs).fileName();
 }
 static void pinboardMoved(const QString &from, const QString &to) {
@@ -3616,11 +3624,41 @@ protected:
     }
 
     // ---- file ops (careful, boring, tested paths only)
+    void pinTo(const Entry &e, const QString &board) {
+        emit status("Pinning " + e.name + " to " + board + " …");
+        auto *watcher = new QFutureWatcher<QString>(this);
+        connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
+            emit status(watcher->result());
+            watcher->deleteLater();
+        });
+        watcher->setFuture(QtConcurrent::run(
+            [path = e.path, board] { return pinboardAdd(path, board); }));
+    }
     void contextMenu(const QPoint &globalPos) {
         const Entry e = m_entries[m_selected];
         QMenu menu(this);
         menu.addAction("Open", this, [this] { openEntry(m_selected); });
-        menu.addAction("📌 Pin to Board", this, [this, e] {
+        QMenu *pinMenu = menu.addMenu("📌 Pin to Board");
+        for (const QString &board : pinboardNames())
+            pinMenu->addAction(board, this, [this, e, board] { pinTo(e, board); });
+        pinMenu->addSeparator();
+        pinMenu->addAction("New Pinboard…", this, [this, e] {
+            bool ok = false;
+            QString name = QInputDialog::getText(this, "New Pinboard", "Name:",
+                                                 QLineEdit::Normal, "", &ok);
+            if (ok && !name.trimmed().isEmpty()) pinTo(e, name.trimmed());
+        });
+        if (!m_pinboardName.isEmpty())
+            menu.addAction("Remove from Pinboard", this, [this, e] {
+                QMutexLocker lock(&pinboardMutex());
+                QJsonArray items = loadPinboard(m_pinboardName);
+                QJsonArray kept;
+                for (const QJsonValue &v : items)
+                    if (v.toObject()["path"].toString() != e.path) kept.append(v);
+                savePinboard(kept, m_pinboardName);
+                openPinboard(m_pinboardName);
+            });
+        if (false) menu.addAction("📌 Pin to Board", this, [this, e] {
             emit status("Pinning " + e.name + " …");
             auto *watcher = new QFutureWatcher<QString>(this);
             connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
@@ -4093,8 +4131,10 @@ public:
             return fixed;
         }));
     }
-    void openPinboard() {
-        QJsonArray items = loadPinboard();
+    QString m_pinboardName;
+    void openPinboard(const QString &name = "default") {
+        m_pinboardName = name;
+        QJsonArray items = loadPinboard(name);
         m_entries.clear();
         int missing = 0;
         for (const QJsonValue &v : items) {
@@ -4120,7 +4160,8 @@ public:
         emit status(QString("Pinboard: %1 items%2 — %3")
                         .arg(m_entries.size())
                         .arg(missing ? QString(", %1 missing (hash relink pending)").arg(missing) : "")
-                        .arg(pinboardDir() + "/default.json"));
+                        .arg(pinboardDir() + "/" + name + ".json"));
+        emit pathChanged("📌 " + name);
     }
     void findDuplicates() {
         // Group by DINO embedding cosine; works for videos too (poster frame).
@@ -5172,6 +5213,8 @@ public:
             int idx = owner->indexOf(v);
             QString name = QFileInfo(p).fileName();
             owner->setTabText(idx, name.isEmpty() ? p : name);
+            owner->tabBar()->setTabTextColor(idx, p.startsWith("📌")
+                ? QColor(255, 80, 180) : palette().text().color());
             if (v == view()) {
                 syncChrome();
                 QSignalBlocker block(m_filterEdit);
@@ -5383,6 +5426,26 @@ private:
             settings.setValue("dinoVariant", g_dinoVariant);
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
+        });
+        QMenu *pinView = viewMenu->addMenu("📌 Pinboard");
+        connect(pinView, &QMenu::aboutToShow, this, [this, pinView] {
+            pinView->clear();
+            for (const QString &board : pinboardNames())
+                pinView->addAction(board, this, [this, board] {
+                    addTab(QDir::homePath());
+                    if (view()) view()->openPinboard(board);
+                });
+            pinView->addSeparator();
+            pinView->addAction("New Pinboard…", this, [this] {
+                bool ok = false;
+                QString name = QInputDialog::getText(this, "New Pinboard", "Name:",
+                                                     QLineEdit::Normal, "", &ok);
+                if (ok && !name.trimmed().isEmpty()) {
+                    savePinboard(QJsonArray(), name.trimmed());
+                    addTab(QDir::homePath());
+                    if (view()) view()->openPinboard(name.trimmed());
+                }
+            });
         });
         edit->addAction("Open Pinboard", QKeySequence("Ctrl+B"), this, [this] {
             if (view()) view()->openPinboard();
