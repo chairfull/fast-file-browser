@@ -5427,7 +5427,7 @@ private:
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
         });
-        QMenu *pinView = viewMenu->addMenu("📌 Pinboard");
+        QMenu *pinView = edit->addMenu("📌 Pinboard");
         connect(pinView, &QMenu::aboutToShow, this, [this, pinView] {
             pinView->clear();
             for (const QString &board : pinboardNames())
