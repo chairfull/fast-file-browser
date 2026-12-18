@@ -3041,7 +3041,12 @@ protected:
                 grad.setColorAt(0, t0);
                 grad.setColorAt(0.45, t1);
                 grad.setColorAt(1, t2);
+                p.save();
+                QPainterPath stripClip;
+                stripClip.addRoundedRect(r, 8, 8);
+                p.setClipPath(stripClip);
                 p.fillRect(strip, grad);
+                p.restore();
                 QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
                 bool sel = m_selection.contains(i);
                 p.setPen(sel ? palette().highlight().color()
