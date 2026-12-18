@@ -19,6 +19,7 @@ static const OrtApi *g_api = nullptr;
 static OrtEnv *g_env = nullptr;
 static OrtSession *g_dino = nullptr, *g_clipVision = nullptr, *g_clipText = nullptr;
 static bool g_triedLoad = false;
+static int g_clipSize = -1;
 
 QString modelsDir() {
     QString env = qEnvironmentVariable("PHOTON_MODELS");
@@ -53,6 +54,15 @@ static bool loadOrt() {
 bool available() {
     QMutexLocker lock(&g_mutex);
     return loadOrt() && (modelAvailable(Model::Dino) || modelAvailable(Model::Clip));
+}
+void resetSessions() {
+    QMutexLocker lock(&g_mutex);
+    if (!g_api) return;
+    for (OrtSession **slot : {&g_dino, &g_clipVision, &g_clipText}) {
+        if (*slot) g_api->ReleaseSession(*slot);
+        *slot = nullptr;
+    }
+    g_clipSize = -1;
 }
 static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (slot) return slot;
@@ -141,14 +151,13 @@ QVector<float> image(const QImage &img, Model m) {
     static const float mean[3] = {0, 0, 0};
     static const float stdv[3] = {1, 1, 1}; // MobileCLIP2: plain [0,1]
     // MobileCLIP2-B takes 224px, S0/S2 take 256px (marker from download).
-    static int clipSize = -1;
-    if (clipSize < 0) {
+    if (g_clipSize < 0) {
         QFile marker(modelsDir() + "/clip-variant.txt");
-        clipSize = (marker.open(QIODevice::ReadOnly) &&
+        g_clipSize = (marker.open(QIODevice::ReadOnly) &&
                     QString::fromUtf8(marker.readAll()).trimmed() == "b") ? 224 : 256;
     }
-    auto input = preprocess(img, clipSize, clipSize, mean, stdv);
-    return runImage(session(g_clipVision, "clip-vision.onnx"), input, clipSize, 0);
+    auto input = preprocess(img, g_clipSize, g_clipSize, mean, stdv);
+    return runImage(session(g_clipVision, "clip-vision.onnx"), input, g_clipSize, 0);
 }
 // ---- CLIP byte-level BPE tokenizer (vocab/merges from tokenizer.json)
 struct Tokenizer {

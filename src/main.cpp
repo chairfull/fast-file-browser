@@ -99,6 +99,17 @@ static int g_indexDecodeSize = 256; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
 static QString g_dinoVariant = "b";  // s | b // View toggle: background embedding indexing
 static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
+// True only when the model file on disk is the selected variant. Marker
+// absent = pre-marker download, which was always DINO-B + CLIP-S2. Without
+// this, switching variant in Indexing Properties immediately indexes with
+// the old model file and tags its vectors as the new variant.
+static bool downloadedVariantMatches(bool dino) {
+    QFile marker(Embed::modelsDir() + (dino ? "/dino-variant.txt" : "/clip-variant.txt"));
+    QString have = marker.open(QIODevice::ReadOnly)
+        ? QString::fromUtf8(marker.readAll()).trimmed()
+        : (dino ? "b" : "s2");
+    return have == (dino ? g_dinoVariant : g_clipVariant);
+}
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Other };
 static Kind kindOf(const QString &name, bool isDir) {
@@ -163,7 +174,14 @@ struct PreviewPack {
             PackRecord r; r.offset = f.pos(); r.len = imgLen; r.mtime = mtime;
             r.size = size; r.file = path;
             if (typed) {
+                // Records written before per-variant prefixes: dino2: was
+                // DINOv2-B, clip2: was MobileCLIP2-S2. Alias them so folders
+                // indexed then don't re-index from scratch (heat) now.
+                QString alias = prefix == "dino-b:" ? "dino2:"
+                              : prefix == "clip-s2:" ? "clip2:" : QString();
                 if (key.startsWith(prefix)) index.insert(key.mid(prefix.size()), r);
+                else if (!alias.isEmpty() && key.startsWith(alias))
+                    index.insert(key.mid(alias.size()), r);
             } else {
                 index.insert(key, r);
             }
@@ -2150,16 +2168,16 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
         for (auto &e : m_baseEntries) {
             if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-            if (e.dinoEmb.isEmpty())
-                e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
-            if (e.clipEmb.isEmpty())
-                e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
+            e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
+            e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
             if (e.ocrText.isEmpty())
                 e.ocrText = QString::fromUtf8(ocrPack.readRaw(e.name, e.mtime, e.size));
             ++m_embTotal;
             bool needDino = g_indexingEnabled && e.dinoEmb.isEmpty() &&
+                            downloadedVariantMatches(true) &&
                             Embed::modelAvailable(Embed::Model::Dino);
             bool needClip = g_indexingEnabled && e.clipEmb.isEmpty() &&
+                            downloadedVariantMatches(false) &&
                             Embed::modelAvailable(Embed::Model::Clip);
             bool needOcr = g_indexingEnabled && e.ocrText.isEmpty() &&
                            e.kind == Kind::Image && tesseractAvailable();
@@ -3212,8 +3230,10 @@ public:
                     if (kind != Kind::Image && kind != Kind::Video) continue;
                     qint64 mt = fi.lastModified().toSecsSinceEpoch();
                     bool needDino = !dinoPack.has(fi.fileName(), mt, fi.size()) &&
+                                    downloadedVariantMatches(true) &&
                                     Embed::modelAvailable(Embed::Model::Dino);
                     bool needClip = !clipPack.has(fi.fileName(), mt, fi.size()) &&
+                                    downloadedVariantMatches(false) &&
                                     Embed::modelAvailable(Embed::Model::Clip);
                     bool needOcr = kind == Kind::Image &&
                                    !ocrPack.has(fi.fileName(), mt, fi.size()) &&
@@ -4325,7 +4345,8 @@ private:
                 "curl -sL -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1 && "
-                "echo " + g_clipVariant + " > clip-variant.txt";
+                "echo " + g_clipVariant + " > clip-variant.txt && " +
+                "echo " + g_dinoVariant + " > dino-variant.txt";
             auto *proc = new QProcess(this);
             auto *poll = new QTimer(this);
             connect(poll, &QTimer::timeout, this, [this, dir] {
@@ -4338,6 +4359,7 @@ private:
             poll->start(1000);
             connect(proc, &QProcess::finished, this, [this, proc, poll](int code) {
                 poll->stop(); poll->deleteLater();
+                if (code == 0) Embed::resetSessions(); // files replaced under us
                 m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
                 statusBar()->showMessage(code == 0
                     ? "Embedding models ready — reopen folder to index"
