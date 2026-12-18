@@ -112,6 +112,15 @@ bool g_blurAdult = false;
 bool g_colorPopupOpen = false;
 std::atomic<long long> g_indexMsTotal{0};
 std::atomic<long long> g_indexCount{0};
+// Per-folder indexing opt-out (tab right-click). Default: index.
+static bool folderIndexingAllowed(const QString &dir) {
+    return QSettings("photon", "photon")
+        .value("noIndex/" + QString::number(qHash(dir)), false).toBool() == false;
+}
+static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
+    QSettings("photon", "photon")
+        .setValue("noIndex/" + QString::number(qHash(dir)), !allowed);
+}
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
     static QVector<float> nsfw, safe;
@@ -2777,13 +2786,14 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             if (e.ocrText.isEmpty())
                 e.ocrText = QString::fromUtf8(ocrPack.readRaw(e.name, e.mtime, e.size));
             ++m_embTotal;
-            bool needDino = g_indexingEnabled && e.dinoEmb.isEmpty() &&
+            bool folderAllowed = folderIndexingAllowed(m_dir);
+            bool needDino = g_indexingEnabled && folderAllowed && e.dinoEmb.isEmpty() &&
                             downloadedVariantMatches(true) &&
                             Embed::modelAvailable(Embed::Model::Dino);
-            bool needClip = g_indexingEnabled && e.clipEmb.isEmpty() &&
+            bool needClip = g_indexingEnabled && folderAllowed && e.clipEmb.isEmpty() &&
                             downloadedVariantMatches(false) &&
                             Embed::modelAvailable(Embed::Model::Clip);
-            bool needOcr = g_indexingEnabled && e.ocrText.isEmpty() &&
+            bool needOcr = g_indexingEnabled && folderAllowed && e.ocrText.isEmpty() &&
                            e.kind == Kind::Image && tesseractAvailable();
             if (!needDino && !needClip && !needOcr) { ++m_embDone; continue; }
             QString path = e.path, name = e.name;
@@ -4048,6 +4058,7 @@ public:
             QVector<QString> stack{root};
             while (!stack.isEmpty()) {
                 QString dir = stack.takeLast();
+                if (!folderIndexingAllowed(dir)) { ++skipped; continue; }
                 ++folders;
                 PreviewPack dinoPack, clipPack, ocrPack, thumbPack;
                 dinoPack.load(dir, ".embeddings-dino.pack");
@@ -5175,6 +5186,13 @@ public:
                 connect(a, &QAction::toggled, this, [v, c](bool on) { v->setCategory(c, on); });
             }
             menu.addSeparator();
+            QAction *idxAct = menu.addAction("🧠 Index this folder");
+            idxAct->setCheckable(true);
+            idxAct->setChecked(folderIndexingAllowed(v->dir()));
+            connect(idxAct, &QAction::toggled, this, [v](bool on) {
+                setFolderIndexingAllowed(v->dir(), on);
+                if (on) v->queueEmbeddings(); else v->stopIndexing();
+            });
             menu.addAction(tw == m_tabs ? "Split: move tab to right pane"
                                          : "Move tab to left pane",
                            this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
