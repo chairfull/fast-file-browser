@@ -3261,6 +3261,12 @@ protected:
         else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
     }
     void refreshHoverAtCursor() {
+        if (QApplication::keyboardModifiers() &
+            (Qt::ShiftModifier | Qt::ControlModifier)) {
+            m_hoverTimer.stop();
+            m_preview->closePreview();
+            return;
+        }
         if (anyDragging()) return;
         if (m_stepClock.isValid() && m_stepClock.elapsed() < 400) return; // arrow-stepping
         QPoint pos = mapFromGlobal(QCursor::pos());
