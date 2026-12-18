@@ -4617,6 +4617,17 @@ public:
         m_selBox->hide();
         m_imageLabel = new QLabel(this);
         m_imageLabel->setAlignment(Qt::AlignCenter);
+        {   // static checkerboard; image pans/zooms over it
+            QPixmap chk(24, 24);
+            QPainter cp(&chk);
+            cp.fillRect(0, 0, 24, 24, QColor(210, 210, 210, 90));
+            cp.fillRect(0, 0, 12, 12, QColor(150, 150, 150, 90));
+            cp.fillRect(12, 12, 12, 12, QColor(150, 150, 150, 90));
+            QPalette pal = m_imageLabel->palette();
+            pal.setBrush(QPalette::Window, QBrush(chk));
+            m_imageLabel->setPalette(pal);
+            m_imageLabel->setAutoFillBackground(true);
+        }
         m_imageLabel->setMouseTracking(true);
         m_stack->addWidget(m_imageLabel);
         // text page
