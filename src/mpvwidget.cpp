@@ -18,7 +18,7 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
                           qEnvironmentVariable("PHOTON_HWDEC", "vaapi-copy").toUtf8().constData());
     // Only codecs the R9-era UVD actually decodes; VP9/AV1 go straight to
     // software instead of failing VAAPI setup first.
-    mpv_set_option_string(m_mpv, "hwdec-codecs", "h264,hevc,mpeg2video,vc1");
+    mpv_set_option_string(m_mpv, "hwdec-codecs", "h264,mpeg2video,vc1");
     mpv_set_option_string(m_mpv, "aid", "no"); // audio-less hover: exact seeks
     mpv_set_option_string(m_mpv, "mute", "yes");
     mpv_set_option_string(m_mpv, "loop-file", "inf");
