@@ -4769,6 +4769,22 @@ public:
         m_mpv->setTransform(m_flipH, m_flipV, m_rot / 90, m_invert);
     }
     bool eventFilter(QObject *o, QEvent *e) override {
+        if (o == m_mpv && e->type() == QEvent::MouseButtonPress) {
+            m_lastDrag = static_cast<QMouseEvent *>(e)->pos();
+            m_dragging = true;
+            return true;
+        }
+        if (o == m_mpv && e->type() == QEvent::MouseMove && m_dragging) {
+            QPoint pos = static_cast<QMouseEvent *>(e)->pos();
+            m_pan += pos - m_lastDrag;
+            m_lastDrag = pos;
+            m_mpv->setZoomPan(m_zoom, m_pan);
+            return true;
+        }
+        if (o == m_mpv && e->type() == QEvent::MouseButtonRelease) {
+            m_dragging = false;
+            return true;
+        }
         if (o == m_mpv && e->type() == QEvent::Wheel) {
             auto *we = static_cast<QWheelEvent *>(e);
             m_zoom = qBound(0.1, m_zoom * (we->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
@@ -4900,6 +4916,8 @@ private:
     QLabel *m_zoomLabel = nullptr;
     int m_rot = 0; bool m_flipH = false, m_flipV = false, m_invert = false;
     QPixmap m_backdrop;
+    QPoint m_lastDrag;
+    bool m_dragging = false;
     QStackedWidget *m_stack;
     QTextEdit *m_text;
     QScrollArea *m_pdfScroll;

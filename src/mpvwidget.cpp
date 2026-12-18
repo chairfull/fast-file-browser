@@ -87,7 +87,7 @@ void MpvWidget::renderFrame() {
 
 void MpvWidget::paintEvent(QPaintEvent *) {
     QPainter p(this);
-    p.fillRect(rect(), QColor(12, 12, 16));
+    // transparent: backdrop shows through
     if (m_frame.isNull()) return;
     QImage img = m_frame;
     if (m_invert) { img = img.copy(); img.invertPixels(); }
