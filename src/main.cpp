@@ -815,7 +815,18 @@ public:
         lay->setSpacing(0);
         m_image = new QLabel(this);
         m_image->setAlignment(Qt::AlignCenter);
-        m_image->setStyleSheet("background:#141418;");
+        {   // checkerboard so transparency reads as transparency
+            QPixmap chk(20, 20);
+            QPainter cp(&chk);
+            cp.fillRect(0, 0, 20, 20, QColor(235, 235, 235));
+            cp.fillRect(0, 0, 10, 10, QColor(175, 175, 175));
+            cp.fillRect(10, 10, 10, 10, QColor(175, 175, 175));
+            QByteArray png; QBuffer buf(&png); buf.open(QIODevice::WriteOnly);
+            chk.save(&buf, "PNG");
+            m_image->setStyleSheet(QString(
+                "background-image:url(data:image/png;base64,%1);"
+                "background-repeat:repeat;").arg(QString::fromLatin1(png.toBase64())));
+        }
         m_mpv = new MpvWidget(this);
         m_bar = new ProgressBar(this);
         lay->addWidget(m_image);
@@ -4492,6 +4503,10 @@ public:
         m_stack = new QStackedWidget(this);
         m_stack->setStyleSheet("background: transparent;");
         lay->addWidget(m_stack, 1);
+        m_zoomLabel = new QLabel(this);
+        m_zoomLabel->setStyleSheet("color:white;background:rgba(0,0,0,140);"
+                                    "border-radius:6px;padding:2px 8px;");
+        m_zoomLabel->hide();
         m_hint = new QLabel(this);
         m_hint->setStyleSheet("color: #aaa;");
         lay->addWidget(m_hint);
@@ -4559,8 +4574,12 @@ public:
     void openFocus(const Entry &e) {
         if (parentWidget()) {
             QPixmap shot = parentWidget()->grab();
-            m_backdrop = shot.scaled(qMax(1, width() / 24), qMax(1, height() / 24),
-                                     Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            QPixmap step1 = shot.scaled(qMax(1, shot.width() / 8),
+                                        qMax(1, shot.height() / 8),
+                                        Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            m_backdrop = step1.scaled(qMax(1, step1.width() / 4),
+                                      qMax(1, step1.height() / 4),
+                                      Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         }
         m_path = e.path;
         m_title->setText(e.name);
@@ -4631,6 +4650,10 @@ signals:
 protected:
     void keyPressEvent(QKeyEvent *e) override {
         if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Escape) closeFocus();
+        else if (e->key() == Qt::Key_Q) { m_flipH = !m_flipH; renderImage(); }
+        else if (e->key() == Qt::Key_W) { m_flipV = !m_flipV; renderImage(); }
+        else if (e->key() == Qt::Key_E) { m_rot = (m_rot + 90) % 360; renderImage(); }
+        else if (e->key() == Qt::Key_I) { m_invert = !m_invert; renderImage(); }
         else QWidget::keyPressEvent(e);
     }
     void wheelEvent(QWheelEvent *e) override {
@@ -4699,8 +4722,17 @@ private:
         QSize fit = m_img.size().scaled(avail, Qt::KeepAspectRatio);
         QSize shown(int(fit.width() * m_zoom), int(fit.height() * m_zoom));
         m_shownSize = shown;
-        QPixmap pm = QPixmap::fromImage(m_img).scaled(shown, Qt::IgnoreAspectRatio,
+        QImage img = m_img;
+        if (m_flipH || m_flipV) img = img.mirrored(m_flipH, m_flipV);
+        if (m_rot) img = img.transformed(QTransform().rotate(m_rot));
+        if (m_invert) img.invertPixels();
+        QPixmap pm = QPixmap::fromImage(img).scaled(shown, Qt::IgnoreAspectRatio,
                                                       Qt::SmoothTransformation);
+        m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
+        m_zoomLabel->adjustSize();
+        m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
+        m_zoomLabel->show();
+        m_zoomLabel->raise();
         QPixmap canvas(avail);
         canvas.fill(Qt::transparent);
         QPainter p(&canvas);
@@ -4712,6 +4744,8 @@ private:
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
     QWidget *m_selBox = nullptr;
+    QLabel *m_zoomLabel = nullptr;
+    int m_rot = 0; bool m_flipH = false, m_flipV = false, m_invert = false;
     QPixmap m_backdrop;
     QStackedWidget *m_stack;
     QTextEdit *m_text;
@@ -4886,7 +4920,7 @@ public:
             addTab(startDir);
         // Views load before they're visible, so boot indexing never kicked
         // off. Start it once the window is up.
-        Embed::warmup(); // model sessions load in background, UI stays live
+        if (g_indexingEnabled) Embed::warmup();
         QTimer::singleShot(600, this, [this] {
             if (view()) view()->queueEmbeddings();
         });
