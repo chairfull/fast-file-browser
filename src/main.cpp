@@ -3879,7 +3879,8 @@ public:
         vsplit->setStretchFactor(0, 1);
         m_places = new PlacesPanel(this);
         connect(m_places, &PlacesPanel::navigateTo, this, [this](const QString &p) {
-            view()->navigate(p); view()->setFocus();
+            if (m_tabs->count() == 0 && m_tabs2->count() == 0) addTab(p, m_tabs);
+            else { view()->navigate(p); view()->setFocus(); }
         });
         connect(m_places, &PlacesPanel::openInNewTab, this, [this](const QString &p) { addTab(p); });
         auto *hsplit = new QSplitter(Qt::Horizontal, this);
@@ -4187,6 +4188,7 @@ private:
                 dirs << v->dir();
         }
         setWindowTitle(dirs.isEmpty() ? "Photon" : dirs.join(", ") + " — Photon");
+        if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
         m_pathEdit->setText(path);
         if (m_places) m_places->highlight(path);
         while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
