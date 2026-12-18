@@ -108,6 +108,18 @@ static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_indexingEnabled = true;
+bool g_blurAdult = false;
+static float adultScoreEmb(const QVector<float> &emb) {
+    if (emb.isEmpty()) return 0;
+    static QVector<float> nsfw, safe;
+    if (nsfw.isEmpty()) {
+        nsfw = Embed::textEnsemble("nude person");
+        safe = Embed::textEnsemble("fully clothed person in public");
+    }
+    if (nsfw.isEmpty() || safe.isEmpty()) return 0;
+    return Embed::cosine(emb, nsfw) - Embed::cosine(emb, safe);
+}
+
 static int g_indexPauseMs = 250; // default cooldown, PC runs hot      // cooldown between indexed files
 static int g_indexDecodeSize = 256; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
@@ -2982,7 +2994,12 @@ protected:
                                            dark ? QColor(170, 170, 170) : QColor(235, 235, 235));
                             }
                     }
-                    p.drawPixmap(tr, e.thumb);
+                    if (g_blurAdult && adultScoreEmb(e.clipEmb) > 0.04f) {
+                        QPixmap tiny = e.thumb.scaled(12, 9, Qt::IgnoreAspectRatio,
+                                                      Qt::SmoothTransformation);
+                        p.setRenderHint(QPainter::SmoothPixmapTransform);
+                        p.drawPixmap(box2, tiny);
+                    } else p.drawPixmap(tr, e.thumb);
                     p.restore();
                     if (e.kind == Kind::Video) {
                         p.setBrush(QColor(0, 0, 0, 120)); p.setPen(Qt::NoPen);
@@ -5376,6 +5393,14 @@ private:
                 : "Sidecar previews OFF: previews regenerate, nothing written");
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
+        QAction *blurAct = viewMenu->addAction("Blur Adult (CLIP guess)");
+        blurAct->setCheckable(true);
+        blurAct->setChecked(g_blurAdult);
+        connect(blurAct, &QAction::toggled, this, [this](bool on) {
+            g_blurAdult = on;
+            QSettings("photon", "photon").setValue("blurAdult", on);
+            forEachView([](FileView *fv) { fv->update(); });
+        });
         QAction *hwAct = viewMenu->addAction("Hardware Video Decode");
         hwAct->setCheckable(true);
         hwAct->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
