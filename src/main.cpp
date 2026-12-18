@@ -4337,6 +4337,11 @@ public:
         add("Videos", SP::writableLocation(SP::MoviesLocation), "▶");
         add("Trash", QDir::homePath() + "/.local/share/Trash/files", "♻");
         add("Root", "/", "⬢");
+        {   // pinboard is a virtual folder
+            auto *it = new QListWidgetItem("📌  Pinboard", this);
+            it->setData(Qt::UserRole, "photon://pinboard");
+            it->setToolTip("Pinned files (Ctrl+B)");
+        }
 
         // KDE/Dolphin bookmarks, shared with the rest of Plasma.
         QVector<QPair<QString, QString>> bookmarks;
