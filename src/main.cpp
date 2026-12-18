@@ -5357,6 +5357,14 @@ private:
                 : "Sidecar previews OFF: previews regenerate, nothing written");
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
+        QAction *hwAct = viewMenu->addAction("Hardware Video Decode");
+        hwAct->setCheckable(true);
+        hwAct->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
+        hwAct->setToolTip("VAAPI decode. Off by default: R9 driver rejects "
+                          "command streams on some videos and aborts.");
+        connect(hwAct, &QAction::toggled, this, [](bool on) {
+            QSettings("photon", "photon").setValue("hwdec", on);
+        });
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
         fillAct->setCheckable(true);

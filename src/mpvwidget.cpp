@@ -16,7 +16,9 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // vaapi-copy: hardware decode on AMD/Intel, frames in system memory.
     // Direct VAAPI->GL interop on old AMD (R9/UVD) is a black-frame source.
     mpv_set_option_string(m_mpv, "hwdec",
-                          qEnvironmentVariable("PHOTON_HWDEC", "vaapi-copy").toUtf8().constData());
+                          qEnvironmentVariable("PHOTON_HWDEC",
+            QSettings("photon", "photon").value("hwdec", false).toBool()
+                ? QString("vaapi-copy") : QString("no")).toUtf8().constData());
     // Only codecs the R9-era UVD actually decodes; VP9/AV1 go straight to
     // software instead of failing VAAPI setup first.
     mpv_set_option_string(m_mpv, "hwdec-codecs", "h264,mpeg2video,vc1");
@@ -165,7 +167,9 @@ void MpvWidget::playFile(const QString &path) {
                 oversize = wh[0].toInt() > 2048 || wh[1].toInt() > 1152;
         }
         mpv_set_property_string(m_mpv, "hwdec", oversize ? "no" :
-            qEnvironmentVariable("PHOTON_HWDEC", "vaapi-copy").toUtf8().constData());
+            qEnvironmentVariable("PHOTON_HWDEC",
+            QSettings("photon", "photon").value("hwdec", false).toBool()
+                ? QString("vaapi-copy") : QString("no")).toUtf8().constData());
         if (oversize) m_hwFallbackTried = true;
     }
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
