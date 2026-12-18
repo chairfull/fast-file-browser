@@ -110,6 +110,8 @@ static bool g_previewFill = true;   // View toggle: preview as big as fits the w
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
 bool g_colorPopupOpen = false;
+std::atomic<long long> g_indexMsTotal{0};
+std::atomic<long long> g_indexCount{0};
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
     static QVector<float> nsfw, safe;
@@ -2789,6 +2791,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             Kind kind = e.kind;
             m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr] {
                 if (gen != m_embGen) return;
+                QElapsedTimer indexTimer; indexTimer.start();
                 QImage img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
                                                  : makeVideoPoster(path);
                 QVector<float> dino, clip;
@@ -2799,6 +2802,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                 if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
                 QString ocr = needOcr ? ocrImage(path) : QString();
                 if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
+                g_indexMsTotal += indexTimer.elapsed();
+                ++g_indexCount;
                 QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr] {
                     if (gen != m_embGen) return;
                     if (!dino.isEmpty()) {
@@ -5283,7 +5288,15 @@ public:
             if (total == -2) m_embLabel->setText("🧠 indexing off");
             else if (total < 0) m_embLabel->setText("🧠 no models");
             else if (total == 0) m_embLabel->clear();
-            else m_embLabel->setText(QString("🧠 %1/%2").arg(done).arg(total));
+            else {
+                QString avg;
+                if (g_indexCount > 0) {
+                    double ms = double(g_indexMsTotal) / double(g_indexCount);
+                    avg = ms >= 1000 ? QString(" · %1s/file").arg(ms / 1000, 0, 'f', 1)
+                                     : QString(" · %1ms/file").arg(int(ms));
+                }
+                m_embLabel->setText(QString("🧠 %1/%2%3").arg(done).arg(total).arg(avg));
+            }
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
         connect(v, &FileView::similarityChanged, this,
