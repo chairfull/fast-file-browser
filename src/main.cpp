@@ -2966,7 +2966,18 @@ protected:
                     QSize s = e.thumb.size().scaled(box2.size(), Qt::KeepAspectRatioByExpanding);
                     QRect tr(QPoint(box2.center().x() - s.width() / 2, box2.center().y() - s.height() / 2), s);
                     p.save();
-                    p.setClipRect(box2);
+                    QPainterPath clip;
+                    clip.addRoundedRect(box2, 8, 8);
+                    p.setClipPath(clip);
+                    if (e.thumb.hasAlphaChannel()) {
+                        // checkerboard sells transparency
+                        for (int cy = box2.top(); cy < box2.bottom(); cy += 10)
+                            for (int cx = box2.left(); cx < box2.right(); cx += 10) {
+                                bool dark = ((cx - box2.left()) / 10 + (cy - box2.top()) / 10) % 2;
+                                p.fillRect(cx, cy, 10, 10,
+                                           dark ? QColor(170, 170, 170) : QColor(235, 235, 235));
+                            }
+                    }
                     p.drawPixmap(tr, e.thumb);
                     p.restore();
                     if (e.kind == Kind::Video) {
@@ -2989,10 +3000,26 @@ protected:
                 }
                 // Name + size overlaid on the preview itself (hover shows it clear).
                 QRect strip(r.x(), r.bottom() - 13, r.width(), 14);
+                // Tint from the image's own average tone, darkened.
+                QColor tint(0, 0, 0);
+                if (!e.thumb.isNull()) {
+                    QImage tiny = e.thumb.scaled(8, 8, Qt::IgnoreAspectRatio,
+                                                 Qt::SmoothTransformation).toImage();
+                    long rr = 0, gg = 0, bb = 0;
+                    for (int y = 4; y < 8; ++y)
+                        for (int x = 0; x < 8; ++x) {
+                            QColor c = tiny.pixelColor(x, y);
+                            rr += c.red(); gg += c.green(); bb += c.blue();
+                        }
+                    tint = QColor(int(rr / 32 * 0.35), int(gg / 32 * 0.35), int(bb / 32 * 0.35));
+                }
                 QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
-                grad.setColorAt(0, QColor(0, 0, 0, 0));
-                grad.setColorAt(0.45, QColor(0, 0, 0, 85));
-                grad.setColorAt(1, QColor(0, 0, 0, 120));
+                QColor t0 = tint; t0.setAlpha(0);
+                QColor t1 = tint; t1.setAlpha(110);
+                QColor t2 = tint; t2.setAlpha(160);
+                grad.setColorAt(0, t0);
+                grad.setColorAt(0.45, t1);
+                grad.setColorAt(1, t2);
                 p.fillRect(strip, grad);
                 QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
                 bool sel = m_selection.contains(i);
@@ -4524,6 +4551,7 @@ public:
             renderImage();
         }
         if (parentWidget()) setGeometry(parentWidget()->rect());
+        // (parent is the main window: full coverage incl. Places/toolbar)
         show();
         raise();
         setFocus();
@@ -5002,7 +5030,7 @@ public:
         connect(v, &FileView::focusRequested, this, [this, v](const Entry &e) {
             v->closePreviewIfAny();
             if (!m_focus) {
-                m_focus = new FocusOverlay(centralWidget());
+                m_focus = new FocusOverlay(this); // covers Places too
                 connect(m_focus, &FocusOverlay::regionSearch, this,
                         [this](const QImage &region, const QString &path) {
                             view()->setSimilarityImage(region, path);
