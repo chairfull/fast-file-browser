@@ -245,7 +245,7 @@ static QStringList archiveListing(const QString &path) {
 }
 static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)) {
     // Krita .kra (and cbz/epub) are zips with a built-in preview image.
-    for (const QString &member : {"preview.png", "mergedimage.png", "cover.jpg", "cover.png"}) {
+    for (const char *member : {"preview.png", "mergedimage.png", "cover.jpg", "cover.png"}) {
         QByteArray data = runCapture("unzip", {"-p", path, member}, 8000);
         QImage img = QImage::fromData(data);
         if (!img.isNull())
@@ -2921,14 +2921,13 @@ protected:
         const Entry e = m_entries[m_selected];
         QMenu menu(this);
         menu.addAction("Open", this, [this] { openEntry(m_selected); });
-        if (e.kind == Kind::Image || e.kind == Kind::Video)
-            menu.addAction("📌 Pin to Board", this, [this, e] {
-                pinboardAdd(e.path);
-                emit status("Pinned: " + e.name);
-            });
-            menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
-            if (e.kind == Kind::Image)
-                menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
+        menu.addAction("📌 Pin to Board", this, [this, e] {
+            pinboardAdd(e.path);
+            emit status("Pinned: " + e.name);
+        });
+        menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+        if (e.kind == Kind::Image)
+            menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
         if (m_simActive)
             menu.addAction("Clear Similarity Filter", this, [this] { clearSimilarity(); });
         if (e.isDir) menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
