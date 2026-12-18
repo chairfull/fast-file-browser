@@ -4143,7 +4143,9 @@ public:
             if (p.isEmpty()) { m_simChip->hide(); return; }
             m_simChip->setIcon(QIcon(thumb.scaled(24, 18, Qt::KeepAspectRatio,
                                                   Qt::SmoothTransformation)));
-            m_simChip->setText("Similar: " + QFileInfo(p).fileName() + "  ✕");
+            m_simChip->setText("✕");
+            m_simChip->setToolTip("Similar to " + QFileInfo(p).fileName() +
+                                  " — click to clear");
             m_simChip->show();
         });
         tw->setCurrentIndex(i);
