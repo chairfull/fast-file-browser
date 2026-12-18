@@ -121,6 +121,21 @@ static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
     QSettings("photon", "photon")
         .setValue("noIndex/" + QString::number(qHash(dir)), !allowed);
 }
+static QVector<QVector<float>> g_labelEmbs;
+static void precomputeLabels() {
+    static const char *kLabels[] = {
+        "person", "face", "dog", "cat", "animal", "bird", "car", "vehicle",
+        "building", "house", "city", "street", "beach", "ocean", "forest",
+        "mountain", "sky", "sunset", "food", "drink", "flower", "plant",
+        "tree", "snow", "night", "indoor", "room", "screenshot", "text",
+        "drawing", "cartoon", "landscape", "portrait", "group of people",
+        "water", "fire", "weapon", "boat", "airplane", "train"};
+    (void)QtConcurrent::run([] {
+        QVector<QVector<float>> embs;
+        for (const char *l : kLabels) embs.push_back(Embed::textEnsemble(l));
+        if (!embs.isEmpty() && !embs[0].isEmpty()) g_labelEmbs = embs;
+    });
+}
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
     static QVector<float> nsfw, safe;
@@ -886,12 +901,9 @@ public:
             "tree", "snow", "night", "indoor", "room", "screenshot", "text",
             "drawing", "cartoon", "landscape", "portrait", "group of people",
             "water", "fire", "weapon", "boat", "airplane", "train"};
-        static QVector<QVector<float>> labelEmbs;
-        if (labelEmbs.isEmpty() || labelEmbs[0].isEmpty()) {
-            labelEmbs.clear();
-            for (const char *l : kLabels)
-                labelEmbs.push_back(Embed::textEnsemble(l));
-        }
+        // Precomputed in background at startup; never compute on UI thread.
+        QVector<QVector<float>> labelEmbs = g_labelEmbs;
+        if (labelEmbs.isEmpty() || labelEmbs[0].isEmpty()) return {};
         QVector<QPair<float, QString>> scored;
         for (int i = 0; i < labelEmbs.size(); ++i)
             if (!labelEmbs[i].isEmpty())
@@ -3699,7 +3711,7 @@ protected:
                 qint64 mtime = e.mtime, size = e.size;
                 Kind kind = e.kind;
                 emit status("Re-indexing " + name + " …");
-                QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
+                (void)QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, g_indexDecodeSize)
                         : makeVideoPoster(path);
@@ -5110,7 +5122,7 @@ public:
             addTab(startDir);
         // Views load before they're visible, so boot indexing never kicked
         // off. Start it once the window is up.
-        if (g_indexingEnabled) Embed::warmup();
+        if (g_indexingEnabled) { Embed::warmup(); precomputeLabels(); }
         QTimer::singleShot(600, this, [this] {
             if (view()) view()->queueEmbeddings();
         });
