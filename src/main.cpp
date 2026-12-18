@@ -2808,6 +2808,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         if (!g_indexingEnabled) emit embedProgress(-2, -2);
         else if (!Embed::available()) emit embedProgress(-1, -1);
         else emit embedProgress(m_embDone, m_embTotal);
+        update(); // pink dots reflect freshly loaded cached embeddings
     }
 signals:
     void pathChanged(const QString &path);
@@ -2994,7 +2995,7 @@ protected:
                 }
                 if (!e.dinoEmb.isEmpty() || !e.clipEmb.isEmpty()) {
                     bool both = !e.dinoEmb.isEmpty() && !e.clipEmb.isEmpty();
-                    p.setPen(QPen(QColor(0, 0, 0, 140), 1));
+                    p.setPen(Qt::NoPen);
                     p.setBrush(both ? QColor(255, 80, 180) : QColor(255, 80, 180, 110));
                     p.drawEllipse(QPoint(r.right() - 9, r.top() + 9), 5, 5);
                 }
@@ -4447,16 +4448,21 @@ public:
         setAttribute(Qt::WA_StyledBackground);
         setStyleSheet("background: rgba(10,10,14,215);");
         auto *lay = new QVBoxLayout(this);
-        lay->setContentsMargins(40, 30, 40, 30);
+        lay->setContentsMargins(12, 8, 12, 8);
         m_title = new QLabel(this);
         m_title->setStyleSheet("color: white; font-size: 15px;");
         lay->addWidget(m_title);
         m_stack = new QStackedWidget(this);
+        m_stack->setStyleSheet("background: transparent;");
         lay->addWidget(m_stack, 1);
         m_hint = new QLabel(this);
         m_hint->setStyleSheet("color: #aaa;");
         lay->addWidget(m_hint);
         // image page
+        m_selBox = new QWidget(this);
+        m_selBox->setStyleSheet("background: rgba(80,200,255,40);"
+                                "border: 2px solid rgb(80,200,255);");
+        m_selBox->hide();
         m_imageLabel = new QLabel(this);
         m_imageLabel->setAlignment(Qt::AlignCenter);
         m_imageLabel->setMouseTracking(true);
@@ -4551,6 +4557,7 @@ public:
             renderImage();
         }
         if (parentWidget()) setGeometry(parentWidget()->rect());
+        QTimer::singleShot(0, this, [this] { renderImage(); }); // layout settled
         // (parent is the main window: full coverage incl. Places/toolbar)
         show();
         raise();
@@ -4584,13 +4591,20 @@ protected:
     }
     void mouseMoveEvent(QMouseEvent *e) override {
         if (!(e->buttons() & Qt::LeftButton)) return;
-        if (m_selecting) { m_selCur = e->pos(); update(); return; }
+        if (m_selecting) {
+            m_selCur = e->pos();
+            m_selBox->setGeometry(QRect(m_selStart, m_selCur).normalized());
+            m_selBox->show();
+            m_selBox->raise();
+            return;
+        }
         m_pan = m_panStart + (e->pos() - m_dragStart);
         renderImage();
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
         if (!m_selecting) return;
         m_selecting = false;
+        m_selBox->hide();
         QRect r = QRect(m_selStart, e->pos()).normalized();
         if (r.width() < 10 || r.height() < 10 || m_img.isNull()) { update(); return; }
         // map widget rect -> image coords
@@ -4636,6 +4650,7 @@ private:
         m_imageLabel->setPixmap(canvas);
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
+    QWidget *m_selBox = nullptr;
     QStackedWidget *m_stack;
     QTextEdit *m_text;
     QScrollArea *m_pdfScroll;
