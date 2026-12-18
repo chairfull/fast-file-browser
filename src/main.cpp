@@ -109,6 +109,7 @@ static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
+bool g_colorPopupOpen = false;
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
     static QVector<float> nsfw, safe;
@@ -3294,7 +3295,12 @@ protected:
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
         else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
     }
+    void closePreviewNow() {
+        m_hoverTimer.stop();
+        m_preview->closePreview();
+    }
     void refreshHoverAtCursor() {
+        if (g_colorPopupOpen) { closePreviewNow(); return; }
         if (QApplication::keyboardModifiers() &
             (Qt::ShiftModifier | Qt::ControlModifier)) {
             m_hoverTimer.stop();
@@ -4418,6 +4424,12 @@ private:
 };
 
 class ColorPopup : public QWidget {
+protected:
+    void hideEvent(QHideEvent *e) override {
+        g_colorPopupOpen = false;
+        QWidget::hideEvent(e);
+    }
+public:
     Q_OBJECT
 public:
     explicit ColorPopup(QWidget *p = nullptr)
@@ -4839,6 +4851,8 @@ public:
             m_colorBtn->setChecked(m_colorBucket >= 0);
             QPoint pos = m_colorBtn->mapToGlobal(QPoint(0, -m_colorPopup->sizeHint().height()));
             m_colorPopup->move(pos);
+            g_colorPopupOpen = true;
+            forEachView([](FileView *fv) { fv->closePreviewNow(); });
             m_colorPopup->show();
             m_colorPopup->raise();
         });
