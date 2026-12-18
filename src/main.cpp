@@ -2892,6 +2892,7 @@ protected:
 
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         p.fillRect(rect(), palette().base());
         for (int i = 0; i < m_entries.size(); ++i) {
             QRect r = cellRect(i);
