@@ -859,7 +859,7 @@ public:
         static QVector<QVector<float>> labelEmbs;
         if (labelEmbs.isEmpty())
             for (const char *l : kLabels)
-                labelEmbs.push_back(Embed::text(QString("a photo of ") + l));
+                labelEmbs.push_back(Embed::textEnsemble(l));
         QVector<QPair<float, QString>> scored;
         for (int i = 0; i < labelEmbs.size(); ++i)
             if (!labelEmbs[i].isEmpty())
@@ -867,9 +867,12 @@ public:
         std::sort(scored.begin(), scored.end(),
                   [](const auto &a, const auto &b) { return a.first > b.first; });
         QStringList out;
-        for (int i = 0; i < qMin(3, int(scored.size())); ++i)
+        if (scored.isEmpty() || scored[0].first < 0.16f) return out; // no confident label
+        for (int i = 0; i < qMin(3, int(scored.size())); ++i) {
+            if (scored[i].first < scored[0].first - 0.05f) break;
             out << QString("%1 %2%").arg(scored[i].second)
                        .arg(int(scored[i].first * 100));
+        }
         return out;
     }
     void toggleInfo() {
@@ -4765,6 +4768,11 @@ public:
         qApp->installEventFilter(this);
         if (startDir == QDir::homePath() && !restoreSession())
             addTab(startDir);
+        // Views load before they're visible, so boot indexing never kicked
+        // off. Start it once the window is up.
+        QTimer::singleShot(600, this, [this] {
+            if (view()) view()->queueEmbeddings();
+        });
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
         statusBar()->showMessage("Photon ready");
     }
