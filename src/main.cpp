@@ -247,7 +247,7 @@ static QImage decodeImage(const QString &path, int maxDim) {
     // ffmpeg (already a dependency) decodes all of them.
     QProcess proc;
     QString scale = QString("scale='min(%1,iw)':-2").arg(maxDim);
-    proc.start("ffmpeg", {"-v", "quiet", "-i", path, "-frames:v", "1",
+    proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
                           "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage::fromData(proc.readAllStandardOutput());
@@ -307,6 +307,13 @@ static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)
 }
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
     QProcess p;
+    if (prog == "tesseract") {
+        // Tesseract's OpenMP build grabs 4 cores per image by default,
+        // bypassing the indexing thread cap and heating the whole CPU.
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert("OMP_THREAD_LIMIT", "1");
+        p.setProcessEnvironment(env);
+    }
     p.start(prog, args);
     if (!p.waitForStarted(3000)) return {};
     if (!p.waitForFinished(timeoutMs)) {
@@ -324,7 +331,7 @@ static QImage makeVideoPoster(const QString &path) {
     dur = probe.trimmed().toDouble();
     double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
     for (double t : {at, 1.0, 0.0}) {
-        QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-ss",QString::number(t,'f',2),
+        QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-threads","1","-ss",QString::number(t,'f',2),
             "-i",path,"-frames:v","1","-vf","scale=168:-2","-f","image2pipe","-vcodec","mjpeg","-"});
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;
@@ -349,7 +356,7 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     QProcess proc;
     QString filter = QString("aformat=channel_layouts=mono,showwavespic=s=%1x%2:colors=0x7fd4ff")
                          .arg(size.width()).arg(size.height());
-    proc.start("ffmpeg", {"-v", "quiet", "-t", "30", "-i", path,
+    proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-t", "30", "-i", path,
                           "-filter_complex", filter, "-frames:v", "1",
                           "-f", "image2pipe", "-vcodec", "png", "-"});
     if (!proc.waitForFinished(8000)) { proc.kill(); return {}; }
