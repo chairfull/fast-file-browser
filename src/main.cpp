@@ -817,17 +817,6 @@ public:
         lay->setSpacing(0);
         m_image = new QLabel(this);
         m_image->setAlignment(Qt::AlignCenter);
-        {   // checkerboard so transparency reads as transparency
-            QPixmap chk(20, 20);
-            QPainter cp(&chk);
-            cp.fillRect(0, 0, 20, 20, QColor(235, 235, 235, 150));
-            cp.fillRect(0, 0, 10, 10, QColor(175, 175, 175, 120));
-            cp.fillRect(10, 10, 10, 10, QColor(175, 175, 175, 120));
-            QPalette pal = m_image->palette();
-            pal.setBrush(QPalette::Window, QBrush(chk));
-            m_image->setPalette(pal);
-            m_image->setAutoFillBackground(true);
-        }
         m_mpv = new MpvWidget(this);
         m_bar = new ProgressBar(this);
         lay->addWidget(m_image);
