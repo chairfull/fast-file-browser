@@ -65,6 +65,8 @@
 #include <cmath>
 #include <QCryptographicHash>
 #include <QScrollArea>
+#include <QStackedWidget>
+#include <QTextEdit>
 #include <QComboBox>
 #include <QPushButton>
 #include <QGridLayout>
@@ -254,14 +256,15 @@ static QImage decodeImage(const QString &path, int maxDim) {
 }
 static QImage makeImageThumb(const QString &path) { return decodeImage(path, 168); }
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs);
-static QImage makePdfThumb(const QString &path, int width = 168) {
+static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     // First page via pdftoppm (poppler-utils, usually present with KDE).
     int dpi = qMax(10, width * 72 / 612);
     QTemporaryDir tmp;
     if (!tmp.isValid()) return {};
     QString prefix = tmp.path() + "/page";
     QProcess proc;
-    proc.start("pdftoppm", {"-png", "-f", "1", "-l", "1", "-r", QString::number(dpi),
+    proc.start("pdftoppm", {"-png", "-f", QString::number(page), "-l",
+                            QString::number(page), "-r", QString::number(dpi),
                             "-singlefile", path, prefix});
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage(prefix + ".png");
@@ -2248,6 +2251,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
 signals:
     void pathChanged(const QString &path);
     void status(const QString &text);
+    void focusRequested(const Entry &e);
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
     void embedProgress(int done, int total);
@@ -2916,7 +2920,7 @@ protected:
             break;
         case Qt::Key_Backspace: goUp(); break;
         case Qt::Key_Space:
-            if (m_selected >= 0) { m_hover = m_selected; showHover(); }
+            if (m_selected >= 0) emit focusRequested(m_entries[m_selected]);
             break;
         case Qt::Key_F2: renameSelected(); break;
         case Qt::Key_Delete:
@@ -3766,6 +3770,219 @@ private:
     QLabel *m_amountLabel;
 };
 
+// Focus mode (Space): centred object, dark translucent backdrop.
+// Image: wheel zoom, drag pan, Shift+drag region -> similarity search.
+// Text: scroll + select. PDF: scroll pages. Video: controls + speed.
+class FocusOverlay : public QWidget {
+    Q_OBJECT
+public:
+    explicit FocusOverlay(QWidget *p = nullptr) : QWidget(p) {
+        setAttribute(Qt::WA_StyledBackground);
+        setStyleSheet("background: rgba(10,10,14,215);");
+        auto *lay = new QVBoxLayout(this);
+        lay->setContentsMargins(40, 30, 40, 30);
+        m_title = new QLabel(this);
+        m_title->setStyleSheet("color: white; font-size: 15px;");
+        lay->addWidget(m_title);
+        m_stack = new QStackedWidget(this);
+        lay->addWidget(m_stack, 1);
+        m_hint = new QLabel(this);
+        m_hint->setStyleSheet("color: #aaa;");
+        lay->addWidget(m_hint);
+        // image page
+        m_imageLabel = new QLabel(this);
+        m_imageLabel->setAlignment(Qt::AlignCenter);
+        m_imageLabel->setMouseTracking(true);
+        m_stack->addWidget(m_imageLabel);
+        // text page
+        m_text = new QTextEdit(this);
+        m_text->setReadOnly(true);
+        m_text->setStyleSheet("background:#1a1a1e;color:#e8e8e8;font-family:monospace;");
+        m_stack->addWidget(m_text);
+        // pdf page
+        m_pdfScroll = new QScrollArea(this);
+        m_pdfScroll->setWidgetResizable(true);
+        m_pdfInner = new QWidget(this);
+        m_pdfLayout = new QVBoxLayout(m_pdfInner);
+        m_pdfScroll->setWidget(m_pdfInner);
+        m_stack->addWidget(m_pdfScroll);
+        // video page
+        auto *videoPage = new QWidget(this);
+        auto *vlay = new QVBoxLayout(videoPage);
+        m_mpv = new MpvWidget(this);
+        vlay->addWidget(m_mpv, 1);
+        auto *controls = new QHBoxLayout();
+        auto *playBtn = new QPushButton("⏯", this);
+        connect(playBtn, &QPushButton::clicked, this, [this] { m_mpv->togglePause(); });
+        controls->addWidget(playBtn);
+        m_seek = new QSlider(Qt::Horizontal, this);
+        m_seek->setRange(0, 1000);
+        connect(m_seek, &QSlider::sliderMoved, this, [this](int v) {
+            if (m_dur > 0) m_mpv->seekFraction(v / 1000.0);
+        });
+        controls->addWidget(m_seek, 1);
+        auto *speed = new QComboBox(this);
+        speed->addItems({"0.25×", "0.5×", "1×", "1.5×", "2×", "4×"});
+        speed->setCurrentIndex(2);
+        connect(speed, &QComboBox::currentIndexChanged, this, [this](int i) {
+            m_mpv->setSpeed(QVector<double>{0.25, 0.5, 1, 1.5, 2, 4}[i]);
+        });
+        controls->addWidget(speed);
+        auto *areaBtn = new QPushButton("Search area…", this);
+        connect(areaBtn, &QPushButton::clicked, this, [this] {
+            emit cropSearchRequested(m_path);
+            closeFocus();
+        });
+        controls->addWidget(areaBtn);
+        vlay->addLayout(controls);
+        m_stack->addWidget(videoPage);
+        connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
+            m_dur = dur;
+            if (dur > 0 && !m_seek->isSliderDown())
+                m_seek->setValue(int(pos / dur * 1000));
+        });
+        hide();
+    }
+    void openFocus(const Entry &e) {
+        m_path = e.path;
+        m_title->setText(e.name);
+        m_zoom = 1.0;
+        m_pan = QPoint();
+        if (e.kind == Kind::Image) {
+            m_img = decodeImage(e.path, 2400);
+            m_stack->setCurrentIndex(0);
+            m_hint->setText("Wheel zoom · drag pan · Shift+drag region = search similar · Space/Esc close");
+            renderImage();
+        } else if (e.kind == Kind::Text) {
+            QFile f(e.path);
+            m_text->setPlainText(f.open(QIODevice::ReadOnly)
+                                     ? QString::fromUtf8(f.read(512 * 1024)) : "");
+            m_stack->setCurrentIndex(1);
+            m_hint->setText("Scroll · select text · Space/Esc close");
+        } else if (e.kind == Kind::Pdf) {
+            while (auto *item = m_pdfLayout->takeAt(0)) { delete item->widget(); delete item; }
+            for (int page = 1; page <= 30; ++page) {
+                QImage img = makePdfThumb(e.path, 900, page);
+                if (img.isNull()) break;
+                auto *l = new QLabel(this);
+                l->setPixmap(QPixmap::fromImage(img));
+                l->setAlignment(Qt::AlignCenter);
+                m_pdfLayout->addWidget(l);
+            }
+            m_stack->setCurrentIndex(2);
+            m_hint->setText("Scroll pages · Space/Esc close");
+        } else if (e.kind == Kind::Video || e.kind == Kind::Audio) {
+            m_stack->setCurrentIndex(3);
+            m_hint->setText("Space/Esc close");
+            m_mpv->setMuted(!g_soundEnabled);
+            m_mpv->playFile(e.path);
+        } else {
+            m_img = decodeImage(e.path, 1200);
+            if (m_img.isNull()) m_img = makeArchiveThumb(e.path, QSize(800, 600));
+            m_stack->setCurrentIndex(0);
+            m_hint->setText("Space/Esc close");
+            renderImage();
+        }
+        if (parentWidget()) setGeometry(parentWidget()->rect());
+        show();
+        raise();
+        setFocus();
+    }
+    void closeFocus() {
+        m_mpv->stop();
+        hide();
+        emit closed();
+    }
+    bool isOpen() const { return isVisible(); }
+signals:
+    void closed();
+    void cropSearchRequested(const QString &path);
+    void regionSearch(const QImage &region, const QString &path);
+protected:
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Escape) closeFocus();
+        else QWidget::keyPressEvent(e);
+    }
+    void wheelEvent(QWheelEvent *e) override {
+        if (m_stack->currentIndex() != 0) { QWidget::wheelEvent(e); return; }
+        m_zoom = qBound(0.1, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
+        renderImage();
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        m_dragStart = e->pos();
+        m_panStart = m_pan;
+        m_selecting = e->modifiers() & Qt::ShiftModifier;
+        m_selStart = e->pos();
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!(e->buttons() & Qt::LeftButton)) return;
+        if (m_selecting) { m_selCur = e->pos(); update(); return; }
+        m_pan = m_panStart + (e->pos() - m_dragStart);
+        renderImage();
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        if (!m_selecting) return;
+        m_selecting = false;
+        QRect r = QRect(m_selStart, e->pos()).normalized();
+        if (r.width() < 10 || r.height() < 10 || m_img.isNull()) { update(); return; }
+        // map widget rect -> image coords
+        QSize shown = m_shownSize;
+        QPoint origin = m_shownOrigin;
+        double sx = double(m_img.width()) / shown.width();
+        double sy = double(m_img.height()) / shown.height();
+        QRect src(int((r.x() - origin.x()) * sx), int((r.y() - origin.y()) * sy),
+                  int(r.width() * sx), int(r.height() * sy));
+        QImage region = m_img.copy(src.intersected(m_img.rect()));
+        if (!region.isNull()) {
+            emit regionSearch(region, m_path);
+            closeFocus();
+        }
+        update();
+    }
+    void paintEvent(QPaintEvent *e) override {
+        QWidget::paintEvent(e);
+        if (m_selecting) {
+            QPainter p(this);
+            p.setPen(QPen(QColor(80, 200, 255), 2));
+            p.drawRect(QRect(m_selStart, m_selCur).normalized());
+        }
+    }
+    void resizeEvent(QResizeEvent *) override { renderImage(); }
+private:
+    void renderImage() {
+        if (m_img.isNull() || m_stack->currentIndex() != 0) return;
+        QSize avail = m_imageLabel->size();
+        if (avail.isEmpty()) avail = QSize(900, 650);
+        QSize fit = m_img.size().scaled(avail, Qt::KeepAspectRatio);
+        QSize shown(int(fit.width() * m_zoom), int(fit.height() * m_zoom));
+        m_shownSize = shown;
+        QPixmap pm = QPixmap::fromImage(m_img).scaled(shown, Qt::IgnoreAspectRatio,
+                                                      Qt::SmoothTransformation);
+        QPixmap canvas(avail);
+        canvas.fill(Qt::transparent);
+        QPainter p(&canvas);
+        QPoint origin((avail.width() - shown.width()) / 2 + m_pan.x(),
+                      (avail.height() - shown.height()) / 2 + m_pan.y());
+        m_shownOrigin = m_imageLabel->mapTo(this, origin);
+        p.drawPixmap(origin, pm);
+        m_imageLabel->setPixmap(canvas);
+    }
+    QLabel *m_title, *m_hint, *m_imageLabel;
+    QStackedWidget *m_stack;
+    QTextEdit *m_text;
+    QScrollArea *m_pdfScroll;
+    QWidget *m_pdfInner;
+    QVBoxLayout *m_pdfLayout;
+    MpvWidget *m_mpv;
+    QSlider *m_seek;
+    double m_dur = 0, m_zoom = 1.0;
+    QImage m_img;
+    QString m_path;
+    QPoint m_pan, m_panStart, m_dragStart, m_selStart, m_selCur, m_shownOrigin;
+    QSize m_shownSize;
+    bool m_selecting = false;
+};
+
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -4137,6 +4354,22 @@ public:
             }
         });
         connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
+        connect(v, &FileView::focusRequested, this, [this, v](const Entry &e) {
+            v->closePreviewIfAny();
+            if (!m_focus) {
+                m_focus = new FocusOverlay(centralWidget());
+                connect(m_focus, &FocusOverlay::regionSearch, this,
+                        [this](const QImage &region, const QString &path) {
+                            view()->setSimilarityImage(region, path);
+                        });
+                connect(m_focus, &FocusOverlay::cropSearchRequested, this,
+                        [this](const QString &path) { view()->searchByCrop(path); });
+                connect(m_focus, &FocusOverlay::closed, this, [this] {
+                    if (view()) view()->setFocus();
+                });
+            }
+            m_focus->openFocus(e);
+        });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
             if (v != view()) return;
             if (total == -2) m_embLabel->setText("🧠 indexing off");
@@ -4512,6 +4745,7 @@ private:
     }
     QTabWidget *m_tabs;
     FileView *m_dummyView = nullptr;
+    FocusOverlay *m_focus = nullptr;
     QTabWidget *m_tabs2 = nullptr;
     QTabWidget *m_activeTabs = nullptr;
     QSplitter *m_paneSplit = nullptr;

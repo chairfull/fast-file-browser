@@ -18,6 +18,7 @@ public:
     void stop();
     void seekRelative(double seconds);
     void seekFraction(double frac); // 0..1
+    void setSpeed(double speed);
     void togglePause();
     void setMuted(bool muted);
     bool muted() const { return m_muted; }

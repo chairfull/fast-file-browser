@@ -207,3 +207,7 @@ void MpvWidget::setMuted(bool muted) {
     mpv_set_property_string(m_mpv, "aid", muted ? "no" : "auto");
     mpv_set_property_string(m_mpv, "mute", muted ? "yes" : "no");
 }
+
+void MpvWidget::setSpeed(double speed) {
+    if (m_mpv) mpv_set_property(m_mpv, "speed", MPV_FORMAT_DOUBLE, &speed);
+}
