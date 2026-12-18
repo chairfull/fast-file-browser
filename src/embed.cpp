@@ -140,8 +140,15 @@ QVector<float> image(const QImage &img, Model m) {
     }
     static const float mean[3] = {0, 0, 0};
     static const float stdv[3] = {1, 1, 1}; // MobileCLIP2: plain [0,1]
-    auto input = preprocess(img, 256, 256, mean, stdv);
-    return runImage(session(g_clipVision, "clip-vision.onnx"), input, 256, 0);
+    // MobileCLIP2-B takes 224px, S0/S2 take 256px (marker from download).
+    static int clipSize = -1;
+    if (clipSize < 0) {
+        QFile marker(modelsDir() + "/clip-variant.txt");
+        clipSize = (marker.open(QIODevice::ReadOnly) &&
+                    QString::fromUtf8(marker.readAll()).trimmed() == "b") ? 224 : 256;
+    }
+    auto input = preprocess(img, clipSize, clipSize, mean, stdv);
+    return runImage(session(g_clipVision, "clip-vision.onnx"), input, clipSize, 0);
 }
 // ---- CLIP byte-level BPE tokenizer (vocab/merges from tokenizer.json)
 struct Tokenizer {

@@ -30,6 +30,10 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QThreadPool>
+#include <QThread>
+#include <QSpinBox>
+#include <QComboBox>
+#include <QFormLayout>
 #include <QRunnable>
 #include <QTimer>
 #include <QElapsedTimer>
@@ -89,7 +93,11 @@ static bool isPackFile(const QString &name) {
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
-static bool g_indexingEnabled = true; // View toggle: background embedding indexing
+static bool g_indexingEnabled = true;
+static int g_indexPauseMs = 0;      // cooldown between indexed files
+static int g_indexDecodeSize = 256; // decode size fed to models
+static QString g_clipVariant = "s2"; // s0 | s2 | b
+static QString g_dinoVariant = "b";  // s | b // View toggle: background embedding indexing
 static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Other };
@@ -131,8 +139,8 @@ struct PreviewPack {
     bool loaded = false;
     QString filePath() const { return dir + "/" + kPackName; }
     static QString prefixFor(const QString &legacyFile) {
-        if (legacyFile.contains("dino")) return "dino2:"; // DINOv2-B
-        if (legacyFile.contains("clip")) return "clip2:"; // MobileCLIP2-S2
+        if (legacyFile.contains("dino")) return "dino-" + g_dinoVariant + ":";
+        if (legacyFile.contains("clip")) return "clip-" + g_clipVariant + ":";
         if (legacyFile.contains("ocr")) return "ocr:";
         return "thumb:";
     }
@@ -171,7 +179,7 @@ struct PreviewPack {
     // and OCR are model-independent and still fall back.
     void load(const QString &d, const QString &file = ".previews.pack") {
         dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
-        bool legacyEmbeddings = prefix == "dino2:" || prefix == "clip2:";
+        bool legacyEmbeddings = prefix.startsWith("dino-") || prefix.startsWith("clip-");
         if (file != kPackName && !legacyEmbeddings)
             loadFile(dir + "/" + file, false);
         loadFile(filePath(), true); // unified wins over legacy
@@ -2157,13 +2165,14 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             Kind kind = e.kind;
             m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr] {
                 if (gen != m_embGen) return;
-                QImage img = kind == Kind::Image ? decodeImage(path, 256)
+                QImage img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
                                                  : makeVideoPoster(path);
                 QVector<float> dino, clip;
                 if (!img.isNull()) {
                     if (needDino) dino = Embed::image(img, Embed::Model::Dino);
                     if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                 }
+                if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
                 QString ocr = needOcr ? ocrImage(path) : QString();
                 if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
                 QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr] {
@@ -3207,7 +3216,7 @@ public:
                                    tesseractAvailable();
                     if (!needDino && !needClip && !needOcr) { ++skipped; continue; }
                     QImage img;
-                    if (kind == Kind::Image) img = decodeImage(fi.filePath(), 256);
+                    if (kind == Kind::Image) img = decodeImage(fi.filePath(), g_indexDecodeSize);
                     else {
                         QImage poster = thumbPack.readThumb(fi.fileName(), mt, fi.size());
                         if (!poster.isNull()) img = poster;
@@ -3232,6 +3241,7 @@ public:
                         ocrPack.append(fi.fileName(), mt, fi.size(), ocr.toUtf8());
                     }
                     ++done;
+                    if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
                 }
             }
             return QString("Tree indexed: %1 folders, %2 files processed, %3 already done")
@@ -3745,6 +3755,10 @@ public:
         g_soundEnabled = settings.value("sound", false).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
+        g_indexPauseMs = settings.value("indexPauseMs", 0).toInt();
+        g_indexDecodeSize = settings.value("indexDecodeSize", 256).toInt();
+        g_clipVariant = settings.value("clipVariant", "s2").toString();
+        g_dinoVariant = settings.value("dinoVariant", "b").toString();
         g_previewInfo = settings.value("previewInfo", false).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
@@ -3919,6 +3933,10 @@ public:
     FileView *view() {
         auto *v = static_cast<FileView *>(m_activeTabs->currentWidget());
         if (!v) v = static_cast<FileView *>(m_tabs->currentWidget());
+        if (!v) { // all tabs closed: dummy keeps callers safe
+            if (!m_dummyView) m_dummyView = new FileView(this);
+            v = m_dummyView;
+        }
         return v;
     }
     template <typename F> void forEachView(F fn) {
@@ -3988,8 +4006,8 @@ public:
             tw->removeTab(i);
             delete w;
             if (tw->count() == 0) {
-                if (tw == m_tabs2) m_tabs2->hide();
-                else addTab(QDir::homePath()); // last tab closes to a fresh Home tab
+                if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
+                syncChrome(); // zero tabs is allowed
             }
         });
         connect(tw, &QTabWidget::currentChanged, this, [this, tw] {
@@ -4196,10 +4214,50 @@ private:
             delete w;
             if (tw->count() == 0) {
                 if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
-                else addTab(QDir::homePath());
+                syncChrome();
             }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        edit->addAction("Indexing Properties…", this, [this] {
+            QDialog dlg(this);
+            dlg.setWindowTitle("Indexing Properties");
+            auto *form = new QFormLayout(&dlg);
+            auto *pause = new QSpinBox(&dlg);
+            pause->setRange(0, 10000);
+            pause->setSuffix(" ms");
+            pause->setValue(g_indexPauseMs);
+            form->addRow("Pause between files (cooldown):", pause);
+            auto *decode = new QComboBox(&dlg);
+            decode->addItems({"256", "384", "512", "768"});
+            decode->setCurrentText(QString::number(g_indexDecodeSize));
+            form->addRow("Image decode size:", decode);
+            auto *clip = new QComboBox(&dlg);
+            clip->addItems({"s0 (fastest)", "s2 (balanced)", "b (best, slow)"});
+            clip->setCurrentIndex(g_clipVariant == "s0" ? 0 : g_clipVariant == "b" ? 2 : 1);
+            form->addRow("Text-search model (MobileCLIP2):", clip);
+            auto *dino = new QComboBox(&dlg);
+            dino->addItems({"s (fast)", "b (best)"});
+            dino->setCurrentIndex(g_dinoVariant == "s" ? 0 : 1);
+            form->addRow("Similarity model (DINOv2):", dino);
+            form->addRow(new QLabel(
+                "Model change needs Edit → Debug → Download Embedding Models,\n"
+                "then folders re-index (old records kept, ignored).", &dlg));
+            auto *ok = new QPushButton("Save", &dlg);
+            form->addRow(ok);
+            connect(ok, &QPushButton::clicked, &dlg, &QDialog::accept);
+            if (dlg.exec() != QDialog::Accepted) return;
+            g_indexPauseMs = pause->value();
+            g_indexDecodeSize = decode->currentText().toInt();
+            g_clipVariant = QStringList{"s0", "s2", "b"}[clip->currentIndex()];
+            g_dinoVariant = dino->currentIndex() == 0 ? "s" : "b";
+            QSettings settings("photon", "photon");
+            settings.setValue("indexPauseMs", g_indexPauseMs);
+            settings.setValue("indexDecodeSize", g_indexDecodeSize);
+            settings.setValue("clipVariant", g_clipVariant);
+            settings.setValue("dinoVariant", g_dinoVariant);
+            statusBar()->showMessage("Indexing properties saved");
+            if (view()) view()->queueEmbeddings();
+        });
         edit->addAction("Open Pinboard", QKeySequence("Ctrl+B"), this, [this] {
             if (view()) view()->openPinboard();
         });
@@ -4223,14 +4281,20 @@ private:
             QString dir = Embed::modelsDir();
             QDir().mkpath(dir);
             statusBar()->showMessage("Downloading embedding models to " + dir + " …");
+            QString dinoUrl = g_dinoVariant == "s"
+                ? "https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx"
+                : "https://huggingface.co/onnx-community/dinov2-base/resolve/main/onnx/model.onnx";
+            QString clipBase = "https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/" +
+                               g_clipVariant + "/";
             QString script =
                 "cd '" + dir + "' && "
-                "curl -sL -o dino.onnx https://huggingface.co/onnx-community/dinov2-base/resolve/main/onnx/model.onnx && "
-                "curl -sL -o clip-vision.onnx https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/s2/vision_model.onnx && "
-                "curl -sL -o clip-text.onnx https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/s2/text_model.onnx && "
+                "curl -sL -o dino.onnx " + dinoUrl + " && "
+                "curl -sL -o clip-vision.onnx " + clipBase + "vision_model.onnx && "
+                "curl -sL -o clip-text.onnx " + clipBase + "text_model.onnx && "
                 "curl -sL -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
-                "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1";
+                "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1 && "
+                "echo " + g_clipVariant + " > clip-variant.txt";
             auto *proc = new QProcess(this);
             auto *poll = new QTimer(this);
             connect(poll, &QTimer::timeout, this, [this, dir] {
@@ -4353,6 +4417,7 @@ private:
         });
     }
     QTabWidget *m_tabs;
+    FileView *m_dummyView = nullptr;
     QTabWidget *m_tabs2 = nullptr;
     QTabWidget *m_activeTabs = nullptr;
     QSplitter *m_paneSplit = nullptr;
