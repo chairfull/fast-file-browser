@@ -4556,14 +4556,6 @@ public:
         });
         hide();
     }
-    void paintEvent(QPaintEvent *) override {
-        QPainter p(this);
-        if (!m_backdrop.isNull()) {
-            p.setRenderHint(QPainter::SmoothPixmapTransform);
-            p.drawPixmap(rect(), m_backdrop);
-        }
-        p.fillRect(rect(), QColor(10, 10, 14, 170));
-    }
     void openFocus(const Entry &e) {
         if (parentWidget()) {
             QPixmap shot = parentWidget()->grab();
@@ -4685,6 +4677,12 @@ protected:
         update();
     }
     void paintEvent(QPaintEvent *e) override {
+        QPainter bg(this);
+        if (!m_backdrop.isNull()) {
+            bg.setRenderHint(QPainter::SmoothPixmapTransform);
+            bg.drawPixmap(rect(), m_backdrop);
+        }
+        bg.fillRect(rect(), QColor(10, 10, 14, 170));
         QWidget::paintEvent(e);
         if (m_selecting) {
             QPainter p(this);
