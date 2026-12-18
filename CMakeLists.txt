@@ -11,3 +11,7 @@ target_include_directories(photon PRIVATE ${MPV_INCLUDE_DIRS})
 target_link_libraries(photon PRIVATE Qt6::Widgets Qt6::Concurrent ${MPV_LIBRARIES} ${CMAKE_DL_LIBS})
 target_compile_options(photon PRIVATE -O2 -Wall -Wextra -Wno-unused-parameter)
 install(TARGETS photon RUNTIME DESTINATION bin)
+
+enable_testing()
+add_test(NAME transfer COMMAND photon --test-transfer)
+set_tests_properties(transfer PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

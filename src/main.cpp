@@ -88,6 +88,7 @@
 #include <pty.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -158,6 +159,32 @@ struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64
 static QRecursiveMutex &packWriteMutex() {
     static QRecursiveMutex m; return m;
 }
+// Cross-process serialization: flock on the containing directory, so no
+// leftover lock file appears in the listing and compaction's rename cannot
+// detach the lock from the pack inode.
+struct PackDirLock {
+    int fd = -1;
+    explicit PackDirLock(const QString &dir) {
+        if (dir.isEmpty()) return;
+        QByteArray p = QFile::encodeName(dir);
+        fd = ::open(p.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return;
+        while (::flock(fd, LOCK_EX) != 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            fd = -1;
+            break;
+        }
+    }
+    ~PackDirLock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+    PackDirLock(const PackDirLock &) = delete;
+    PackDirLock &operator=(const PackDirLock &) = delete;
+};
 struct PreviewPack {
     QString dir;
     QString prefix = "thumb:"; // record type inside the unified pack
@@ -221,6 +248,10 @@ struct PreviewPack {
         QFileInfo pf(filePath());
         stamp = pf.exists() ? pf.size() : 0;
     }
+    bool fileChanged() const {
+        QFileInfo pf(filePath());
+        return (pf.exists() ? pf.size() : 0) != stamp;
+    }
     QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
         return QImage::fromData(readRaw(name, mtime, size), "JPEG");
     }
@@ -249,6 +280,7 @@ struct PreviewPack {
         int header = rec.size();
         rec.append(jpeg);
         QMutexLocker lock(&packWriteMutex());
+        PackDirLock dirLock(QFileInfo(filePath()).absolutePath());
         QFile f(filePath());
         if (!f.open(QIODevice::Append)) return;
         qint64 off = f.size();
@@ -262,6 +294,70 @@ struct PreviewPack {
         index.insert(name, PackRecord{off + header, quint32(jpeg.size()), mtime, size, filePath()});
     }
 };
+static QPair<bool, QString> compactPackFile(const QString &path) {
+    QMutexLocker lock(&packWriteMutex());
+    PackDirLock dirLock(QFileInfo(path).absolutePath());
+    QFile in(path);
+    if (!in.open(QIODevice::ReadOnly)) return {false, "No pack to compact"};
+    struct stat st;
+    bool haveMode = ::stat(QFile::encodeName(path).constData(), &st) == 0;
+    QDataStream din(&in);
+    din.setByteOrder(QDataStream::LittleEndian);
+    char magic[10] = {};
+    if (in.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0)
+        return {false, "Pack compact failed — bad header"};
+    struct Rec { qint64 mtime, size; QByteArray payload; };
+    QHash<QString, Rec> latest;
+    QStringList order;
+    while (!in.atEnd()) {
+        quint32 nameLen = 0;
+        din >> nameLen;
+        if (din.status() != QDataStream::Ok || nameLen > 65536) break;
+        QByteArray name = in.read(nameLen);
+        if (name.size() != int(nameLen)) break;
+        qint64 mtime = 0, size = 0; quint32 len = 0;
+        din >> mtime >> size >> len;
+        if (din.status() != QDataStream::Ok || len > 64u * 1024 * 1024) break;
+        QByteArray payload = in.read(len);
+        if (payload.size() != int(len)) break;
+        QString key = QString::fromUtf8(name);
+        if (!latest.contains(key)) order << key;
+        latest[key] = {mtime, size, payload};
+    }
+    in.close();
+    qint64 before = haveMode ? qint64(st.st_size) : QFileInfo(path).size();
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly))
+        return {false, "Pack compaction failed — original kept"};
+    if (out.write("PHOTONPK1\n", 10) != 10) {
+        out.cancelWriting();
+        return {false, "Pack compaction failed — original kept"};
+    }
+    bool ok = true;
+    {
+        QDataStream dout(&out);
+        dout.setByteOrder(QDataStream::LittleEndian);
+        for (const QString &key : order) {
+            const Rec &r = latest[key];
+            QByteArray name = key.toUtf8();
+            dout << quint32(name.size());
+            if (out.write(name) != name.size()) { ok = false; break; }
+            dout << r.mtime << r.size << quint32(r.payload.size());
+            if (out.write(r.payload) != r.payload.size()) { ok = false; break; }
+        }
+    }
+    if (!ok) {
+        out.cancelWriting();
+        return {false, "Pack compaction failed — original kept"};
+    }
+    if (!out.commit()) return {false, "Pack compaction failed — original kept"};
+    if (haveMode)
+        ::chmod(QFile::encodeName(path).constData(), st.st_mode & 07777);
+    return {true, QString("Pack compacted: %1 → %2 (%3 records)")
+                      .arg(humanSize(before))
+                      .arg(humanSize(QFileInfo(path).size()))
+                      .arg(latest.size())};
+}
 
 // ------------------------------------------------------------- thumb worker
 static QImage decodeImage(const QString &path, int maxDim) {
@@ -619,13 +715,15 @@ static QVector<float> embFromBytesFwd(const QByteArray &b) {
     return v;
 }
 static QVector<IndexEntry> buildIndex(const QString &root, bool showHidden = false,
-                                      std::atomic<int> *progress = nullptr) {
+                                      std::atomic<int> *progress = nullptr,
+                                      const std::atomic<bool> *cancel = nullptr) {
     QVector<IndexEntry> out;
     QVector<QString> stack{root};
     QDir rootDir(root);
     QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
     if (showHidden) filters |= QDir::Hidden;
     while (!stack.isEmpty()) {
+        if (cancel && cancel->load()) return {};
         QString dir = stack.takeLast();
         QDir d(dir);
         PreviewPack clipPack, ocrPack;
@@ -633,6 +731,7 @@ static QVector<IndexEntry> buildIndex(const QString &root, bool showHidden = fal
         ocrPack.load(dir, ".ocr.pack");
         const auto infos = d.entryInfoList(filters, QDir::NoSort);
         for (const QFileInfo &fi : infos) {
+            if (cancel && cancel->load()) return {};
             if (isPackFile(fi.fileName())) continue;
             QString rel = rootDir.relativeFilePath(fi.filePath());
             IndexEntry ie{rel, fi.fileName().toLower(), rel.toLower(), fi.isDir(), {}, {}};
@@ -1308,8 +1407,10 @@ static QVector<QVector<UndoOp>> &undoStack() {
 static void makeTreeWritable(const QString &p) {
     QFileInfo fi(p);
     if (fi.isSymLink() || !fi.isDir()) return;
-    QFile::setPermissions(p, fi.permissions() | QFileDevice::ReadOwner |
-                                 QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    QByteArray enc = QFile::encodeName(p);
+    struct stat st;
+    if (::lstat(enc.constData(), &st) == 0)
+        ::chmod(enc.constData(), (st.st_mode & 07777) | S_IRWXU);
     for (const QFileInfo &c : QDir(p).entryInfoList(
              QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
         if (c.isDir() && !c.isSymLink()) makeTreeWritable(c.filePath());
@@ -1324,9 +1425,31 @@ static bool removePath(const QString &p) {
     }
     return QFile::remove(p);
 }
-static bool removePartial(const QString &p) {
+static void collectDirModes(const QString &p, QVector<QPair<QString, mode_t>> &out) {
+    QFileInfo fi(p);
+    if (fi.isSymLink() || !fi.isDir()) return;
+    struct stat st;
+    if (::lstat(QFile::encodeName(p).constData(), &st) == 0)
+        out.push_back({p, st.st_mode & 07777});
+    for (const QFileInfo &c : QDir(p).entryInfoList(
+             QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
+        if (c.isDir() && !c.isSymLink()) collectDirModes(c.filePath(), out);
+}
+static bool removePathWithPerms(const QString &p) {
+    QVector<QPair<QString, mode_t>> modes;
+    collectDirModes(p, modes);
     makeTreeWritable(p);
-    return removePath(p);
+    bool ok = removePath(p);
+    if (!ok) {
+        // Restore deepest dirs first while their parents are still writable.
+        for (int i = modes.size() - 1; i >= 0; --i)
+            if (QFileInfo(modes[i].first).isDir())
+                ::chmod(QFile::encodeName(modes[i].first).constData(), modes[i].second);
+    }
+    return ok;
+}
+static bool removePartial(const QString &p) {
+    return removePathWithPerms(p);
 }
 struct TransferProgress {
     std::atomic<qint64> doneBytes{0};
@@ -1343,14 +1466,15 @@ static QByteArray readSymlinkRaw(const QString &path) {
     }
     return {};
 }
-static void setPathTimes(const QString &path, const QFileInfo &src, bool noFollow) {
-    struct timespec times[2];
-    QDateTime atime = src.lastRead();
-    if (!atime.isValid()) atime = src.lastModified();
-    times[0].tv_sec = atime.toSecsSinceEpoch(); times[0].tv_nsec = 0;
-    times[1].tv_sec = src.lastModified().toSecsSinceEpoch(); times[1].tv_nsec = 0;
-    ::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), times,
+static void setPathTimesFromStat(const QString &dst, const struct stat &st, bool noFollow) {
+    struct timespec times[2] = {st.st_atim, st.st_mtim};
+    ::utimensat(AT_FDCWD, QFile::encodeName(dst).constData(), times,
                 noFollow ? AT_SYMLINK_NOFOLLOW : 0);
+}
+static void setPathTimes(const QString &dst, const QString &src, bool noFollow) {
+    struct stat st;
+    if (::lstat(QFile::encodeName(src).constData(), &st) == 0)
+        setPathTimesFromStat(dst, st, noFollow);
 }
 static int renameNoReplace(const QString &from, const QString &to) {
     const QByteArray f = QFile::encodeName(from), t = QFile::encodeName(to);
@@ -1364,12 +1488,16 @@ static int renameNoReplace(const QString &from, const QString &to) {
 }
 static bool sameFilePath(const QString &a, const QString &b) {
     if (QDir::cleanPath(a) == QDir::cleanPath(b)) return true;
-    QString ca = QFileInfo(a).canonicalFilePath();
-    QString cb = QFileInfo(b).canonicalFilePath();
-    if (!ca.isEmpty() && !cb.isEmpty()) return ca == cb;
-    if (ca.isEmpty()) ca = QDir::cleanPath(QFileInfo(a).absoluteFilePath());
-    if (cb.isEmpty()) cb = QDir::cleanPath(QFileInfo(b).absoluteFilePath());
-    return ca == cb;
+    // Resolve parent directories only: canonicalFilePath() on a symlink
+    // reads the link (updating its atime) and equates link with its target.
+    auto ident = [](const QString &p) {
+        QFileInfo fi(p);
+        QString dir = fi.absolutePath();
+        QString canonDir = QFileInfo(dir).canonicalFilePath();
+        if (canonDir.isEmpty()) canonDir = dir;
+        return QDir::cleanPath(canonDir + "/" + fi.fileName());
+    };
+    return ident(a) == ident(b);
 }
 static bool isSameOrInside(const QString &child, const QString &parent) {
     QString c = QFileInfo(child).canonicalFilePath();
@@ -1390,16 +1518,24 @@ static QString partialPathFor(const QString &destDir, const QString &src) {
         if (!QFile::exists(cand) && !QFileInfo(cand).isSymLink()) return cand;
     }
 }
-using DirMeta = QPair<QString, QFileInfo>;
+struct DirMeta { QString dst, src; };
+struct LinkMeta { QString dst; struct stat st; };
 static bool copyRecursiveSafe(const QString &src, const QString &dst,
-                              TransferProgress *prog, QVector<DirMeta> *dirMeta) {
+                              TransferProgress *prog, QVector<DirMeta> *dirMeta,
+                              const struct stat *knownSrcStat = nullptr,
+                              QVector<LinkMeta> *linkMeta = nullptr) {
     QFileInfo fi(src);
     if (fi.isSymLink()) {
+        // Capture lstat before any path-following lookup bumps symlink atime.
+        struct stat st;
+        if (knownSrcStat) st = *knownSrcStat;
+        else if (::lstat(QFile::encodeName(src).constData(), &st) != 0) return false;
         QByteArray target = readSymlinkRaw(src);
         if (target.isEmpty()) return false;
         if (::symlink(target.constData(), QFile::encodeName(dst).constData()) != 0)
             return false;
-        setPathTimes(dst, fi, true);
+        setPathTimesFromStat(dst, st, true);
+        if (linkMeta) linkMeta->push_back({dst, st});
         if (prog) prog->doneBytes += fi.size();
         return true;
     }
@@ -1408,9 +1544,9 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
         for (const QFileInfo &child : QDir(src).entryInfoList(
                  QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
             if (!copyRecursiveSafe(child.filePath(), QDir(dst).filePath(child.fileName()),
-                                   prog, dirMeta))
+                                   prog, dirMeta, nullptr, linkMeta))
                 return false;
-        if (dirMeta) dirMeta->push_back({dst, fi});
+        if (dirMeta) dirMeta->push_back({dst, src});
         return true;
     }
     struct stat st;
@@ -1418,8 +1554,8 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
     if (S_ISFIFO(st.st_mode)) {
         if (::mkfifo(QFile::encodeName(dst).constData(), st.st_mode & 07777) != 0)
             return false;
-        QFile::setPermissions(dst, fi.permissions());
-        setPathTimes(dst, fi, false);
+        ::chmod(QFile::encodeName(dst).constData(), st.st_mode & 07777);
+        setPathTimes(dst, src, false);
         return true;
     }
     if (!S_ISREG(st.st_mode)) return false;
@@ -1435,15 +1571,20 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
         if (prog) prog->doneBytes += n;
     }
     out.close();
-    QFile::setPermissions(dst, fi.permissions());
-    setPathTimes(dst, fi, false);
+    ::chmod(QFile::encodeName(dst).constData(), st.st_mode & 07777);
+    setPathTimes(dst, src, false);
     return true;
 }
 static void applyDirMeta(const QVector<DirMeta> &meta) {
     for (const DirMeta &m : meta) {
-        QFile::setPermissions(m.first, m.second.permissions());
-        setPathTimes(m.first, m.second, false);
+        struct stat st;
+        if (::lstat(QFile::encodeName(m.src).constData(), &st) == 0)
+            ::chmod(QFile::encodeName(m.dst).constData(), st.st_mode & 07777);
+        setPathTimes(m.dst, m.src, false);
     }
+}
+static void applyLinkMeta(const QVector<LinkMeta> &meta) {
+    for (const LinkMeta &m : meta) setPathTimesFromStat(m.dst, m.st, true);
 }
 static bool verifyTree(const QString &a, const QString &b) {
     struct stat sa, sb;
@@ -1504,7 +1645,7 @@ static CachedData cachedDataFor(const QString &src,
                                 QHash<QString, std::shared_ptr<PreviewPack>> &cache) {
     CachedData out;
     QFileInfo sfi(src);
-    if (sfi.isDir()) return out;
+    if (sfi.isSymLink() || sfi.isDir()) return out;
     for (int i = 0; i < 4; ++i)
         out.payloads[i] = cachedPack(cache, sfi.absolutePath(), kCachePacks[i])
                               ->readRaw(sfi.fileName(),
@@ -1514,7 +1655,7 @@ static CachedData cachedDataFor(const QString &src,
 static void storeCachedData(const QString &dst, const CachedData &data,
                             QHash<QString, std::shared_ptr<PreviewPack>> &cache) {
     QFileInfo dfi(dst);
-    if (!dfi.exists() || dfi.isDir()) return;
+    if (dfi.isSymLink() || !dfi.exists() || dfi.isDir()) return;
     for (int i = 0; i < 4; ++i) {
         if (data.payloads[i].isEmpty()) continue;
         cachedPack(cache, dfi.absolutePath(), kCachePacks[i])
@@ -1530,13 +1671,20 @@ static bool movePathNoOverwrite(const QString &src, const QString &dst,
     const QString destDir = QFileInfo(dst).absolutePath();
     QString partial = partialPathFor(destDir, dst);
     QVector<DirMeta> dirMeta;
-    bool ok = copyRecursiveSafe(src, partial, prog, &dirMeta) && verifyTree(src, partial);
+    QVector<LinkMeta> linkMeta;
+    bool ok = copyRecursiveSafe(src, partial, prog, &dirMeta, nullptr, &linkMeta) &&
+              verifyTree(src, partial);
     if (ok) {
         applyDirMeta(dirMeta);
+        applyLinkMeta(linkMeta);
         ok = renameNoReplace(partial, dst) == 0;
     }
     if (!ok) { removePartial(partial); return false; }
-    return removePath(src);
+    if (!removePathWithPerms(src)) {
+        removePartial(dst);
+        return false;
+    }
+    return true;
 }
 static QPair<int, int> transferPaths(const QStringList &paths, const QString &destDir,
                                      bool copy, QVector<UndoOp> *undo = nullptr,
@@ -1552,6 +1700,8 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         if (prog && prog->cancelled) { ++skipped; continue; }
         QString src = QDir::cleanPath(rawSrc);
         QString dst = QDir(dest).filePath(QFileInfo(src).fileName());
+        struct stat srcLstat{};
+        bool haveSrcLstat = ::lstat(QFile::encodeName(src).constData(), &srcLstat) == 0;
         QFileInfo sfi(src);
         if (!sfi.exists() && !sfi.isSymLink()) { ++skipped; continue; }
         bool intoItself = sfi.isDir() && !sfi.isSymLink() && isSameOrInside(dest, src);
@@ -1578,10 +1728,14 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         } else {
             QString partial = partialPathFor(dest, src);
             QVector<DirMeta> dirMeta;
-            bool copied = copyRecursiveSafe(src, partial, prog, &dirMeta) &&
+            QVector<LinkMeta> linkMeta;
+            bool copied = copyRecursiveSafe(src, partial, prog, &dirMeta,
+                                            haveSrcLstat ? &srcLstat : nullptr,
+                                            &linkMeta) &&
                           verifyTree(src, partial);
             if (copied) {
                 applyDirMeta(dirMeta);
+                applyLinkMeta(linkMeta);
                 copied = renameNoReplace(partial, dst) == 0;
             }
             if (!copied) {
@@ -1590,7 +1744,11 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
             } else if (copy) {
                 ok = true;
             } else {
-                ok = removePath(src);
+                ok = removePathWithPerms(src);
+                if (!ok) {
+                    removePartial(dst);
+                    if (!trashed.isEmpty()) movePathNoOverwrite(trashed, dst);
+                }
             }
         }
         if (ok) {
@@ -1906,6 +2064,8 @@ static float simDistance(const SimDesc &a, const SimDesc &b) {
 // Agent-accessible by design. Entries track path + sha256 + size so moves
 // (Photon updates path; other tools -> hash relink search) survive.
 static QString pinboardDir() {
+    const QString override = qEnvironmentVariable("PHOTON_PINBOARD_DIR");
+    if (!override.isEmpty()) return QDir::cleanPath(override);
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
            "/photon/pinboards";
 }
@@ -2076,6 +2236,7 @@ public:
     }
     ~FileView() override {
         // Don't let pool destructors wait out hundreds of queued jobs.
+        if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen;
         ++m_generation;
         m_embPool.clear();
@@ -2204,10 +2365,8 @@ public:
             for (int i = 0; i < fresh.size(); ++i)
                 if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
                     fresh[i].size != m_entries[i].size) { same = false; break; }
-            if (same) { // watcher fired on our own .previews.pack append: no-op
-                QFileInfo pf(m_pack.filePath());
-                qint64 cur = pf.exists() ? pf.size() : 0;
-                if (cur != m_pack.stamp) m_pack.load(path);
+            if (same) { // watcher fired on our own pack append: no-op
+                if (m_pack.fileChanged()) m_pack.load(path);
                 return;
             }
         }
@@ -2265,11 +2424,14 @@ public:
                 quint64 gen = m_indexGen;
                 QString root = m_dir;
                 bool showHidden = m_showHidden;
+                auto cancel = std::make_shared<std::atomic<bool>>(false);
+                m_indexCancel = cancel;
                 auto *watcher = new QFutureWatcher<QVector<IndexEntry>>(this);
                 connect(watcher, &QFutureWatcher<QVector<IndexEntry>>::finished, this,
                         [this, watcher, gen] {
                             QVector<IndexEntry> result = watcher->result();
                             m_indexBuilding = false;
+                            m_indexCancel.reset();
                             watcher->deleteLater();
                             if (gen != m_indexGen) {
                                 if (!m_pendingQuery.isEmpty()) search(m_pendingQuery);
@@ -2281,8 +2443,8 @@ public:
                             m_pendingQuery.clear();
                             if (!q.isEmpty()) search(q);
                         });
-                watcher->setFuture(QtConcurrent::run([root, showHidden] {
-                    return buildIndex(root, showHidden);
+                watcher->setFuture(QtConcurrent::run([root, showHidden, cancel] {
+                    return buildIndex(root, showHidden, nullptr, cancel.get());
                 }));
             }
             m_pendingQuery = query;
@@ -2338,6 +2500,7 @@ public:
                         .arg(hits.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
     }
     void invalidateIndex() {
+        if (m_indexCancel) m_indexCancel->store(true);
         ++m_indexGen;
         m_index.clear();
         m_indexRoot.clear();
@@ -3393,7 +3556,7 @@ protected:
                 QString("Permanently delete %1 item(s)?").arg(paths.size()))
                 != QMessageBox::Yes) return;
         int done = 0;
-        for (const QString &p : paths) if (removePath(p)) ++done;
+        for (const QString &p : paths) if (removePathWithPerms(p)) ++done;
         if (done) { invalidateIndex(); refresh(); }
         emit status(QString("Deleted %1 of %2").arg(done).arg(paths.size()));
     }
@@ -3844,72 +4007,25 @@ public:
     }
     void compactPack() {
         // Rewrite .photon.pack keeping only the latest record per key.
-        QString path = m_dir + "/" + kPackName;
-        QString message;
-        {
-            QMutexLocker lock(&packWriteMutex());
-            QFile in(path);
-            if (!in.open(QIODevice::ReadOnly)) {
-                message = "No pack to compact";
-            } else {
-                QDataStream din(&in);
-                din.setByteOrder(QDataStream::LittleEndian);
-                char magic[10] = {};
-                if (in.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0) {
-                    message = "Pack compact failed — bad header";
-                } else {
-                    struct Rec { qint64 mtime, size; QByteArray payload; };
-                    QHash<QString, Rec> latest;
-                    QStringList order;
-                    while (!in.atEnd()) {
-                        quint32 nameLen = 0;
-                        din >> nameLen;
-                        if (din.status() != QDataStream::Ok || nameLen > 65536) break;
-                        QByteArray name = in.read(nameLen);
-                        qint64 mtime = 0, size = 0; quint32 len = 0;
-                        din >> mtime >> size >> len;
-                        if (din.status() != QDataStream::Ok || len > 64u * 1024 * 1024)
-                            break;
-                        QByteArray payload = in.read(len);
-                        QString key = QString::fromUtf8(name);
-                        if (!latest.contains(key)) order << key;
-                        latest[key] = {mtime, size, payload};
-                    }
-                    in.close();
-                    qint64 before = QFileInfo(path).size();
-                    QSaveFile out(path);
-                    if (!out.open(QIODevice::WriteOnly)) {
-                        message = "Pack compaction failed — original kept";
-                    } else if (out.write("PHOTONPK1\n", 10) != 10) {
-                        out.cancelWriting();
-                        message = "Pack compaction failed — original kept";
-                    } else {
-                        QDataStream dout(&out);
-                        dout.setByteOrder(QDataStream::LittleEndian);
-                        bool ok = true;
-                        for (const QString &key : order) {
-                            const Rec &r = latest[key];
-                            QByteArray name = key.toUtf8();
-                            dout << quint32(name.size());
-                            if (out.write(name) != name.size()) { ok = false; break; }
-                            dout << r.mtime << r.size << quint32(r.payload.size());
-                            if (out.write(r.payload) != r.payload.size()) { ok = false; break; }
-                        }
-                        if (!ok || !out.commit()) {
-                            if (ok) out.cancelWriting();
-                            message = "Pack compaction failed — original kept";
-                        } else {
-                            m_pack.load(m_dir);
-                            message = QString("Pack compacted: %1 → %2 (%3 records)")
-                                          .arg(humanSize(before))
-                                          .arg(humanSize(QFileInfo(path).size()))
-                                          .arg(latest.size());
-                        }
-                    }
-                }
-            }
+        if (m_compacting) {
+            emit status("Pack compaction already running");
+            return;
         }
-        emit status(message);
+        m_compacting = true;
+        QString dir = m_dir;
+        QString path = dir + "/" + kPackName;
+        emit status("Compacting preview pack…");
+        auto *watcher = new QFutureWatcher<QPair<bool, QString>>(this);
+        connect(watcher, &QFutureWatcher<QPair<bool, QString>>::finished, this,
+                [this, watcher, dir] {
+                    auto result = watcher->result();
+                    watcher->deleteLater();
+                    m_compacting = false;
+                    if (result.first && dir == m_dir) m_pack.load(dir);
+                    emit status(result.second);
+                });
+        watcher->setFuture(QtConcurrent::run(
+            [path] { return compactPackFile(path); }));
     }
     void regeneratePreviews(bool textOnly) {
         int n = 0;
@@ -4015,8 +4131,9 @@ private:
     HoverPreview *m_preview;
     QVector<IndexEntry> m_index;
     QString m_indexRoot, m_pendingQuery, m_searchQuery;
-    bool m_indexBuilding = false, m_indexReady = false;
+    bool m_indexBuilding = false, m_indexReady = false, m_compacting = false;
     quint64 m_indexGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_indexCancel;
 };
 
 
@@ -5439,6 +5556,95 @@ int main(int argc, char **argv) {
         check(hasRel(idxVisible, "one.txt") && !hasRel(idxVisible, ".secret") &&
               hasRel(idxHidden, ".secret"),
               "index respects hidden setting");
+        std::atomic<bool> cancelIndex{true};
+        check(buildIndex(a, true, nullptr, &cancelIndex).isEmpty(),
+              "index build responds to cancellation");
+        // PreviewPack self-appends must not look like external writes.
+        {
+            PreviewPack p; p.load(c);
+            p.append("c.bin", 300, 4, QByteArray("cccc"));
+            bool quiet = !p.fileChanged();
+            PreviewPack other; other.load(c);
+            other.append("d.bin", 301, 4, QByteArray("dddd"));
+            check(quiet && p.fileChanged(), "pack fileChanged detects external writes only");
+        }
+        // Compaction keeps only latest records, preserves mode, and is atomic.
+        {
+            QString pack = c + "/" + kPackName;
+            PreviewPack p; p.load(c);
+            p.append("a.bin", 111, 5, QByteArray("fresh"));
+            ::chmod(QFile::encodeName(pack).constData(), 0600);
+            qint64 beforeCompact = QFileInfo(pack).size();
+            auto compacted = compactPackFile(pack);
+            PreviewPack after; after.load(c);
+            struct stat pst{};
+            bool modeKept = ::stat(QFile::encodeName(pack).constData(), &pst) == 0 &&
+                            (pst.st_mode & 0777) == 0600;
+            check(compacted.first && QFileInfo(pack).size() < beforeCompact &&
+                  after.readRaw("a.bin", 111, 5) == "fresh" &&
+                  after.readRaw("b.bin", 200, 6) == "world!" && modeKept,
+                  "pack compaction keeps latest, shrinks file, preserves mode");
+        }
+        // Concurrent pinboard additions must not lose either update.
+        {
+            qputenv("PHOTON_PINBOARD_DIR", (tmp.path() + "/pins").toUtf8());
+            write(a + "/pin1.txt", "p1");
+            write(a + "/pin2.txt", "p2");
+            auto f1 = QtConcurrent::run([a] { return pinboardAdd(a + "/pin1.txt"); });
+            auto f2 = QtConcurrent::run([a] { return pinboardAdd(a + "/pin2.txt"); });
+            bool bothAdded = f1.result().startsWith("Pinned") &&
+                             f2.result().startsWith("Pinned");
+            QJsonArray items = loadPinboard();
+            bool bothStored = items.size() == 2;
+            pinboardMoved(a + "/pin1.txt", a + "/pin1-moved.txt");
+            QJsonArray moved = loadPinboard();
+            bool movedOk = moved.size() == 2;
+            bool hasOld = false, hasNew = false;
+            for (const QJsonValue &v : moved) {
+                QString p = v.toObject()["path"].toString();
+                if (p == QDir::cleanPath(a + "/pin1.txt")) hasOld = true;
+                if (p == QDir::cleanPath(a + "/pin1-moved.txt")) hasNew = true;
+            }
+            check(bothAdded && bothStored && movedOk && !hasOld && hasNew,
+                  "pinboard concurrent add and move preserve both entries");
+        }
+        // Read-only source trees must move cross-device without losing entries.
+        {
+            QDir().mkpath(a + "/ro/sub");
+            write(a + "/ro/sub/data.txt", "readonly");
+            ::chmod(QFile::encodeName(a + "/ro/sub/data.txt").constData(), 0444);
+            ::chmod(QFile::encodeName(a + "/ro/sub").constData(), 0500);
+            ::chmod(QFile::encodeName(a + "/ro").constData(), 0550);
+            auto rro = transferPaths({a + "/ro"}, b, false, nullptr, true);
+            struct stat sro{}, ssub{}, sdata{};
+            bool modes = ::stat(QFile::encodeName(b + "/ro").constData(), &sro) == 0 &&
+                         ::stat(QFile::encodeName(b + "/ro/sub").constData(), &ssub) == 0 &&
+                         ::stat(QFile::encodeName(b + "/ro/sub/data.txt").constData(), &sdata) == 0 &&
+                         (sro.st_mode & 0777) == 0550 && (ssub.st_mode & 0777) == 0500 &&
+                         (sdata.st_mode & 0777) == 0444;
+            check(rro.first == 1 && !QFileInfo::exists(a + "/ro") &&
+                  QFileInfo::exists(b + "/ro/sub/data.txt") && modes,
+                  "read-only source moved cross-device with modes preserved");
+            ::chmod(QFile::encodeName(b + "/ro").constData(), 0755);
+            ::chmod(QFile::encodeName(b + "/ro/sub").constData(), 0755);
+            ::chmod(QFile::encodeName(b + "/ro/sub/data.txt").constData(), 0644);
+        }
+        // Symlink timestamps come from lstat(source), not the target.
+        {
+            write(a + "/ts-target.txt", "target");
+            QFile::link(a + "/ts-target.txt", a + "/ts-link");
+            struct timespec tsl[2] = {{1000000000, 0}, {1100000000, 0}};
+            ::utimensat(AT_FDCWD, QFile::encodeName(a + "/ts-link").constData(), tsl,
+                        AT_SYMLINK_NOFOLLOW);
+            auto rts = transferPaths({a + "/ts-link"}, b, true);
+            struct stat ss{}, sd{};
+            bool tsok = ::lstat(QFile::encodeName(a + "/ts-link").constData(), &ss) == 0 &&
+                        ::lstat(QFile::encodeName(b + "/ts-link").constData(), &sd) == 0 &&
+                        S_ISLNK(sd.st_mode) &&
+                        sd.st_atim.tv_sec == 1000000000 && sd.st_mtim.tv_sec == 1100000000 &&
+                        sd.st_mtim.tv_sec == ss.st_mtim.tv_sec;
+            check(rts.first == 1 && tsok, "symlink copy preserves lstat timestamps");
+        }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
     }
