@@ -5583,6 +5583,7 @@ private:
             });
         });
         edit->addAction("Open Pinboard", QKeySequence("Ctrl+B"), this, [this] {
+            addTab(QDir::homePath());
             if (view()) view()->openPinboard();
         });
         edit->addAction("Index This Tree (recursive)", this, [this] {
