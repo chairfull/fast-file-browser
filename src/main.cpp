@@ -3233,7 +3233,7 @@ protected:
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
                                 m_entries[j].dirCount = count;
-                                update(cellRect(j));
+                                update();
                                 break;
                             }
                         for (auto &b : m_baseEntries)
@@ -3283,7 +3283,7 @@ protected:
                     for (auto &e : m_entries) {
                         if (e.name == name && e.mtime == mtime) {
                             e.thumb = QPixmap::fromImage(img);
-                            update(cellRect(int(&e - &m_entries[0])));
+                            update(); // partial updates left stale tinted cells
                             break;
                         }
                     }
