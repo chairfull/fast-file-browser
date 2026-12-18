@@ -827,6 +827,12 @@ public:
             m_image->setPalette(pal);
             m_image->setAutoFillBackground(true);
         }
+        m_mpv = new MpvWidget(this);
+        m_bar = new ProgressBar(this);
+        lay->addWidget(m_image);
+        lay->addWidget(m_mpv);
+        lay->addWidget(m_bar);
+        connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
         m_info = new QLabel(this);
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
