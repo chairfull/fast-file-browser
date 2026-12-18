@@ -5164,6 +5164,8 @@ public:
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
     }
     void closeEvent(QCloseEvent *ev) override {
+        // Kill helper subprocesses (ffmpeg/tesseract) so nothing lingers.
+        for (QProcess *p : findChildren<QProcess *>()) p->kill();
         saveSession();
         QMainWindow::closeEvent(ev);
     }
@@ -5390,6 +5392,8 @@ public:
                                      : QString(" · %1ms/file").arg(int(ms));
                 }
                 m_embLabel->setText(QString("🧠 %1/%2%3").arg(done).arg(total).arg(avg));
+                m_embLabel->setToolTip(QString("Indexing %1\n%2 of %3 done, %4 remaining")
+                    .arg(v->dir()).arg(done).arg(total).arg(total - done));
             }
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
