@@ -197,6 +197,7 @@ struct PreviewPack {
         if (legacyFile.contains("dino")) return "dino-" + g_dinoVariant + ":";
         if (legacyFile.contains("clip")) return "clip-" + g_clipVariant + ":";
         if (legacyFile.contains("ocr")) return "ocr:";
+        if (legacyFile.contains("meta")) return "meta:";
         return "thumb:";
     }
     void loadFile(const QString &path, bool typed) {
@@ -2770,6 +2771,16 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     if (!ocr.isEmpty()) {
                         PreviewPack p; p.load(dir, ".ocr.pack");
                         p.append(name, mtime, size, ocr.toUtf8());
+                    }
+                    {   // provenance: which models/settings produced this data
+                        QJsonObject meta;
+                        meta["clip"] = "mobileclip2-" + g_clipVariant;
+                        meta["dino"] = "dinov2-" + g_dinoVariant;
+                        meta["decode"] = g_indexDecodeSize;
+                        meta["indexed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+                        PreviewPack p; p.load(dir, ".meta.pack");
+                        p.append(name, mtime, size,
+                                 QJsonDocument(meta).toJson(QJsonDocument::Compact));
                     }
                     for (auto *list : {&m_entries, &m_baseEntries})
                         for (auto &e : *list)
