@@ -129,6 +129,8 @@ std::atomic<long long> g_indexMsTotal{0};
 static double g_wallMsPerFile = 0;
 static qint64 g_wallLastMs = 0;
 static int g_wallLastDone = -1;
+static int g_wallTotal = -1;
+static QString g_wallDir;
 std::atomic<long long> g_indexCount{0};
 // Helper subprocesses (ffmpeg/tesseract/pdftoppm/unzip/...) run as stack
 // QProcesses on worker threads, so findChildren<QProcess*>() on the main
@@ -8097,7 +8099,16 @@ public:
                 QString avg;
                 {
                     qint64 now = QDateTime::currentMSecsSinceEpoch();
-                    if (g_wallLastDone >= 0 && done > g_wallLastDone && now > g_wallLastMs) {
+                    // Rate is per folder/scan: a tab switch, rescan, or
+                    // cached-count jump must not inherit the last
+                    // folder's rate or count its jump as instant work.
+                    if (v->dir() != g_wallDir || total != g_wallTotal ||
+                        done < g_wallLastDone) {
+                        g_wallDir = v->dir(); g_wallTotal = total;
+                        g_wallMsPerFile = 0; g_wallLastDone = -1;
+                    }
+                    if (g_wallLastDone >= 0 && done > g_wallLastDone &&
+                        now > g_wallLastMs && now - g_wallLastMs <= 30000) {
                         double inst = double(now - g_wallLastMs) / (done - g_wallLastDone);
                         g_wallMsPerFile = g_wallMsPerFile > 0
                             ? 0.8 * g_wallMsPerFile + 0.2 * inst : inst;
@@ -8461,38 +8472,69 @@ private:
             }
             list->setSortingEnabled(true);
             list->sortByColumn(2, Qt::DescendingOrder);
-            // Async-fill missing previews from pack thumbs.
-            for (int r = 0; r < clusters.size(); ++r) {
-                if (!list->item(r,0)) continue;
-                int ci = list->item(r,0)->data(Qt::UserRole).toInt();
-                const auto &c = clusters[ci];
-                int rep = 0;
-                for (int k = 1; k < c.scores.size(); ++k)
-                    if (c.scores[k] > c.scores[rep]) rep = k;
-                QString path = c.photos[rep].path;
-                QVector<float> cemb = c.emb;
-                (void)QtConcurrent::run([list, r, path, cemb] {
-                    // Re-detect on representative only: cheap, and crop
-                    // shows WHICH person in a group photo.
-                    QImage img = decodeImage(path, 768);
-                    if (img.isNull()) return;
-                    float best = -1; QRectF box;
-                    for (const auto &f : Embed::faces(img)) {
-                        float cos = Embed::cosine(f.emb, cemb);
-                        if (cos > best) { best = cos; box = f.box; }
+            // Async face-crop previews: ONE sequential job, not one
+            // QtConcurrent task per person (unbounded 768px decodes all
+            // queueing on the shared Embed mutex, competing with CLIP
+            // indexing). Completion is keyed by cluster index, not row,
+            // so sorting while crops load cannot put a face on the
+            // wrong person; an alive flag stops the job and guards the
+            // GUI callback if the dialog closes first.
+            {
+                struct CropJob { int ci; QString path; QVector<float> emb; };
+                QVector<CropJob> jobs;
+                for (int r = 0; r < clusters.size(); ++r) {
+                    if (!list->item(r, 0)) continue;
+                    int ci = list->item(r, 0)->data(Qt::UserRole).toInt();
+                    const auto &c = clusters[ci];
+                    int rep = 0;
+                    for (int k = 1; k < c.scores.size(); ++k)
+                        if (c.scores[k] > c.scores[rep]) rep = k;
+                    jobs.push_back({ci, c.photos[rep].path, c.emb});
+                }
+                auto alive = std::make_shared<std::atomic<bool>>(true);
+                connect(list, &QObject::destroyed, [alive] { alive->store(false); });
+                (void)QtConcurrent::run([list, jobs, alive] {
+                    for (const auto &job : jobs) {
+                        if (!alive->load()) return;
+                        // Re-detect on representative only: cheap, and
+                        // crop shows WHICH person in a group photo.
+                        // Embed::faces box is NORMALISED (0..1), so it
+                        // must be scaled by the image size -- treating
+                        // it as pixels cropped a ~0px rect and silently
+                        // fell back to the full photo.
+                        QImage img = decodeImage(job.path, 768);
+                        if (img.isNull()) continue;
+                        float best = -1; QRectF box;
+                        for (const auto &f : Embed::faces(img)) {
+                            float cos = Embed::cosine(f.emb, job.emb);
+                            if (cos > best) { best = cos; box = f.box; }
+                        }
+                        if (best > 0.2f && !box.isEmpty()) {
+                            QRectF px(box.x() * img.width(),
+                                      box.y() * img.height(),
+                                      box.width() * img.width(),
+                                      box.height() * img.height());
+                            QRect crop = px.adjusted(-px.width() * 0.4,
+                                                     -px.height() * 0.4,
+                                                     px.width() * 0.4,
+                                                     px.height() * 0.4)
+                                             .toRect().intersected(img.rect());
+                            if (!crop.isEmpty()) img = img.copy(crop);
+                        }
+                        int ci = job.ci;
+                        QMetaObject::invokeMethod(qApp, [list, ci, img, alive] {
+                            if (!alive->load()) return; // dialog gone
+                            for (int r = 0; r < list->rowCount(); ++r)
+                                if (list->item(r, 0) &&
+                                    list->item(r, 0)->data(Qt::UserRole).toInt() == ci) {
+                                    list->item(r, 0)->setIcon(QIcon(
+                                        QPixmap::fromImage(img).scaled(
+                                            64, 64, Qt::KeepAspectRatio,
+                                            Qt::SmoothTransformation)));
+                                    break;
+                                }
+                        }, Qt::QueuedConnection);
                     }
-                    if (best > 0.2f && !box.isEmpty()) {
-                        QRect crop = box.toRect().adjusted(
-                            -int(box.width()*0.4), -int(box.height()*0.4),
-                            int(box.width()*0.4), int(box.height()*0.4))
-                            .intersected(img.rect());
-                        if (!crop.isEmpty()) img = img.copy(crop);
-                    }
-                    QMetaObject::invokeMethod(list, [list, r, img] {
-                        if (list->item(r,0))
-                            list->item(r,0)->setIcon(QIcon(QPixmap::fromImage(img)
-                                .scaled(64,64,Qt::KeepAspectRatio,Qt::SmoothTransformation)));
-                    }, Qt::QueuedConnection);
                 });
             }
             if (clusters.isEmpty()) {
