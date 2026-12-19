@@ -312,14 +312,36 @@ struct PreviewPack {
     // and OCR are model-independent and still fall back.
     void load(const QString &d, const QString &file = ".previews.pack") {
         QMutexLocker lock(&packWriteMutex());
-        PackDirLock dirLock(d, true);
         dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
+        // Shared index cache: same folder in another tab / tab swap is
+        // instant instead of re-seeking thousands of pack records.
+        QFileInfo pf0(filePath());
+        qint64 packSize = pf0.exists() ? pf0.size() : 0;
+        QString cacheKey = d + "|" + prefix;
+        {
+            QMutexLocker clock(&packCacheMutex());
+            auto it = packIndexCache().find(cacheKey);
+            if (it != packIndexCache().end() && it->first == packSize) {
+                index = it->second;
+                stamp = packSize;
+                return;
+            }
+        }
+        PackDirLock dirLock(d, true);
         bool legacyEmbeddings = prefix.startsWith("dino-") || prefix.startsWith("clip-");
         if (file != kPackName && !legacyEmbeddings)
             loadFile(dir + "/" + file, false);
         loadFile(filePath(), true); // unified wins over legacy
         QFileInfo pf(filePath());
         stamp = pf.exists() ? pf.size() : 0;
+        QMutexLocker clock(&packCacheMutex());
+        packIndexCache()[d + "|" + prefix] = {stamp, index};
+    }
+    static QMutex &packCacheMutex() { static QMutex m; return m; }
+    static QHash<QString, QPair<qint64, QHash<QString, PackRecord>>>
+        &packIndexCache() {
+        static QHash<QString, QPair<qint64, QHash<QString, PackRecord>>> c;
+        return c;
     }
     bool fileChanged() const {
         QFileInfo pf(filePath());
@@ -2867,6 +2889,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
     }
     void queueEmbeddings() {
         if (m_searchMode || !isVisible()) return;
+        if (m_embLoadedDir == m_dir && m_embTotal > 0 &&
+            m_embDone >= m_embTotal) return; // tab swap: already loaded
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
@@ -2875,6 +2899,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         clipPack.load(m_dir, ".embeddings-clip.pack");
         ocrPack.load(m_dir, ".ocr.pack");
         quint64 gen = ++m_embGen;
+        m_embLoadedDir = m_dir;
         QString dir = m_dir;
         m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
         for (auto &e : m_baseEntries) {
@@ -4278,6 +4303,7 @@ public:
     }
     QString m_pinboardName;
     int m_loadToken = 0;
+    QString m_embLoadedDir;
     QString pinboardName() const { return m_pinboardName; }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
         m_entries = entries;
