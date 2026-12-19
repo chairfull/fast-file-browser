@@ -250,6 +250,46 @@ static bool adultLabelsReady() {
     return !g_adultNsfw.isEmpty() && !g_adultSafe.isEmpty();
 }
 
+// Face registry: named people, persisted globally (not in vaults).
+struct FacePerson { QString name; QVector<float> emb; };
+static QString facesRegistryPath() {
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/faces.json";
+}
+static QVector<FacePerson> loadFaceRegistry() {
+    QVector<FacePerson> out;
+    QFile f(facesRegistryPath());
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    for (const QJsonValue &v : QJsonDocument::fromJson(f.readAll()).array()) {
+        FacePerson p; p.name = v.toObject()["name"].toString();
+        for (const QJsonValue &x : v.toObject()["emb"].toArray())
+            p.emb.push_back(float(x.toDouble()));
+        if (!p.name.isEmpty() && !p.emb.isEmpty()) out.push_back(p);
+    }
+    return out;
+}
+static void saveFaceRegistry(const QVector<FacePerson> &people) {
+    QDir().mkpath(QFileInfo(facesRegistryPath()).absolutePath());
+    QJsonArray arr;
+    for (const auto &p : people) {
+        QJsonArray e; for (float x : p.emb) e.append(double(x));
+        arr.append(QJsonObject{{"name", p.name}, {"emb", e}});
+    }
+    QFile f(facesRegistryPath());
+    if (f.open(QIODevice::WriteOnly))
+        f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+}
+static QString faceNameFor(const QVector<float> &emb, bool createFiller = false) {
+    static QVector<FacePerson> cache;
+    static bool loaded = false;
+    if (!loaded) { cache = loadFaceRegistry(); loaded = true; }
+    for (const auto &p : cache)
+        if (Embed::cosine(emb, p.emb) > 0.36f) return p.name;
+    if (!createFiller) return QString();
+    QString name = QString("Person %1").arg(cache.size() + 1);
+    cache.push_back({name, emb});
+    saveFaceRegistry(cache);
+    return name;
+}
 static std::atomic<int> g_indexPauseMs{250};
 static std::atomic<int> g_ocrMode{0}; // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
 static std::atomic<int> g_indexDecodeSize{256}; // decode size fed to models
@@ -1846,6 +1886,7 @@ public:
         return QString("%1 years ago").arg(years, 0, 'f', years < 2 ? 1 : 0);
     }
     void setClipEmb(const QVector<float> &e) { m_clipEmb = e; }
+    void setFaceEmbs(const QVector<QVector<float>> &f) { m_faceEmbs = f; }
     static QStringList zeroShotLabels(const QVector<float> &emb) {
         static const char *kLabels[] = {
             "person", "face", "dog", "cat", "animal", "bird", "car", "vehicle",
@@ -1904,6 +1945,14 @@ public:
             QStringList labels = m_clipEmb.isEmpty()
                 ? QStringList() : zeroShotLabels(m_clipEmb);
             lines << "🏷 " + (labels.isEmpty() ? QString("(none)") : labels.join(", "));
+            if (!m_faceEmbs.isEmpty()) {
+                QStringList names;
+                for (const auto &f : m_faceEmbs) {
+                    QString n = faceNameFor(f, true);
+                    if (!names.contains(n)) names << n;
+                }
+                lines << "👤 " + names.join(", ");
+            }
             lines << QString("clip dim %1 · norm %2")
                          .arg(m_clipEmb.size())
                          .arg(m_clipEmb.isEmpty() ? 0.0
@@ -2185,6 +2234,7 @@ private:
     QLabel *m_image;
     QLabel *m_info = nullptr;
     QVector<float> m_clipEmb;
+    QVector<QVector<float>> m_faceEmbs;
     MpvWidget *m_mpv = nullptr;
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
@@ -5537,6 +5587,7 @@ protected:
         m_preview->attachTo(window());
         m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
         m_preview->setClipEmb(e.clipEmb);
+        m_preview->setFaceEmbs(e.faceEmbs);
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
         else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
@@ -6450,6 +6501,7 @@ public:
     int m_hiddenDotFiles = 0;
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
+    QVector<Entry> entriesSnapshot() const { return m_baseEntries; }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
         m_entries = entries;
         m_baseEntries = entries;
@@ -8137,6 +8189,64 @@ private:
             settings.setValue("ocrMode", g_ocrMode.load());
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
+        });
+        edit->addAction("👤 Faces in Folder…", this, [this] {
+            if (!view()) return;
+            struct Cluster { QVector<float> emb; QVector<Entry> photos; QString name; };
+            QVector<Cluster> clusters;
+            for (const Entry &e : view()->entriesSnapshot())
+                for (const auto &f : e.faceEmbs) {
+                    bool placed = false;
+                    for (auto &c : clusters)
+                        if (Embed::cosine(f, c.emb) > 0.36f) {
+                            bool dup=false; for (auto &p:c.photos) if(p.path==e.path) dup=true; if(!dup) c.photos.push_back(e);
+                            placed = true; break;
+                        }
+                    if (!placed) clusters.push_back({f, {e}, faceNameFor(f, true)});
+                }
+            QDialog dlg(this);
+            dlg.setWindowTitle("👤 Faces");
+            auto *lay = new QVBoxLayout(&dlg);
+            auto *list = new QListWidget(&dlg);
+            for (const auto &c : clusters)
+                list->addItem(QString("%1 — %2 photo(s)").arg(c.name).arg(c.photos.size()));
+            if (clusters.isEmpty())
+                list->addItem("No faces indexed in this folder yet (opt folder in, wait for pink dots)");
+            lay->addWidget(list);
+            auto *row = new QHBoxLayout;
+            auto *rename = new QPushButton("Rename", &dlg);
+            auto *show = new QPushButton("Show Photos", &dlg);
+            row->addWidget(rename); row->addWidget(show);
+            lay->addLayout(row);
+            connect(rename, &QPushButton::clicked, &dlg, [&] {
+                int i = list->currentRow();
+                if (i < 0 || i >= clusters.size()) return;
+                bool ok = false;
+                QString name = QInputDialog::getText(&dlg, "Rename person",
+                    "Name:", QLineEdit::Normal, clusters[i].name, &ok);
+                if (!ok || name.trimmed().isEmpty()) return;
+                auto people = loadFaceRegistry();
+                bool found = false;
+                for (auto &p : people)
+                    if (Embed::cosine(clusters[i].emb, p.emb) > 0.36f) {
+                        p.name = name.trimmed(); found = true; break;
+                    }
+                if (!found) people.push_back({name.trimmed(), clusters[i].emb});
+                saveFaceRegistry(people);
+                clusters[i].name = name.trimmed();
+                list->item(i)->setText(QString("%1 — %2 photo(s)")
+                    .arg(clusters[i].name).arg(clusters[i].photos.size()));
+            });
+            connect(show, &QPushButton::clicked, &dlg, [&] {
+                int i = list->currentRow();
+                if (i < 0 || i >= clusters.size()) return;
+                addTab(QDir::homePath());
+                if (view()) view()->setVirtualEntries(clusters[i].photos,
+                                                      "👤 " + clusters[i].name);
+                dlg.accept();
+            });
+            dlg.resize(420, 480);
+            dlg.exec();
         });
         QMenu *pinView = edit->addMenu("📌 Pinboard");
         connect(pinView, &QMenu::aboutToShow, this, [this, pinView] {
