@@ -278,10 +278,10 @@ static void saveFaceRegistry(const QVector<FacePerson> &people) {
     if (f.open(QIODevice::WriteOnly))
         f.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
 }
+static bool g_faceRegistryDirty = true;
 static QString faceNameFor(const QVector<float> &emb, bool createFiller = false) {
     static QVector<FacePerson> cache;
-    static bool loaded = false;
-    if (!loaded) { cache = loadFaceRegistry(); loaded = true; }
+    if (g_faceRegistryDirty) { cache = loadFaceRegistry(); g_faceRegistryDirty = false; }
     for (const auto &p : cache)
         if (Embed::cosine(emb, p.emb) > 0.36f) return p.name;
     if (!createFiller) return QString();
@@ -8232,7 +8232,7 @@ private:
                         p.name = name.trimmed(); found = true; break;
                     }
                 if (!found) people.push_back({name.trimmed(), clusters[i].emb});
-                saveFaceRegistry(people);
+                saveFaceRegistry(people); g_faceRegistryDirty = true;
                 clusters[i].name = name.trimmed();
                 list->item(i)->setText(QString("%1 — %2 photo(s)")
                     .arg(clusters[i].name).arg(clusters[i].photos.size()));
