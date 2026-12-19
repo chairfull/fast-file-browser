@@ -8450,16 +8450,31 @@ private:
             list->sortByColumn(2, Qt::DescendingOrder);
             // Async-fill missing previews from pack thumbs.
             for (int r = 0; r < clusters.size(); ++r) {
-                if (!list->item(r,0) || !list->item(r,0)->icon().isNull()) continue;
+                if (!list->item(r,0)) continue;
                 int ci = list->item(r,0)->data(Qt::UserRole).toInt();
                 const auto &c = clusters[ci];
                 int rep = 0;
                 for (int k = 1; k < c.scores.size(); ++k)
                     if (c.scores[k] > c.scores[rep]) rep = k;
                 QString path = c.photos[rep].path;
-                (void)QtConcurrent::run([list, r, path] {
-                    QImage img = decodeImage(path, 128);
+                QVector<float> cemb = c.emb;
+                (void)QtConcurrent::run([list, r, path, cemb] {
+                    // Re-detect on representative only: cheap, and crop
+                    // shows WHICH person in a group photo.
+                    QImage img = decodeImage(path, 768);
                     if (img.isNull()) return;
+                    float best = -1; QRectF box;
+                    for (const auto &f : Embed::faces(img)) {
+                        float cos = Embed::cosine(f.emb, cemb);
+                        if (cos > best) { best = cos; box = f.box; }
+                    }
+                    if (best > 0.2f && !box.isEmpty()) {
+                        QRect crop = box.toRect().adjusted(
+                            -int(box.width()*0.4), -int(box.height()*0.4),
+                            int(box.width()*0.4), int(box.height()*0.4))
+                            .intersected(img.rect());
+                        if (!crop.isEmpty()) img = img.copy(crop);
+                    }
                     QMetaObject::invokeMethod(list, [list, r, img] {
                         if (list->item(r,0))
                             list->item(r,0)->setIcon(QIcon(QPixmap::fromImage(img)
