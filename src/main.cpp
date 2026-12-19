@@ -1221,7 +1221,9 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     bool subPackLoaded = false;
     for (int pass = 0; pass < 2 && thumbs.size() < cells * cells; ++pass) {
         QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot);
-        while (it.hasNext() && thumbs.size() < cells * cells) {
+        int scanned = 0;
+        while (it.hasNext() && thumbs.size() < cells * cells && scanned < 2000) {
+            ++scanned;
             if (cancelGen && cancelGen->load() != gen) return {};
             const QString fp = it.next();
             const QString name = QFileInfo(fp).fileName();
@@ -5132,7 +5134,8 @@ protected:
                         : kind == Kind::Audio ? makeAudioThumb(path)
                         : kind == Kind::Pdf ? makePdfThumb(path)
                         : kind == Kind::Archive ? makeArchiveThumb(path)
-                        : makeFolderThumb(path);
+                        : makeFolderThumb(path, 2, QSize(150, 118),
+                                          &m_generation, gen);
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
                 }
