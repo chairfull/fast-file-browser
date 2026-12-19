@@ -107,7 +107,7 @@ static const char *kPackName = ".photon.pack"; // one pack per folder, typed rec
 static bool isPackFile(const QString &name) {
     return name == ".photon.pack" || name == ".previews.pack" ||
            name == ".embeddings-dino.pack" || name == ".embeddings-clip.pack" ||
-           name == ".ocr.pack";
+           name == ".ocr.pack" || name == ".face.pack" || name == ".meta.pack";
 }
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
@@ -3280,6 +3280,8 @@ class FileView : public QWidget {
     struct ListedFolder {
         QVector<Entry> entries; PreviewPack pack;
         int hiddenCounts[5] = {0, 0, 0, 0, 0};
+        int hiddenDotFiles = 0;
+        QString error;
     };
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
@@ -3352,13 +3354,24 @@ public:
         m_hoverTimer.setInterval(350);
         connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
         m_watcher = new QFileSystemWatcher(this);
-        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
-            invalidateListingCache(m_dir);
+        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this,
+                [this](const QString &changed) {
+            invalidateListingCache(changed);
             if (m_searchMode) { invalidateIndex(); return; }
+            // The watcher still points at the old folder while a
+            // navigation load is in flight (m_dir updates on finish).
+            // Reloading the old folder here would bump the load token
+            // and silently cancel the navigation -- with indexing on,
+            // our own pack appends make this fire constantly.
+            if (changed != m_dir) return;
+            if (!m_loadingDir.isEmpty() && m_loadingDir != m_dir) return;
             m_reloadTimer.start(250);
         });
         m_reloadTimer.setSingleShot(true);
-        connect(&m_reloadTimer, &QTimer::timeout, this, [this] { loadDir(m_dir, false); });
+        connect(&m_reloadTimer, &QTimer::timeout, this, [this] {
+            if (!m_loadingDir.isEmpty() && m_loadingDir != m_dir) return;
+            loadDir(m_dir, false);
+        });
         m_preview = new HoverPreview(nullptr);
         connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
     }
@@ -3389,6 +3402,8 @@ public:
     }
 
     QString dir() const { return m_dir; }
+    int entryCount() const { return m_entries.size(); }
+    int hiddenDotCount() const { return m_hiddenDotFiles; }
     int embDone() const { return m_embDone; }
     int embTotal() const { return m_embTotal; }
     bool searchMode() const { return m_searchMode; }
@@ -3486,6 +3501,8 @@ public:
             m_dirsFirst = sortVal % 2;
         }
         int token = ++m_loadToken;
+        m_loadingDir = path;
+        if (!sameDir) m_reloadTimer.stop();
         bool showHidden = m_showHidden;
         // Snapshot view state so filtering + sorting can run in the
         // listing worker; changing either triggers a fresh loadDir.
@@ -3501,10 +3518,13 @@ public:
             ListedFolder lr = watcher->result();
             watcher->deleteLater();
             if (token != m_loadToken) return;
+            m_loadingDir.clear();
             QVector<Entry> fresh = std::move(lr.entries);
             PreviewPack loadedPack = std::move(lr.pack);
             QElapsedTimer t; t.start();
             for (int i = 0; i < 5; ++i) m_hiddenCounts[i] = lr.hiddenCounts[i];
+            m_hiddenDotFiles = lr.hiddenDotFiles;
+            const QString loadError = lr.error;
                 if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_entries.size()) {
                     bool same = true;
                     for (int i = 0; i < fresh.size(); ++i)
@@ -3533,6 +3553,10 @@ public:
                 m_entries = std::move(fresh);
                 m_baseEntries = m_entries;
                 m_filterQuery.clear();
+                // Any search/filter worker still scoring the previous
+                // folder must never land over this listing.
+                ++m_filterGen; ++m_searchGen;
+                m_filterPending = false;
                 m_pack = std::move(loadedPack);
                 int cached = 0;
                 for (auto &e : m_entries)
@@ -3549,8 +3573,11 @@ public:
                 requestVisibleThumbs();
                 queueEmbeddings();
                 emit pathChanged(m_dir);
-                emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
-                                .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
+                if (!loadError.isEmpty())
+                    emit status(loadError);
+                else
+                    emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
+                                    .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
         });
         watcher->setFuture(QtConcurrent::run(
             [path, showHidden, catMask, sortMode, dirsFirst] {
@@ -3568,8 +3595,16 @@ public:
             }
             if (!fromCache) {
                 QDir d(path);
-                QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
-                if (showHidden) filters |= QDir::Hidden;
+                if (!d.exists())
+                    res.error = "Folder does not exist: " + path;
+                else if (!d.isReadable())
+                    res.error = "Folder is not readable (permissions or "
+                                "unmounted vault?): " + path;
+                // Always list dotfiles so they can be counted and
+                // announced instead of the folder looking fake-empty;
+                // they are filtered out below when hidden are off.
+                QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot |
+                                        QDir::Hidden;
                 QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
                 fresh.reserve(infos.size());
                 for (const QFileInfo &fi : infos) {
@@ -3585,15 +3620,21 @@ public:
                     e.filterMetaReady = true;
                     fresh.push_back(std::move(e));
                 }
-                QMutexLocker lock(&g_listingMutex);
-                g_listingCache[path + (showHidden ? "|h" : "")] =
-                    {QDateTime::currentMSecsSinceEpoch(), fresh};
-                pruneListingCacheLocked();
+                if (res.error.isEmpty()) {
+                    QMutexLocker lock(&g_listingMutex);
+                    g_listingCache[path + (showHidden ? "|h" : "")] =
+                        {QDateTime::currentMSecsSinceEpoch(), fresh};
+                    pruneListingCacheLocked();
+                }
             }
             // Category filtering + sort here, not on the UI thread.
             QVector<Entry> visible;
             visible.reserve(fresh.size());
             for (auto &e : fresh) {
+                if (!showHidden && e.name.startsWith('.')) {
+                    res.hiddenDotFiles++;
+                    continue;
+                }
                 int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
                         : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
                 if (!(catMask & (1 << cat))) { res.hiddenCounts[cat]++; continue; }
@@ -4120,11 +4161,13 @@ public:
                                              result = std::move(result),
                                              newSimDescs = std::move(newSimDescs)]() mutable {
                 m_filterRunning = false;
-                if (gen != m_filterGen || m_filterPending) {
+                if (m_filterPending) {
+                    // A newer apply was requested while this ran.
                     m_filterPending = false;
                     applyFilters(); // latest state wins
                     return;
                 }
+                if (gen != m_filterGen) return; // invalidated (navigation)
                 // Merge worker-computed colour/stats + descriptors back.
                 QHash<QString, int> baseIndex;
                 baseIndex.reserve(m_baseEntries.size() * 2);
@@ -4466,7 +4509,10 @@ protected:
         m_scroll->setSingleStep(m_grid ? 120 : 25);
         m_scroll->setValue(m_offset);
     }
-    int barHeight() const { return (!m_searchMode && hiddenTotal() > 0) ? 24 : 0; }
+    int barHeight() const {
+        return (!m_searchMode && (hiddenTotal() > 0 || m_hiddenDotFiles > 0))
+                   ? 24 : 0;
+    }
     QRect cellRect(int i) const {
         int top = barHeight();
         if (m_grid) {
@@ -4811,6 +4857,8 @@ protected:
             for (int i = 0; i < 5; ++i)
                 if (m_hiddenCounts[i] > 0)
                     parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
+            if (m_hiddenDotFiles > 0)
+                parts << QString("%1 hidden files").arg(m_hiddenDotFiles);
             QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
             p.drawText(QRect(8, 0, width() - 16, barHeight()),
                        Qt::AlignLeft | Qt::AlignVCenter,
@@ -5145,6 +5193,7 @@ protected:
             ev->button() == Qt::LeftButton) {
             for (int i = 0; i < 5; ++i) m_cats[i] = true;
             QSettings().remove("folderCats/" + folderKey(m_dir));
+            if (m_hiddenDotFiles > 0) m_showHidden = true;
             loadDir(m_dir, false);
             return;
         }
@@ -5902,6 +5951,8 @@ public:
     }
     QString m_pinboardName;
     int m_loadToken = 0;
+    QString m_loadingDir; // in-flight loadDir target, empty when idle
+    int m_hiddenDotFiles = 0;
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
@@ -6973,7 +7024,12 @@ public:
         buildMenus();
         applyTheme(settings.value("theme", "System").toString());
         qApp->installEventFilter(this);
-        if (startDir == QDir::homePath() && !restoreSession())
+        // A folder argument must open that folder: previously a
+        // non-home startDir added no tab at all, leaving a totally
+        // empty window (Places sidebar only).
+        if (startDir != QDir::homePath())
+            addTab(startDir);
+        else if (!restoreSession())
             addTab(startDir);
         // Model warmup + label precompute are lazy (ensureEmbedWarmup on
         // first media-folder indexing / semantic use): a text-only or
@@ -8376,6 +8432,100 @@ int main(int argc, char **argv) {
             bool accepted = acceptBtn && dlg.result() == QDialog::Accepted;
             check(autoSkipped && diffDefaultOk && bulkOk && accepted,
                   "conflict dialog auto-skips identical and bulk choices apply");
+        }
+        // GUI navigation regressions: a folder must never open empty
+        // when it has contents.
+        {
+            auto pumpUntil = [](auto pred, int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    if (pred()) return true;
+                    QThread::msleep(5);
+                }
+                return pred();
+            };
+            QString gui = tmp.path() + "/gui";
+            QDir().mkpath(gui + "/sub");
+            write(gui + "/sub/one.txt", "1");
+            write(gui + "/sub/two.txt", "2");
+            // Launching with a non-home folder argument opens that folder.
+            {
+                MainWindow win(gui + "/sub");
+                win.show();
+                bool opened = pumpUntil([&] {
+                    for (FileView *v : win.findChildren<FileView *>())
+                        if (v->dir() == gui + "/sub" && v->entryCount() == 2)
+                            return true;
+                    return false;
+                }, 5000);
+                check(opened, "non-home startDir opens a tab with its contents");
+            }
+            // A filter still scoring when the user navigates must not
+            // land its (empty) result over the new folder.
+            {
+                FileView v;
+                v.resize(900, 600);
+                v.show();
+                // Slow the target listing (big pack parse) so it lands
+                // between the two stale filter runs.
+                {
+                    QFile pf(gui + "/sub/.photon.pack");
+                    pf.open(QIODevice::WriteOnly);
+                    pf.write("PHOTONPK1\n");
+                    QDataStream out(&pf);
+                    out.setByteOrder(QDataStream::LittleEndian);
+                    for (int i = 0; i < 50000; ++i) {
+                        QByteArray name = QString("thumb:x%1.jpg").arg(i).toUtf8();
+                        out << quint32(name.size());
+                        out.writeRawData(name.constData(), name.size());
+                        out << qint64(1) << qint64(1) << quint32(1);
+                        pf.write("x");
+                    }
+                }
+                QVector<Entry> fake;
+                fake.reserve(20000);
+                QPixmap thumb(96, 96);
+                thumb.fill(Qt::blue);
+                for (int i = 0; i < 20000; ++i) {
+                    Entry e;
+                    e.name = QString("file%1.jpg").arg(i);
+                    e.path = gui + "/" + e.name;
+                    e.kind = Kind::Image;
+                    e.thumb = thumb;
+                    e.dinoEmb = {1.0f, 0.0f};
+                    e.clipEmb = {1.0f, 0.0f};
+                    fake.push_back(e);
+                }
+                v.setVirtualEntries(fake, "test");
+                // tag: forces per-entry colour histogram work on the
+                // filter worker, so it is still running at navigate.
+                v.setFilter("tag:red");
+                v.navigate(gui + "/sub");
+                bool landed = pumpUntil([&] {
+                    return v.dir() == gui + "/sub" && v.entryCount() == 2;
+                }, 5000);
+                // Give any stale filter worker time to (wrongly) land.
+                pumpUntil([] { return false; }, 700);
+                check(landed && v.entryCount() == 2,
+                      "stale filter result does not empty the new folder");
+            }
+            // A dotfile-only folder announces its hidden files
+            // instead of looking totally empty.
+            {
+                QDir().mkpath(gui + "/dotonly");
+                write(gui + "/dotonly/.secret", "s");
+                FileView v;
+                v.resize(900, 600);
+                v.show();
+                v.navigate(gui + "/dotonly");
+                bool announced = pumpUntil([&] {
+                    return v.dir() == gui + "/dotonly" &&
+                           v.hiddenDotCount() == 1;
+                }, 5000);
+                check(announced && v.entryCount() == 0,
+                      "dotfile-only folder announces hidden files");
+            }
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
