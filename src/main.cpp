@@ -1199,7 +1199,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
                     i = j;
                 } else if (c.isLetter() || c == '_' || c == '$') {
                     int j = i;
-                    while (j < line.size() && (line[j].isLetterOrNumber() || line[j] == '_')) ++j;
+                    while (j < line.size() && (line[j].isLetterOrNumber() || line[j] == '_' || line[j] == '$')) ++j;
                     QString word = line.mid(i, j - i);
                     QColor col = keywords.contains(word) ? QColor(200, 140, 255)
                                  : (j < line.size() && line[j] == '(')
