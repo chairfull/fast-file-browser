@@ -1335,11 +1335,15 @@ static QVector<float> embFromBytesFwd(const QByteArray &b) {
     memcpy(v.data(), b.constData(), v.size() * sizeof(float));
     return v;
 }
+// Name-only by default: CLIP embeddings + OCR text are attached lazily
+// (attachSemanticData) only when a semantic/OCR query is actually made,
+// so filename search never pays the memory or pack IO for them.
 static QVector<IndexEntry> buildIndex(
     const QString &root, bool showHidden = false,
     std::atomic<int> *progress = nullptr,
     const std::atomic<bool> *cancel = nullptr,
-    const std::function<void(QVector<IndexEntry> &&)> &batchSink = {}) {
+    const std::function<void(QVector<IndexEntry> &&)> &batchSink = {},
+    bool wantSemantic = false) {
     QVector<IndexEntry> out;
     if (!batchSink) out.reserve(1024);
     QVector<IndexEntry> batch;
@@ -1353,8 +1357,10 @@ static QVector<IndexEntry> buildIndex(
         QString dir = stack.takeLast();
         QDir d(dir);
         PreviewPack clipPack, ocrPack;
-        clipPack.load(dir, ".embeddings-clip.pack");
-        ocrPack.load(dir, ".ocr.pack");
+        if (wantSemantic) {
+            clipPack.load(dir, ".embeddings-clip.pack");
+            ocrPack.load(dir, ".ocr.pack");
+        }
         const auto infos = d.entryInfoList(filters, QDir::NoSort);
         for (const QFileInfo &fi : infos) {
             if (cancel && cancel->load()) return {};
@@ -1363,7 +1369,7 @@ static QVector<IndexEntry> buildIndex(
             IndexEntry ie{rel, fi.fileName().toLower(), rel.toLower(), fi.isDir(),
                           fi.size(), fi.lastModified().toSecsSinceEpoch(),
                           kindOf(fi.fileName(), fi.isDir()), {}, {}};
-            if (!fi.isDir()) {
+            if (wantSemantic && !fi.isDir()) {
                 qint64 mt = ie.mtime;
                 ie.clipEmb = embFromBytesFwd(clipPack.readRaw(fi.fileName(), mt, fi.size()));
                 ie.ocrText = QString::fromUtf8(ocrPack.readRaw(fi.fileName(), mt, fi.size()));
@@ -1387,6 +1393,29 @@ static QVector<IndexEntry> buildIndex(
         return {};
     }
     return out;
+}
+
+// Attach CLIP + OCR to a name-only index, loading each folder's pack
+// once (single-pass shared index). Runs on a worker; input is a copy.
+static QVector<IndexEntry> attachSemanticData(QVector<IndexEntry> index,
+                                              const QString &root) {
+    QHash<QString, QPair<PreviewPack, PreviewPack>> packs;
+    for (IndexEntry &e : index) {
+        if (e.isDir) continue;
+        const QString relDir = QFileInfo(e.rel).path();
+        const QString dir = relDir == "." ? root : root + "/" + relDir;
+        auto it = packs.find(dir);
+        if (it == packs.end()) {
+            QPair<PreviewPack, PreviewPack> pr;
+            pr.first.load(dir, ".embeddings-clip.pack");
+            pr.second.load(dir, ".ocr.pack");
+            it = packs.insert(dir, pr);
+        }
+        const QString name = QFileInfo(e.rel).fileName();
+        e.clipEmb = embFromBytesFwd(it->first.readRaw(name, e.mtime, e.size));
+        e.ocrText = QString::fromUtf8(it->second.readRaw(name, e.mtime, e.size));
+    }
+    return index;
 }
 
 // ------------------------------------------------------------- hover preview
@@ -3024,6 +3053,10 @@ public:
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
         m_embPool.setMaxThreadCount(1);
         m_textPool.setMaxThreadCount(1); // search/filter query embeddings
+        m_queryPool.setMaxThreadCount(2); // off-thread search/filter scoring
+        m_colorTimer.setSingleShot(true);
+        m_colorTimer.setInterval(16); // coalesce hue-strip / amount drags
+        connect(&m_colorTimer, &QTimer::timeout, this, [this] { applyFilters(); });
         m_pulseClock.start();
         m_pulseTimer.setInterval(60);
         connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
@@ -3059,12 +3092,13 @@ public:
         return m_embPool.activeThreadCount() == 0 &&
                m_textPool.activeThreadCount() == 0 &&
                m_pool.activeThreadCount() == 0 &&
+               m_queryPool.activeThreadCount() == 0 &&
                m_countPool.activeThreadCount() == 0;
     }
     void prepareClose() {
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
-        m_embPool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear();
+        m_embPool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
         m_preview->closePreview();
     }
     ~FileView() override {
@@ -3076,6 +3110,7 @@ public:
         m_textPool.clear();
         m_pool.clear();
         m_countPool.clear();
+        m_queryPool.clear();
         delete m_preview;
     }
 
@@ -3393,6 +3428,7 @@ public:
                                 return;
                             }
                             m_indexReady = true;
+                            if (m_indexSemanticWant) ensureSemanticIndex();
                             QString q = m_pendingQuery;
                             m_pendingQuery.clear();
                             if (!q.isEmpty()) search(q);
@@ -3417,7 +3453,7 @@ public:
                             } else if (!v->m_searchQuery.isEmpty() &&
                                        v->m_filterQuery.isEmpty() && v->m_colorBucket < 0 &&
                                        (!v->m_indexBuilding ||
-                                        v->m_indexStreamClock.elapsed() >= 300)) {
+                                        v->m_indexStreamClock.elapsed() >= 1000)) {
                                 v->m_indexStreamClock.restart();
                                 v->refreshSearchFromIndex();
                             }
@@ -3435,105 +3471,162 @@ public:
         QVector<float> semEmb;
         bool semPending = false;
         const QString semQuery = query.trimmed();
-        if (semQuery.size() >= 3 && !textEmbeddingCached(semQuery, &semEmb)) {
-            m_searchSemWant = semQuery;
-            semPending = true;
-            pumpTextEmbedding();
+        if (semQuery.size() >= 3) {
+            ensureSemanticIndex();
+            if (!textEmbeddingCached(semQuery, &semEmb)) {
+                m_searchSemWant = semQuery;
+                semPending = true;
+                pumpTextEmbedding();
+            }
         }
         showSearchResults(query, semEmb, semPending);
+    }
+    // Attach CLIP/OCR to the name-only index in the background, once,
+    // when a query long enough for semantic/OCR matching is made.
+    void ensureSemanticIndex() {
+        if (m_indexSemanticReady || m_indexSemanticLoading) return;
+        if (!m_indexReady || m_indexRoot != m_dir) { m_indexSemanticWant = true; return; }
+        m_indexSemanticLoading = true;
+        const quint64 gen = m_indexGen;
+        const QString root = m_dir;
+        QVector<IndexEntry> snapshot = m_index;
+        m_queryPool.start([this, gen, root, snapshot]() mutable {
+            QVector<IndexEntry> filled = attachSemanticData(std::move(snapshot), root);
+            QMetaObject::invokeMethod(this, [this, gen, root, filled = std::move(filled)]() mutable {
+                m_indexSemanticLoading = false;
+                if (gen != m_indexGen || root != m_dir) return;
+                // Index may have grown while attaching: keep the larger
+                // name set and re-attach rather than dropping entries.
+                if (filled.size() < m_index.size()) { ensureSemanticIndex(); return; }
+                m_index = std::move(filled);
+                m_indexSemanticReady = true;
+                if (!m_searchQuery.isEmpty()) refreshSearchFromIndex();
+            }, Qt::QueuedConnection);
+        });
     }
     void refreshSearchFromIndex() {
         if (m_searchQuery.isEmpty() || m_indexRoot != m_dir) return;
         QVector<float> semEmb;
         bool semPending = false;
         const QString semQuery = m_searchQuery.trimmed();
-        if (semQuery.size() >= 3 && !textEmbeddingCached(semQuery, &semEmb)) {
-            m_searchSemWant = semQuery;
-            semPending = true;
-            pumpTextEmbedding();
+        if (semQuery.size() >= 3) {
+            ensureSemanticIndex();
+            if (!textEmbeddingCached(semQuery, &semEmb)) {
+                m_searchSemWant = semQuery;
+                semPending = true;
+                pumpTextEmbedding();
+            }
         }
-        showSearchResults(m_searchQuery, semEmb, semPending);
+        showSearchResults(m_searchQuery, semEmb, semPending, true);
     }
     void rerankSearch() {
         if (!m_indexReady || m_indexRoot != m_dir || m_searchQuery.isEmpty()) return;
         const QString semQuery = m_searchQuery.trimmed();
         QVector<float> semEmb;
         if (semQuery.size() < 3 || !textEmbeddingCached(semQuery, &semEmb)) return;
-        showSearchResults(m_searchQuery, semEmb, false);
+        showSearchResults(m_searchQuery, semEmb, false, true);
     }
-    void showSearchResults(const QString &query, const QVector<float> &semEmb, bool semPending) {
-        QElapsedTimer t; t.start();
-        QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
-        struct Scored { int score; const IndexEntry *e; };
-        QVector<Scored> hits;
-        for (const auto &e : m_index) {
-            int s = scoreMatch(e.nameLower, e.pathLower, tokens);
-            if (!e.ocrText.isEmpty()) {
-                bool all = true;
-                for (const QString &tok : tokens)
-                    if (!e.ocrText.contains(tok)) { all = false; break; }
-                if (all) s = qMax(s, 500);
+    // Scoring runs on the query pool; only the finished top-500 lands on
+    // the UI thread. A generation token drops stale keystrokes, and
+    // streamed index refreshes preserve selection/scroll instead of
+    // resetting them every 300 ms.
+    void showSearchResults(const QString &query, const QVector<float> &semEmb,
+                           bool semPending, bool preserveSelection = false) {
+        const quint64 gen = ++m_searchGen;
+        QVector<IndexEntry> index = m_index; // shared strings/vectors
+        const QString dir = m_dir;
+        const QString selectedPath = preserveSelection && m_selected >= 0 &&
+                                             m_selected < m_entries.size()
+                                         ? m_entries[m_selected].path : QString();
+        const int savedOffset = m_offset;
+        m_queryPool.start([this, gen, query, semEmb, semPending, index, dir,
+                           selectedPath, savedOffset]() mutable {
+            QElapsedTimer t; t.start();
+            QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
+            struct Scored { int score; int idx; };
+            QVector<Scored> hits;
+            for (int i = 0; i < index.size(); ++i) {
+                const IndexEntry &e = index[i];
+                int sc = scoreMatch(e.nameLower, e.pathLower, tokens);
+                if (!e.ocrText.isEmpty()) {
+                    bool all = true;
+                    for (const QString &tok : tokens)
+                        if (!e.ocrText.contains(tok)) { all = false; break; }
+                    if (all) sc = qMax(sc, 500);
+                }
+                if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
+                    float cos = Embed::cosine(semEmb, e.clipEmb);
+                    if (cos > 0.18f) sc = qMax(sc, int(cos * 1000));
+                }
+                if (sc > 0) hits.push_back({sc + (e.isDir ? 5 : 0), i});
             }
-            if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
-                float cos = Embed::cosine(semEmb, e.clipEmb);
-                if (cos > 0.18f) s = qMax(s, int(cos * 1000));
+            auto byScore = [](const Scored &a, const Scored &b) { return a.score > b.score; };
+            if (hits.size() > 500) {
+                std::nth_element(hits.begin(), hits.begin() + 500, hits.end(), byScore);
+                hits.resize(500);
             }
-            if (s > 0) hits.push_back({s + (e.isDir ? 5 : 0), &e});
-        }
-        // Top 500 only: nth_element + sorting the survivors. Which
-        // equal-score hits land inside the boundary is arbitrary, as it
-        // already was with the unstable full sort.
-        auto byScore = [](const Scored &a, const Scored &b) { return a.score > b.score; };
-        if (hits.size() > 500) {
-            std::nth_element(hits.begin(), hits.begin() + 500, hits.end(), byScore);
-            hits.resize(500);
-        }
-        std::sort(hits.begin(), hits.end(), byScore);
-        m_searchMode = true;
-        ++m_generation;
-        QVector<Entry> entries;
-        entries.reserve(hits.size());
-        for (auto &h : hits) {
-            Entry e;
-            e.path = QDir(m_dir).filePath(h.e->rel);
-            e.name = h.e->rel; // show relative path in search results
-            e.isDir = h.e->isDir; e.size = h.e->size;
-            e.mtime = h.e->mtime;
-            e.kind = h.e->kind;
-            e.filterNameLower = h.e->nameLower;
-            e.filterPathLower = e.name.toLower();
-            // Lexical only (no stat): suffix of the bare filename.
-            e.filterExtLower = QFileInfo(h.e->nameLower).suffix();
-            e.filterMetaReady = true;
-            entries.push_back(std::move(e));
-        }
-        m_entries = std::move(entries);
-        m_baseEntries = m_entries;
-        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) { applyFilters(); return; }
-        m_selected = m_entries.isEmpty() ? -1 : 0;
-        m_anchor = m_selected;
-        m_selection.clear();
-        if (m_selected >= 0) m_selection.insert(m_selected);
-        m_offset = 0;
-        updateScroll(); update();
-        if (semPending) {
-            emit status(QString("%1 name matches for \"%2\" · semantic ranking…")
-                            .arg(m_entries.size()).arg(query));
-        } else {
-            emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
-                            .arg(m_entries.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
-        }
+            std::sort(hits.begin(), hits.end(), byScore);
+            QVector<Entry> entries;
+            entries.reserve(hits.size());
+            for (const Scored &h : hits) {
+                const IndexEntry &ie = index[h.idx];
+                Entry e;
+                e.path = QDir(dir).filePath(ie.rel);
+                e.name = ie.rel; // show relative path in search results
+                e.isDir = ie.isDir; e.size = ie.size;
+                e.mtime = ie.mtime;
+                e.kind = ie.kind;
+                e.filterNameLower = ie.nameLower;
+                e.filterPathLower = e.name.toLower();
+                e.filterExtLower = QFileInfo(ie.nameLower).suffix();
+                e.filterMetaReady = true;
+                entries.push_back(std::move(e));
+            }
+            const qint64 elapsed = t.elapsed();
+            const int indexSize = index.size();
+            QMetaObject::invokeMethod(this, [this, gen, query, semPending,
+                                             entries = std::move(entries),
+                                             selectedPath, savedOffset,
+                                             elapsed, indexSize]() mutable {
+                if (gen != m_searchGen) return; // newer keystroke owns the view
+                m_searchMode = true;
+                ++m_generation;
+                m_entries = std::move(entries);
+                m_baseEntries = m_entries;
+                if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) { applyFilters(); return; }
+                m_selected = m_entries.isEmpty() ? -1 : 0;
+                if (!selectedPath.isEmpty())
+                    for (int i = 0; i < m_entries.size(); ++i)
+                        if (m_entries[i].path == selectedPath) { m_selected = i; break; }
+                m_anchor = m_selected;
+                m_selection.clear();
+                if (m_selected >= 0) m_selection.insert(m_selected);
+                m_offset = selectedPath.isEmpty() ? 0 : savedOffset;
+                updateScroll();
+                if (!selectedPath.isEmpty())
+                    m_scroll->setValue(qMin(m_offset, m_scroll->maximum()));
+                update();
+                requestVisibleThumbs();
+                if (semPending) {
+                    emit status(QString("%1 name matches for \"%2\" · semantic ranking…")
+                                    .arg(m_entries.size()).arg(query));
+                } else {
+                    emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
+                                    .arg(m_entries.size()).arg(query).arg(elapsed).arg(indexSize));
+                }
+            }, Qt::QueuedConnection);
+        });
     }
     void invalidateIndex() {
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_indexGen;
+        ++m_searchGen; ++m_filterGen; // stale query results never land
+        m_indexSemanticReady = m_indexSemanticLoading = m_indexSemanticWant = false;
         m_index.clear();
         m_indexRoot.clear();
         m_pendingQuery.clear();
         m_searchSemWant.clear();
         m_filterSemWant.clear();
-        m_packCache.clear();
-        m_packCacheOrder.clear();
         m_indexReady = false;
     }
     bool hoverPath(const QString &path) { // for --hover-shot diagnostics
@@ -3544,7 +3637,7 @@ public:
     // Ctrl+I fuzzy filter + colour filter over the current listing
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
-        if (query.trimmed().isEmpty()) m_dupGroup.clear();
+        if (query.trimmed().isEmpty()) { m_dupGroup.clear(); if (m_dupCancel) m_dupCancel->store(true); }
         m_filterQuery = query.trimmed();
         applyFilters();
     }
@@ -3552,8 +3645,41 @@ public:
         m_colorBucket = bucket;
         m_colorMinFrac = minFrac;
         m_colorName = name;
-        applyFilters();
+        m_colorTimer.start(); // coalesce hue/amount drags (16 ms)
     }
+    // Colour/tag/similarity inputs for one entry, worker-thread safe:
+    // never touches QPixmap. Uses the UI-captured thumb image when given,
+    // otherwise reads the folder pack (shared single-pass index, pread).
+    static bool ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbImages,
+                                  QHash<QString, PreviewPack> &packCache,
+                                  QImage *imgOut = nullptr) {
+        if (e.colorKnown) {
+            if (imgOut) *imgOut = thumbImages.value(e.path);
+            return true;
+        }
+        QImage img = thumbImages.value(e.path);
+        if (img.isNull()) {
+            const QString dir = QFileInfo(e.path).absolutePath();
+            auto it = packCache.find(dir);
+            if (it == packCache.end()) {
+                PreviewPack pack;
+                pack.load(dir);
+                if (packCache.size() >= 64) packCache.clear();
+                it = packCache.insert(dir, pack);
+            }
+            img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
+        }
+        if (img.isNull()) return false;
+        e.colorHist = colorHistogram(img);
+        e.stats = imageStats(img);
+        e.colorKnown = true;
+        if (imgOut) *imgOut = img;
+        return true;
+    }
+    // Filter scoring (incl. colour decode/histograms and similarity
+    // descriptors) runs on the query pool over a snapshot; generation +
+    // pending coalescing mean stale keystrokes/hue drags never land.
+    // Scoring logic is identical to the old UI-thread loop.
     void applyFilters() {
         // Merge back thumbnails/colours generated while filtered.
         QHash<QString, int> prevIndex;
@@ -3576,21 +3702,14 @@ public:
         }
         if (m_filterQuery.isEmpty() && m_colorBucket < 0 && !m_simActive &&
             m_dupGroup.isEmpty()) {
-            // Nothing to score (tag/sem/indexed tokens only come from the
-            // query; hidden/type filtering happened at load time), so the
-            // base listing is the result, in order. Selection/scroll tail
-            // below is shared with the scored path.
+            ++m_filterGen; m_filterPending = false;
             m_filterSemWant.clear();
             m_entries = m_baseEntries;
-        } else {
-        struct Scored { float score; int index; };
-        QVector<Scored> hits;
+            finishFilterApply(false);
+            return;
+        }
+        if (m_filterRunning) { m_filterPending = true; return; }
         FilterSpec spec = parseFilterQuery();
-        const QStringList &tokens = spec.tokens;
-        const QStringList &tagTokens = spec.tagTokens;
-        const QVector<FilterToken> compiledTokens = compileFilterTokens(tokens);
-        const bool indexedOnly = spec.indexedOnly;
-        const bool semExplicit = spec.semExplicit;
         QVector<float> semEmb;
         bool semPending = false;
         if (!spec.semQuery.isEmpty()) {
@@ -3604,98 +3723,177 @@ public:
         } else {
             m_filterSemWant.clear();
         }
-        for (int ei = 0; ei < m_baseEntries.size(); ++ei) {
-            Entry &e = m_baseEntries[ei];
-            // Default: semantic/tag/similarity filtering skips unindexed
-            // media (name-only matches for other kinds still show).
-            bool semanticFilter = indexedOnly || !semEmb.isEmpty() ||
-                                  !tagTokens.isEmpty() || m_simActive;
-            if (semanticFilter &&
-                (e.kind == Kind::Image || e.kind == Kind::Video) &&
-                e.dinoEmb.isEmpty() && e.clipEmb.isEmpty())
-                continue;
-            float score = 1.0f;
-            if (!tokens.isEmpty()) {
-                int sc = filterScoreEntry(e, compiledTokens);
-                if (sc == 0 && semEmb.isEmpty()) continue;
-                score = float(sc); // 0 = name miss; semantic may rescue below
-            }
-            for (const QString &tag : tagTokens) {
-                if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
-                if (!ensureColor(e)) { score = -1; break; }
-                float ts = tagScore(e.stats, tag);
-                if (ts < 0.08f) { score = -1; break; } // unknown tag or too weak
-                score = tokens.isEmpty() && m_colorBucket < 0 ? ts * 1000.0f : score + ts * 500.0f;
-            }
-            if (score < 0) continue;
-            if (m_simActive) {
-                if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                if (!m_simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
-                    float cos = Embed::cosine(m_simDino, e.dinoEmb);
-                    if (!m_simClip.isEmpty() && !e.clipEmb.isEmpty())
-                        cos = 0.65f * cos + 0.35f * Embed::cosine(m_simClip, e.clipEmb);
-                    if (cos < 0.42f && e.path != m_simRefPath) continue;
-                    score = cos * 1000.0f;
-                } else {
-                    if (!ensureColor(e) || e.thumb.isNull()) continue;
-                    float dist = simDistance(m_simDesc,
-                                             simDescriptor(e.thumb.toImage(), e.colorHist));
-                    if (dist > 0.42f && e.path != m_simRefPath) continue;
-                    score = (1.0f - dist) * 1000.0f;
+        const bool needColor = m_colorBucket >= 0 || !spec.tagTokens.isEmpty() || m_simActive;
+        QHash<QString, QImage> thumbImages;
+        if (needColor)
+            for (const Entry &e : m_baseEntries)
+                if (!e.colorKnown && !e.thumb.isNull())
+                    thumbImages.insert(e.path, e.thumb.toImage());
+        const quint64 gen = ++m_filterGen;
+        m_filterRunning = true;
+        QVector<Entry> base = m_baseEntries;
+        const int colorBucket = m_colorBucket;
+        const float colorMinFrac = m_colorMinFrac;
+        const QString colorName = m_colorName, filterQuery = m_filterQuery;
+        const bool simActive = m_simActive;
+        const SimDesc simDesc = m_simDesc;
+        const QVector<float> simDino = m_simDino, simClip = m_simClip;
+        const QString simRefPath = m_simRefPath;
+        const QHash<QString, int> dupGroup = m_dupGroup;
+        QHash<QString, SimDesc> simCache = m_simCache;
+        m_queryPool.start([this, gen, spec, semEmb, semPending, base, thumbImages,
+                           colorBucket, colorMinFrac, colorName, filterQuery,
+                           simActive, simDesc, simDino, simClip, simRefPath,
+                           dupGroup, simCache]() mutable {
+            const QStringList &tokens = spec.tokens;
+            const QStringList &tagTokens = spec.tagTokens;
+            const QVector<FilterToken> compiledTokens = compileFilterTokens(tokens);
+            QHash<QString, PreviewPack> packCache;
+            QHash<QString, SimDesc> newSimDescs;
+            struct Scored { float score; int index; };
+            QVector<Scored> hits;
+            for (int ei = 0; ei < base.size(); ++ei) {
+                Entry &e = base[ei];
+                bool semanticFilter = spec.indexedOnly || !semEmb.isEmpty() ||
+                                      !tagTokens.isEmpty() || simActive;
+                if (semanticFilter &&
+                    (e.kind == Kind::Image || e.kind == Kind::Video) &&
+                    e.dinoEmb.isEmpty() && e.clipEmb.isEmpty())
+                    continue;
+                float score = 1.0f;
+                if (!tokens.isEmpty()) {
+                    int sc = filterScoreEntry(e, compiledTokens);
+                    if (sc == 0 && semEmb.isEmpty()) continue;
+                    score = float(sc);
                 }
-            }
-            if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
-                float cos = Embed::cosine(semEmb, e.clipEmb);
-                if (semExplicit) {
-                    if (cos < 0.12f) continue;
-                    score = cos * 1000.0f;
-                } else if (cos > 0.18f) {
-                    score = qMax(score, cos * 1000.0f); // meaning can rescue unnamed files
+                for (const QString &tag : tagTokens) {
+                    if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
+                    if (!ensureColorWorker(e, thumbImages, packCache)) { score = -1; break; }
+                    float ts = tagScore(e.stats, tag);
+                    if (ts < 0.08f) { score = -1; break; }
+                    score = tokens.isEmpty() && colorBucket < 0 ? ts * 1000.0f : score + ts * 500.0f;
                 }
-            } else if (semExplicit) continue;
-            if (m_colorBucket >= 0) {
-                if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                if (!ensureColor(e)) continue; // no preview yet: colour unknown
-                float cs = colorMatchScore(e.colorHist, m_colorBucket);
-                if (cs < m_colorMinFrac) continue;
-                score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
+                if (score < 0) continue;
+                if (simActive) {
+                    if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+                    if (!simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
+                        float cos = Embed::cosine(simDino, e.dinoEmb);
+                        if (!simClip.isEmpty() && !e.clipEmb.isEmpty())
+                            cos = 0.65f * cos + 0.35f * Embed::cosine(simClip, e.clipEmb);
+                        if (cos < 0.42f && e.path != simRefPath) continue;
+                        score = cos * 1000.0f;
+                    } else {
+                        const QString cacheKey = e.path + QChar(0x1f) +
+                            QString::number(e.mtime) + QChar(0x1f) + QString::number(e.size);
+                        auto cit = simCache.constFind(cacheKey);
+                        SimDesc desc;
+                        if (cit != simCache.constEnd()) {
+                            desc = cit.value();
+                            if (!e.colorKnown) ensureColorWorker(e, thumbImages, packCache);
+                        } else {
+                            QImage img;
+                            if (!ensureColorWorker(e, thumbImages, packCache, &img) ||
+                                img.isNull())
+                                continue;
+                            desc = simDescriptor(img, e.colorHist);
+                            newSimDescs.insert(cacheKey, desc);
+                        }
+                        float dist = simDistance(simDesc, desc);
+                        if (dist > 0.42f && e.path != simRefPath) continue;
+                        score = (1.0f - dist) * 1000.0f;
+                    }
+                }
+                if (!semEmb.isEmpty() && !e.clipEmb.isEmpty()) {
+                    float cos = Embed::cosine(semEmb, e.clipEmb);
+                    if (spec.semExplicit) {
+                        if (cos < 0.12f) continue;
+                        score = cos * 1000.0f;
+                    } else if (cos > 0.18f) {
+                        score = qMax(score, cos * 1000.0f);
+                    }
+                } else if (spec.semExplicit) continue;
+                if (colorBucket >= 0) {
+                    if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+                    if (!ensureColorWorker(e, thumbImages, packCache)) continue;
+                    float cs = colorMatchScore(e.colorHist, colorBucket);
+                    if (cs < colorMinFrac) continue;
+                    score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
+                }
+                if (score <= 0 && !tokens.isEmpty() && !e.ocrText.isEmpty()) {
+                    bool all = true;
+                    for (const QString &t : tokens)
+                        if (!e.ocrText.contains(t)) { all = false; break; }
+                    if (all) score = 500.0f;
+                }
+                if (!dupGroup.isEmpty()) {
+                    auto it = dupGroup.constFind(e.path);
+                    if (it == dupGroup.constEnd()) continue;
+                    score = 100000.0f - it.value() * 1000.0f + score;
+                }
+                if (score <= 0) continue;
+                hits.push_back({score, ei});
             }
-            if (score <= 0 && !tokens.isEmpty() && !e.ocrText.isEmpty()) {
-                bool all = true;
-                for (const QString &t : tokens)
-                    if (!e.ocrText.contains(t)) { all = false; break; }
-                if (all) score = 500.0f; // text inside the image matches
-            }
-            if (!m_dupGroup.isEmpty()) {
-                auto it = m_dupGroup.constFind(e.path);
-                if (it == m_dupGroup.constEnd()) continue;
-                score = 100000.0f - it.value() * 1000.0f + score;
-            }
-            if (score <= 0) continue;
-            hits.push_back({score, ei});
-        }
-        if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty() ||
-            m_simActive || !semEmb.isEmpty())
-            std::sort(hits.begin(), hits.end(),
-                      [](const Scored &a, const Scored &b) { return a.score > b.score; });
-        m_entries.clear();
-        m_entries.reserve(hits.size());
-        for (const Scored &h : hits) m_entries.push_back(m_baseEntries[h.index]);
-        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) {
-            QString what = m_filterQuery;
-            if (m_colorBucket >= 0)
-                what += (what.isEmpty() ? "" : " + ") + m_colorName +
-                        QString(" ≥%1%").arg(int(m_colorMinFrac * 100));
-            emit status(QString("Filter \"%1\": %2 of %3 shown%4")
-                            .arg(what).arg(m_entries.size()).arg(m_baseEntries.size())
-                            .arg(semPending ? " · semantic ranking…" : ""));
-        }
-        } // scored path
+            if (!tokens.isEmpty() || colorBucket >= 0 || !tagTokens.isEmpty() ||
+                simActive || !semEmb.isEmpty())
+                std::sort(hits.begin(), hits.end(),
+                          [](const Scored &a, const Scored &b) { return a.score > b.score; });
+            QVector<Entry> result;
+            result.reserve(hits.size());
+            for (const Scored &h : hits) result.push_back(base[h.index]);
+            QMetaObject::invokeMethod(this, [this, gen, semPending, filterQuery,
+                                             colorBucket, colorName,
+                                             base = std::move(base),
+                                             result = std::move(result),
+                                             newSimDescs = std::move(newSimDescs)]() mutable {
+                m_filterRunning = false;
+                if (gen != m_filterGen || m_filterPending) {
+                    m_filterPending = false;
+                    applyFilters(); // latest state wins
+                    return;
+                }
+                // Merge worker-computed colour/stats + descriptors back.
+                QHash<QString, int> baseIndex;
+                baseIndex.reserve(m_baseEntries.size() * 2);
+                for (int i = 0; i < m_baseEntries.size(); ++i)
+                    baseIndex.insert(m_baseEntries[i].path, i);
+                for (const Entry &e : base) {
+                    if (!e.colorKnown) continue;
+                    auto it = baseIndex.constFind(e.path);
+                    if (it == baseIndex.constEnd()) continue;
+                    Entry &dst = m_baseEntries[it.value()];
+                    if (!dst.colorKnown) {
+                        dst.colorHist = e.colorHist; dst.stats = e.stats;
+                        dst.colorKnown = true;
+                    }
+                }
+                if (m_simCache.size() + newSimDescs.size() > 8192) m_simCache.clear();
+                for (auto it = newSimDescs.constBegin(); it != newSimDescs.constEnd(); ++it)
+                    m_simCache.insert(it.key(), it.value());
+                // Keep thumbs that landed while scoring ran.
+                QHash<QString, QPixmap> liveThumbs;
+                for (const Entry &e : m_entries)
+                    if (!e.thumb.isNull()) liveThumbs.insert(e.path, e.thumb);
+                for (Entry &e : result)
+                    if (e.thumb.isNull()) e.thumb = liveThumbs.value(e.path);
+                m_entries = std::move(result);
+                if (!filterQuery.isEmpty() || colorBucket >= 0) {
+                    QString what = filterQuery;
+                    if (colorBucket >= 0)
+                        what += (what.isEmpty() ? "" : " + ") + colorName +
+                                QString(" ≥%1%").arg(int(m_colorMinFrac * 100));
+                    emit status(QString("Filter \"%1\": %2 of %3 shown%4")
+                                    .arg(what).arg(m_entries.size()).arg(m_baseEntries.size())
+                                    .arg(semPending ? " · semantic ranking…" : ""));
+                }
+                finishFilterApply(true);
+            }, Qt::QueuedConnection);
+        });
+    }
+    void finishFilterApply(bool /*scored*/) {
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_anchor = m_selected;
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(m_selected);
-        // tag: tokens only exist inside a non-empty query, covered above.
         bool active = !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
                       m_simActive;
         if (active && !m_filterWasActive) m_savedScroll = m_offset;
@@ -3707,37 +3905,6 @@ public:
             m_savedScroll = -1;
         }
         update(); requestVisibleThumbs();
-    }
-    bool ensureColor(Entry &e) {
-        if (e.colorKnown) return true;
-        if (!e.thumb.isNull()) {
-            QImage img = e.thumb.toImage();
-            e.colorHist = colorHistogram(img);
-            e.stats = imageStats(img);
-            e.colorKnown = true;
-            return true;
-        }
-        // Search results have no thumb loaded: read it from that folder's pack.
-        QString dir = QFileInfo(e.path).absolutePath();
-        auto it = m_packCache.find(dir);
-        if (it == m_packCache.end()) {
-            PreviewPack pack;
-            pack.load(dir);
-            const int kMaxPackCache = 16;
-            while (m_packCache.size() >= kMaxPackCache && !m_packCacheOrder.isEmpty())
-                m_packCache.remove(m_packCacheOrder.takeFirst());
-            it = m_packCache.insert(dir, pack);
-            m_packCacheOrder.append(dir);
-        } else {
-            m_packCacheOrder.removeAll(dir);
-            m_packCacheOrder.append(dir);
-        }
-        QImage img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
-        if (img.isNull()) return false;
-        e.colorHist = colorHistogram(img);
-        e.stats = imageStats(img);
-        e.colorKnown = true;
-        return true;
     }
 
 static QVector<float> embFromBytes(const QByteArray &b) { return embFromBytesFwd(b); }
@@ -5588,8 +5755,6 @@ public:
 private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
-    QHash<QString, PreviewPack> m_packCache;
-    QStringList m_packCacheOrder;
     SortMode m_sortMode = SortMode::Name;
     bool m_dirsFirst = true;
     PreviewPack m_pack;
@@ -5631,6 +5796,7 @@ private:
     QSet<QString> m_forceRegen;
     QSet<QString> m_thumbFailed; // bounded negative cache, see requestVisibleThumbs
     QHash<QString, int> m_dupGroup;
+    std::shared_ptr<std::atomic<bool>> m_dupCancel;
     double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
     QElapsedTimer m_typeTimer;
@@ -5645,6 +5811,13 @@ private:
     quint64 m_indexGen = 0;
     std::shared_ptr<std::atomic<bool>> m_indexCancel;
     QThreadPool m_textPool;
+    QThreadPool m_queryPool;
+    QTimer m_colorTimer;
+    quint64 m_searchGen = 0, m_filterGen = 0;
+    bool m_filterRunning = false, m_filterPending = false;
+    bool m_indexSemanticReady = false, m_indexSemanticLoading = false;
+    bool m_indexSemanticWant = false;
+    QHash<QString, SimDesc> m_simCache; // path+mtime+size -> descriptor
     QHash<QString, QVector<float>> m_textCache;
     QList<QString> m_textCacheOrder;
     QString m_textRunning, m_searchSemWant, m_filterSemWant;
@@ -7883,6 +8056,24 @@ int main(int argc, char **argv) {
         }
         printf("pack: %d readRaw, %lld bytes in %lld ms\n", reads,
                (long long)bytes, (long long)t.elapsed());
+        return 0;
+    }
+    if (args.contains("--bench-index")) {
+        int i = args.indexOf("--bench-index");
+        QString root = args.value(i + 1);
+        bool semantic = args.value(i + 2) == "semantic";
+        QElapsedTimer t; t.start();
+        auto index = buildIndex(root, true, nullptr, nullptr, {}, semantic);
+        qint64 buildMs = t.elapsed();
+        qint64 clipBytes = 0, ocrBytes = 0;
+        for (const auto &e : index) {
+            clipBytes += e.clipEmb.size() * 4;
+            ocrBytes += e.ocrText.size() * 2;
+        }
+        printf("index%s: %lld entries in %lld ms, clip %lld KB, ocr %lld KB\n",
+               semantic ? " (semantic)" : " (name-only)",
+               (long long)index.size(), (long long)buildMs,
+               (long long)(clipBytes / 1024), (long long)(ocrBytes / 1024));
         return 0;
     }
     if (args.contains("--bench-filter")) {
