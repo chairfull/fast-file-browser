@@ -5101,6 +5101,8 @@ signals:
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
     void embedProgress(int done, int total);
+    void personTabRequested(const QVector<Entry> &entries, const QString &label,
+                            const QVector<float> &emb);
     void duplicatesReady(const QHash<QString, int> &groups,
                          const QVector<Entry> &entries);
 
@@ -6111,7 +6113,8 @@ protected:
                             hits.push_back(en);
                             break;
                         }
-                setVirtualEntries(hits, "👤 Person");
+                QString pname = faceNameFor(ref, true);
+                emit personTabRequested(hits, "👤 " + pname, ref);
                 emit status(QString("Person: %1 matches in folder").arg(hits.size()));
             });
         if (e.kind == Kind::Image || e.kind == Kind::Video) {
@@ -8212,6 +8215,12 @@ public:
             }
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
+        connect(v, &FileView::personTabRequested, this,
+                [this](const QVector<Entry> &entries, const QString &label,
+                       const QVector<float> &emb) {
+                    FileView *nv = addVirtualTab(entries, label);
+                    if (nv) nv->setPersonEmb(emb);
+                });
         connect(v, &FileView::duplicatesReady, this,
                 [this](const QHash<QString, int> &groups,
                        const QVector<Entry> &entries) {
