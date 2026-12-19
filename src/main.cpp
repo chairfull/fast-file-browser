@@ -2830,59 +2830,173 @@ static QString pinboardDir() {
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
            "/photon/pinboards";
 }
-// Global hash cache: sha256 -> cached records, so externally moved files
-// never need re-indexing.
-static QString hashCachePath() {
+// Global embedding cache: content/metadata key -> dino/clip records, so
+// externally moved files never need re-indexing. Append-only JSON-lines
+// log (hash-cache.log) with periodic compaction; the legacy whole-file
+// hash-cache.json is read once as a migration source. OCR text and face
+// embeddings are NOT stored globally (plaintext/biometric leak outside
+// a vault): they live only in the per-folder pack, and legacy records
+// carrying them are stripped on load. Lookup is metadata-first
+// (dev/inode/size/mtime); full-file SHA-256 only on a metadata miss and
+// only for files up to 256 MB -- a multi-GB video is never read whole
+// just to find its poster embeddings.
+static QString hashCacheDir() {
+    const QString override = qEnvironmentVariable("PHOTON_HASH_CACHE_DIR");
+    if (!override.isEmpty()) return QDir::cleanPath(override);
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
-           "/photon/hash-cache.json";
+           "/photon";
 }
+static QString hashCacheLogPath() { return hashCacheDir() + "/hash-cache.log"; }
+static QString hashCacheLegacyPath() { return hashCacheDir() + "/hash-cache.json"; }
 static QMutex &hashCacheMutex() { static QMutex m; return m; }
 struct HashCacheState {
     bool loaded = false;
-    bool dirty = false;
-    int pending = 0;
-    QJsonObject records;
+    QHash<QString, QJsonObject> records; // sha or "meta:..." -> record
+    QHash<QString, QString> metaToKey;   // metadata key -> record key
+    QStringList order;                   // LRU, oldest first
+    qint64 logLines = 0;
 };
 static HashCacheState &hashCacheState() { static HashCacheState s; return s; }
+static QJsonObject hashCacheSanitize(QJsonObject rec) {
+    rec.remove("ocr"); rec.remove("faces");
+    return rec;
+}
+static void hashCacheTouchLocked(HashCacheState &st, const QString &key) {
+    st.order.removeAll(key);
+    st.order.append(key);
+    const int kMaxRecords = 50000;
+    while (st.records.size() > kMaxRecords && !st.order.isEmpty()) {
+        const QString victim = st.order.takeFirst();
+        st.records.remove(victim);
+        for (auto it = st.metaToKey.begin(); it != st.metaToKey.end();)
+            it = it.value() == victim ? st.metaToKey.erase(it) : std::next(it);
+    }
+}
 static void hashCacheLoadLocked(HashCacheState &st) {
     if (st.loaded) return;
     st.loaded = true;
-    QFile f(hashCachePath());
-    if (!f.open(QIODevice::ReadOnly)) return;
-    st.records = QJsonDocument::fromJson(f.readAll()).object();
-}
-static bool hashCacheFlushLocked(HashCacheState &st) {
-    if (!st.loaded || !st.dirty) return true;
-    QDir().mkpath(QFileInfo(hashCachePath()).absolutePath());
-    QSaveFile f(hashCachePath());
-    if (!f.open(QIODevice::WriteOnly)) return false;
-    f.write(QJsonDocument(st.records).toJson(QJsonDocument::Compact));
-    if (!f.commit()) return false;
-    st.dirty = false;
-    st.pending = 0;
-    return true;
-}
-static void hashCacheFlush() {
-    QMutexLocker lock(&hashCacheMutex());
-    HashCacheState &st = hashCacheState();
-    if (hashCacheFlushLocked(st)) return;
-    st.pending = 0;
-}
-static void hashCacheStore(const QString &sha, const QJsonObject &rec) {
-    QMutexLocker lock(&hashCacheMutex());
-    HashCacheState &st = hashCacheState();
-    hashCacheLoadLocked(st);
-    st.records.insert(sha, rec);
-    st.dirty = true;
-    if (++st.pending >= 64) {
-        if (!hashCacheFlushLocked(st)) st.pending = 0;
+    QFile legacy(hashCacheLegacyPath());
+    if (legacy.open(QIODevice::ReadOnly)) {
+        const QJsonObject obj = QJsonDocument::fromJson(legacy.readAll()).object();
+        for (auto it = obj.constBegin(); it != obj.constEnd(); ++it) {
+            st.records.insert(it.key(), hashCacheSanitize(it.value().toObject()));
+            st.order.append(it.key());
+        }
+    }
+    QFile log(hashCacheLogPath());
+    if (log.open(QIODevice::ReadOnly)) {
+        while (!log.atEnd()) {
+            const QByteArray line = log.readLine().trimmed();
+            if (line.isEmpty()) continue;
+            ++st.logLines;
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            const QString key = o["k"].toString();
+            if (!key.isEmpty() && o.contains("r")) {
+                st.records.insert(key, hashCacheSanitize(o["r"].toObject()));
+                st.order.removeAll(key); st.order.append(key);
+            }
+            const QString meta = o["m"].toString();
+            if (!meta.isEmpty() && !key.isEmpty()) st.metaToKey.insert(meta, key);
+        }
     }
 }
-static QJsonObject hashCacheLookup(const QString &sha) {
+static void hashCacheAppendLocked(HashCacheState &st, const QString &key,
+                                  const QJsonObject *rec, const QString &meta) {
+    QDir().mkpath(hashCacheDir());
+    QFile f(hashCacheLogPath());
+    if (!f.open(QIODevice::Append)) return;
+    QJsonObject o;
+    o["k"] = key;
+    if (rec) o["r"] = *rec;
+    if (!meta.isEmpty()) o["m"] = meta;
+    f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+    f.write("\n");
+    f.flush(); // append is the durability point; no whole-file rewrite
+    ++st.logLines;
+}
+// Compact when the log is mostly superseded lines. Runs under the cache
+// mutex on a worker thread; appends already made the data durable, so
+// close never blocks on this.
+static void hashCacheCompactLocked(HashCacheState &st) {
+    if (st.logLines <= qMax<qint64>(4096, st.records.size() * 2)) return;
+    QDir().mkpath(hashCacheDir());
+    QSaveFile f(hashCacheLogPath());
+    if (!f.open(QIODevice::WriteOnly)) return;
+    qint64 lines = 0;
+    for (const QString &key : st.order) {
+        auto it = st.records.constFind(key);
+        if (it == st.records.constEnd()) continue;
+        QJsonObject o; o["k"] = key; o["r"] = it.value();
+        f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        f.write("\n"); ++lines;
+    }
+    for (auto it = st.metaToKey.constBegin(); it != st.metaToKey.constEnd(); ++it) {
+        if (!st.records.contains(it.value())) continue;
+        QJsonObject o; o["k"] = it.value(); o["m"] = it.key();
+        f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        f.write("\n"); ++lines;
+    }
+    if (f.commit()) st.logLines = lines;
+}
+static void hashCacheFlushAsync() {
+    (void)QtConcurrent::run([] {
+        QMutexLocker lock(&hashCacheMutex());
+        HashCacheState &st = hashCacheState();
+        hashCacheLoadLocked(st);
+        hashCacheCompactLocked(st);
+    });
+}
+static QString hashCacheMetaKey(const QString &path) {
+    struct stat st{};
+    if (::stat(QFile::encodeName(path).constData(), &st) != 0) return {};
+    return QString("meta:%1:%2:%3:%4.%5")
+        .arg(qulonglong(st.st_dev)).arg(qulonglong(st.st_ino))
+        .arg(qint64(st.st_size)).arg(qint64(st.st_mtim.tv_sec))
+        .arg(qint64(st.st_mtim.tv_nsec));
+}
+static QJsonObject hashCacheLookup(const QString &key) {
+    if (key.isEmpty()) return {};
     QMutexLocker lock(&hashCacheMutex());
     HashCacheState &st = hashCacheState();
     hashCacheLoadLocked(st);
-    return st.records.value(sha).toObject();
+    auto it = st.records.constFind(key);
+    if (it == st.records.constEnd()) return {};
+    hashCacheTouchLocked(st, key);
+    return it.value();
+}
+static QJsonObject hashCacheLookupMeta(const QString &metaKey) {
+    if (metaKey.isEmpty()) return {};
+    QMutexLocker lock(&hashCacheMutex());
+    HashCacheState &st = hashCacheState();
+    hashCacheLoadLocked(st);
+    const QString key = st.metaToKey.value(metaKey);
+    auto it = key.isEmpty() ? st.records.constEnd() : st.records.constFind(key);
+    if (it == st.records.constEnd()) return {};
+    hashCacheTouchLocked(st, key);
+    return it.value();
+}
+// Store under sha (or metaKey itself for large files never hashed) and
+// remember the metadata mapping so the next lookup needs no file read.
+static void hashCacheStore(const QString &key, const QJsonObject &recIn,
+                           const QString &metaKey = QString()) {
+    if (key.isEmpty()) return;
+    const QJsonObject rec = hashCacheSanitize(recIn);
+    QMutexLocker lock(&hashCacheMutex());
+    HashCacheState &st = hashCacheState();
+    hashCacheLoadLocked(st);
+    const bool isNew = !st.records.contains(key) ||
+                       st.records.value(key) != rec;
+    st.records.insert(key, rec);
+    hashCacheTouchLocked(st, key);
+    const bool metaNew = !metaKey.isEmpty() && st.metaToKey.value(metaKey) != key;
+    if (!metaKey.isEmpty()) st.metaToKey.insert(metaKey, key);
+    if (isNew || metaNew)
+        hashCacheAppendLocked(st, key, isNew ? &rec : nullptr,
+                              metaNew ? metaKey : QString());
+}
+static void hashCacheResetForTest() {
+    QMutexLocker lock(&hashCacheMutex());
+    hashCacheState() = HashCacheState();
 }
 static QString fileSha256(const QString &path) {
     QFile f(path);
@@ -4012,14 +4126,21 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     const qint64 mtime = e.mtime, size = e.size;
                     const Kind kind = e.kind;
                     m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
-                        if (gen != m_embGen) return;
+                        if (gen != m_embGen.load()) return;
                         QElapsedTimer indexTimer; indexTimer.start();
                         QVector<float> dino, clip;
                         QVector<QVector<float>> cachedFaces;
                         QString cachedOcr;
-                        QString sha = fileSha256(path);
-                        QJsonObject cached = sha.isEmpty() ? QJsonObject()
-                                                           : hashCacheLookup(sha);
+                        // Metadata first: no file read on a hit. Hash
+                        // only on a miss, and never read a huge file
+                        // whole for the cache (meta key suffices).
+                        const QString metaKey = hashCacheMetaKey(path);
+                        QJsonObject cached = hashCacheLookupMeta(metaKey);
+                        QString sha;
+                        if (cached.isEmpty() && size <= 256 * 1024 * 1024) {
+                            sha = fileSha256(path);
+                            if (!sha.isEmpty()) cached = hashCacheLookup(sha);
+                        }
                         bool hashHit = !cached.isEmpty();
                         if (hashHit) {
                             dino = embFromBytes(QByteArray::fromBase64(
@@ -4035,12 +4156,14 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             }
                         }
                         QImage img;
-                        if (!hashHit)
-                            img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
+                        // OCR/face are not in the global cache, so a
+                        // hit may still need a decode for face work.
+                        if (!hashHit || (needFace && cachedFaces.isEmpty()))
+                            img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize.load())
                                                       : makeVideoPoster(path);
                         if (!img.isNull()) {
-                            if (needDino) dino = Embed::image(img, Embed::Model::Dino);
-                            if (needClip) clip = Embed::image(img, Embed::Model::Clip);
+                            if (needDino && dino.isEmpty()) dino = Embed::image(img, Embed::Model::Dino);
+                            if (needClip && clip.isEmpty()) clip = Embed::image(img, Embed::Model::Clip);
                         }
                         // Thermal pause only when inference/OCR actually
                         // ran (or is about to): a pure hash-cache hit did
@@ -4057,24 +4180,20 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         QString ocr = !cachedOcr.isEmpty() ? cachedOcr
                                       : needOcr ? ocrImage(path) : QString();
                         if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
-                        if (!sha.isEmpty() && !hashHit) {
+                        {
+                            // Embeddings only globally; OCR/face stay
+                            // in the folder pack (vault safety).
                             QJsonObject rec;
                             rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
                             rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
-                            rec["ocr"] = ocr;
-                            QJsonArray fa;
-                            for (const auto &v : faceEmbs) {
-                                QJsonArray fv;
-                                for (float x : v) fv.append(double(x));
-                                fa.append(fv);
-                            }
-                            rec["faces"] = fa;
-                            hashCacheStore(sha, rec);
+                            const QString key = !sha.isEmpty() ? sha : metaKey;
+                            if (!key.isEmpty() && (!dino.isEmpty() || !clip.isEmpty()))
+                                hashCacheStore(key, rec, metaKey);
                         }
                         g_indexMsTotal += indexTimer.elapsed();
                         ++g_indexCount;
                         QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
-                            if (gen != m_embGen) return;
+                            if (gen != m_embGen.load()) return;
                             if (!dino.isEmpty())
                                 PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
                                                             name, mtime, size, embToBytes(dino));
@@ -4122,7 +4241,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                     break;
                                 }
                             ++m_embDone;
-                            if (m_embDone >= m_embTotal) hashCacheFlush();
+                            if (m_embDone >= m_embTotal) hashCacheFlushAsync();
                             if (!dirty.isEmpty()) update(dirty);
                             emit embedProgress(m_embDone, m_embTotal);
                             if ((m_simActive || m_filterQuery.contains("sem:")) &&
@@ -6730,7 +6849,7 @@ public:
         // Kill helper subprocesses so nothing lingers in htop: registered
         // worker-thread helpers (ffmpeg/tesseract/...) plus any child
         // QProcesses (model download curl).
-        hashCacheFlush();
+        hashCacheFlushAsync(); // appends are durable; close must not block
         PackWriter::instance().flush();
         killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();
@@ -7787,6 +7906,35 @@ int main(int argc, char **argv) {
                   ocr.readRaw("x.jpg", 100, 5) == "ocr-text" &&
                   face.readRaw("x.jpg", 100, 5) == "[]",
                   "pack single-pass index: prefixes, aliases, legacy rules");
+        }
+        // Hash cache: legacy migration, OCR/face stripping, meta lookup,
+        // append-log reload.
+        {
+            QString hc = tmp.path() + "/hashcache";
+            QDir().mkpath(hc);
+            qputenv("PHOTON_HASH_CACHE_DIR", hc.toUtf8());
+            hashCacheResetForTest();
+            {
+                QFile f(hc + "/hash-cache.json");
+                f.open(QIODevice::WriteOnly);
+                f.write(R"({"legacysha":{"dino":"AA==","clip":"BB==","ocr":"secret text","faces":[[1,2]]}})");
+            }
+            QJsonObject legacy = hashCacheLookup("legacysha");
+            bool stripped = legacy["dino"].toString() == "AA==" &&
+                            !legacy.contains("ocr") && !legacy.contains("faces");
+            write(a + "/hc.bin", "cache-me");
+            const QString meta = hashCacheMetaKey(a + "/hc.bin");
+            QJsonObject rec; rec["dino"] = "CC=="; rec["ocr"] = "nope";
+            hashCacheStore("newsha", rec, meta);
+            bool metaHit = hashCacheLookupMeta(meta)["dino"].toString() == "CC==";
+            hashCacheResetForTest(); // reload from append log + legacy
+            bool reloaded = hashCacheLookupMeta(meta)["dino"].toString() == "CC==" &&
+                            hashCacheLookup("legacysha")["clip"].toString() == "BB==" &&
+                            !hashCacheLookup("newsha").contains("ocr");
+            check(stripped && metaHit && reloaded && !meta.isEmpty(),
+                  "hash cache migrates, strips OCR/face, meta lookup, log reload");
+            qunsetenv("PHOTON_HASH_CACHE_DIR");
+            hashCacheResetForTest();
         }
         // Cross-process flock: loads share, appends exclude, loads wait on EX.
         {
