@@ -766,7 +766,7 @@ struct PreviewPack {
         return sz != PackWriter::instance().knownSize(filePath());
     }
     QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
-        return QImage::fromData(readRaw(name, mtime, size), "JPEG");
+        return QImage::fromData(readRaw(name, mtime, size)); // auto-detect
     }
     QByteArray readRaw(const QString &name, qint64 mtime, qint64 size) const {
         const QByteArray fullKey = (prefix + name).toUtf8();
@@ -1205,8 +1205,12 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
 }
 static QByteArray toJpeg(const QImage &img) {
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
-    if (img.hasAlphaChannel()) img.save(&buf, "PNG"); // keep transparency
-    else img.save(&buf, "JPEG", 82);
+    // WebP ~30% smaller than JPEG at same quality, alpha included.
+    if (!img.save(&buf, "WEBP", 75)) {
+        b.clear(); buf.seek(0);
+        if (img.hasAlphaChannel()) img.save(&buf, "PNG");
+        else img.save(&buf, "JPEG", 75);
+    }
     return b;
 }
 
