@@ -862,6 +862,51 @@ struct PreviewPack {
         index.insert(name, PackRecord{recOff + header, quint32(jpeg.size()), mtime, size, path, stamp});
     }
 };
+static QVector<float> embFromBytesFwd(const QByteArray &b);
+static QByteArray embToBytesFwd(const QVector<float> &v);
+static quint16 floatToHalf(float f);
+// Legacy payloads compaction can shrink in place: fp32/fp16 embedding
+// records (pre-int8, incl. tree-indexed fp32) and JSON face records
+// (pre-binary). New writes are already int8/binary; without transcoding
+// here those records never shrink, because has() blocks re-indexing.
+static bool isEmbeddingKey(const QString &key) {
+    const int colon = key.indexOf(':');
+    if (colon <= 0) return false;
+    const QString pfx = key.left(colon);
+    return pfx.startsWith("dino") || pfx.startsWith("clip");
+}
+static qint64 transcodedLen(const QString &key, quint32 len) {
+    if (isEmbeddingKey(key)) {
+        // fp32 -> int8 is len/4+6; fp16 (H1) -> int8 is (len-2)/2+6.
+        // Estimate with the fp32 figure; pass 2 writes the exact bytes.
+        return qMin<qint64>(len, qint64(len) / 4 + 6);
+    }
+    if (key.startsWith("face:")) return qMin<qint64>(len, qint64(len) / 6 + 3);
+    return len;
+}
+static QByteArray transcodePayload(const QString &key, const QByteArray &payload) {
+    if (isEmbeddingKey(key) && !payload.startsWith("I1")) {
+        QVector<float> v = embFromBytesFwd(payload);
+        if (v.size() >= 16) return embToBytesFwd(v);
+        return payload;
+    }
+    if (key.startsWith("face:") && payload.startsWith("[")) {
+        QJsonArray arr = QJsonDocument::fromJson(payload).array();
+        QByteArray fb("F1", 2);
+        fb.append(char(arr.size()));
+        for (const QJsonValue &fv : arr) {
+            QJsonArray va = fv.toArray();
+            quint16 dim = quint16(va.size());
+            fb.append(reinterpret_cast<const char *>(&dim), 2);
+            for (const QJsonValue &x : va) {
+                quint16 h = floatToHalf(float(x.toDouble()));
+                fb.append(reinterpret_cast<const char *>(&h), 2);
+            }
+        }
+        return fb;
+    }
+    return payload;
+}
 static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode = false) {
     PackWriter::instance().flush(); // include queued async appends in compaction
     QMutexLocker lock(&packWriteMutex());
@@ -921,7 +966,9 @@ static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode =
                 if (colon > 0) {
                     const QString pfx = key.left(colon + 1);
                     const QString bare = key.mid(colon + 1);
-                    if ((pfx == "dino2:" && latest.contains("dino-b:" + bare)) ||
+                    if (pfx == "meta:")
+                        drop = true; // provenance records: no reader, no longer written
+                    else if ((pfx == "dino2:" && latest.contains("dino-b:" + bare)) ||
                         (pfx == "clip2:" && latest.contains("clip-s2:" + bare)))
                         drop = true;
                     else {
@@ -945,7 +992,7 @@ static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode =
     // compact that would save ~nothing says so instead of rewriting.
     qint64 projected = 10;
     for (const QString &key : order)
-        projected += 4 + key.toUtf8().size() + 20 + latest[key].len;
+        projected += 4 + key.toUtf8().size() + 20 + transcodedLen(key, latest[key].len);
     const qint64 saving = before - projected;
     if (autoMode ? (saving < qMax<qint64>(8 * 1024 * 1024, before / 10))
                  : (saving <= before / 100))
@@ -971,10 +1018,11 @@ static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode =
             if (!in.seek(r.offset)) { ok = false; break; }
             payload = in.read(r.len);
             if (payload.size() != int(r.len)) { ok = false; break; }
+            payload = transcodePayload(key, payload);
             QByteArray name = key.toUtf8();
             dout << quint32(name.size());
             if (out.write(name) != name.size()) { ok = false; break; }
-            dout << r.mtime << r.size << r.len;
+            dout << r.mtime << r.size << quint32(payload.size());
             if (out.write(payload) != payload.size()) { ok = false; break; }
         }
     }
@@ -1541,6 +1589,11 @@ static quint16 floatToHalf(float f) {
     return quint16(sign | (quint32(exp) << 10) | (frac >> 13));
 }
 static QVector<float> embFromBytesFwd(const QByteArray &b) {
+    // Truncated int8/fp16 headers (e.g. an empty vector once stored in
+    // the hash cache as bare "I1"+scale) must read as empty, not as a
+    // 1-d garbage vector that blocks re-indexing forever.
+    if (b.startsWith("I1") && b.size() <= 6) return {};
+    if (b.startsWith("H1") && b.size() <= 2) return {};
     if (b.startsWith("I1") && b.size() > 6) { // int8 + scale (quarter size)
         float scale; memcpy(&scale, b.constData() + 2, 4);
         int n = b.size() - 6;
@@ -1559,6 +1612,20 @@ static QVector<float> embFromBytesFwd(const QByteArray &b) {
     QVector<float> v(int(b.size() / sizeof(float)));
     memcpy(v.data(), b.constData(), v.size() * sizeof(float));
     return v;
+}
+static QByteArray embToBytesFwd(const QVector<float> &v) {
+    // int8 quantization: cosine error ~0.0004 (measured), 1/4 fp32 size.
+    if (v.isEmpty()) return {};
+    float mx = 0;
+    for (float x : v) mx = qMax(mx, qAbs(x));
+    float scale = mx > 0 ? mx / 127.0f : 1.0f;
+    QByteArray b("I1", 2);
+    b.append(reinterpret_cast<const char *>(&scale), 4);
+    b.resize(6 + v.size());
+    qint8 *p = reinterpret_cast<qint8 *>(b.data() + 6);
+    for (int i = 0; i < v.size(); ++i)
+        p[i] = qint8(qBound(-127.0f, v[i] / scale, 127.0f));
+    return b;
 }
 // Name-only by default: CLIP embeddings + OCR text are attached lazily
 // (attachSemanticData) only when a semantic/OCR query is actually made,
@@ -3395,10 +3462,15 @@ static QJsonObject hashCacheLookupMeta(const QString &metaKey) {
 static void hashCacheStore(const QString &key, const QJsonObject &recIn,
                            const QString &metaKey = QString()) {
     if (key.isEmpty()) return;
-    const QJsonObject rec = hashCacheSanitize(recIn);
     QMutexLocker lock(&hashCacheMutex());
     HashCacheState &st = hashCacheState();
     hashCacheLoadLocked(st);
+    // Merge: a job that computed only one model (or none) must never
+    // erase the other model's cached vector with an empty value.
+    QJsonObject rec = st.records.value(key);
+    const QJsonObject clean = hashCacheSanitize(recIn);
+    for (auto it = clean.constBegin(); it != clean.constEnd(); ++it)
+        if (!it.value().toString().isEmpty()) rec[it.key()] = it.value();
     const bool isNew = !st.records.contains(key) ||
                        st.records.value(key) != rec;
     st.records.insert(key, rec);
@@ -4551,17 +4623,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         return v;
     }
     static QByteArray embToBytes(const QVector<float> &v) {
-        // int8 quantization: cosine error ~0.0004 (measured), 1/4 fp32 size.
-        float mx = 0;
-        for (float x : v) mx = qMax(mx, qAbs(x));
-        float scale = mx > 0 ? mx / 127.0f : 1.0f;
-        QByteArray b("I1", 2);
-        b.append(reinterpret_cast<const char *>(&scale), 4);
-        b.resize(6 + v.size());
-        qint8 *p = reinterpret_cast<qint8 *>(b.data() + 6);
-        for (int i = 0; i < v.size(); ++i)
-            p[i] = qint8(qBound(-127.0f, v[i] / scale, 127.0f));
-        return b;
+        return embToBytesFwd(v);
     }
     struct EmbScanItem {
         int index = -1;
@@ -4619,6 +4681,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             for (auto &it : items) {
                 it.dino = embFromBytes(dinoPack.readRaw(it.name, it.mtime, it.size));
                 it.clip = embFromBytes(clipPack.readRaw(it.name, it.mtime, it.size));
+                if (it.dino.size() < 16) it.dino.clear(); // garbage record: re-index
+                if (it.clip.size() < 16) it.clip.clear();
                 it.ocr = QString::fromUtf8(ocrPack.readRaw(it.name, it.mtime, it.size));
                 QByteArray raw = facePack.readRaw(it.name, it.mtime, it.size);
                 if (!raw.isEmpty()) {
@@ -4671,7 +4735,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     const QString path = e.path, name = e.name;
                     const qint64 mtime = e.mtime, size = e.size;
                     const Kind kind = e.kind;
-                    m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
+                    const QString dinoVar = dinoVariant(), clipVar = clipVariant();
+                    m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace, dinoVar, clipVar] {
                         if (gen != m_embGen.load()) return;
                         QElapsedTimer indexTimer; indexTimer.start();
                         QVector<float> dino, clip;
@@ -4689,10 +4754,25 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         }
                         bool hashHit = !cached.isEmpty();
                         if (hashHit) {
+                            // A cached vector counts only for the variant
+                            // that produced it. Untagged legacy records:
+                            // DINO dim identifies S(384)/B(768); CLIP dims
+                            // match across variants, so legacy CLIP is
+                            // accepted once and re-tagged only if recomputed.
                             dino = embFromBytes(QByteArray::fromBase64(
                                 cached["dino"].toString().toLatin1()));
                             clip = embFromBytes(QByteArray::fromBase64(
                                 cached["clip"].toString().toLatin1()));
+                            const QString dTag = cached["dinoVariant"].toString();
+                            const QString cTag = cached["clipVariant"].toString();
+                            if (dino.size() < 16 ||
+                                (!dTag.isEmpty() && dTag != dinoVar) ||
+                                (dTag.isEmpty() &&
+                                 dino.size() != (dinoVar == "s" ? 384 : 768)))
+                                dino.clear();
+                            if (clip.size() < 16 ||
+                                (!cTag.isEmpty() && cTag != clipVar))
+                                clip.clear();
                             cachedOcr = cached["ocr"].toString();
                             for (const QJsonValue &fv : cached["faces"].toArray()) {
                                 QVector<float> v;
@@ -4702,14 +4782,29 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             }
                         }
                         QImage img;
-                        // OCR/face are not in the global cache, so a
-                        // hit may still need a decode for face work.
-                        if (!hashHit || (needFace && cachedFaces.isEmpty()))
+                        // Decode whenever a needed vector is still
+                        // missing after the cache: a partial hit (one
+                        // model cached, the other not / wrong variant)
+                        // used to skip decoding, count as done, and
+                        // never produce the missing vector -- tags
+                        // silently never appeared for those files.
+                        const bool needDecode =
+                            (needDino && dino.isEmpty()) ||
+                            (needClip && clip.isEmpty()) ||
+                            (needFace && cachedFaces.isEmpty());
+                        if (needDecode)
                             img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize.load())
                                                       : makeVideoPoster(path);
+                        bool computedDino = false, computedClip = false;
                         if (!img.isNull()) {
-                            if (needDino && dino.isEmpty()) dino = Embed::image(img, Embed::Model::Dino);
-                            if (needClip && clip.isEmpty()) clip = Embed::image(img, Embed::Model::Clip);
+                            if (needDino && dino.isEmpty()) {
+                                dino = Embed::image(img, Embed::Model::Dino);
+                                computedDino = !dino.isEmpty();
+                            }
+                            if (needClip && clip.isEmpty()) {
+                                clip = Embed::image(img, Embed::Model::Clip);
+                                computedClip = !clip.isEmpty();
+                            }
                         }
                         // Thermal pause only when inference/OCR actually
                         // ran (or is about to): a pure hash-cache hit did
@@ -4728,12 +4823,21 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
                         {
                             // Embeddings only globally; OCR/face stay
-                            // in the folder pack (vault safety).
+                            // in the folder pack (vault safety). Store
+                            // only vectors computed in this job, tagged
+                            // with their variant; the store merges, so a
+                            // partial job cannot erase the other model.
                             QJsonObject rec;
-                            rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
-                            rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
+                            if (computedDino) {
+                                rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
+                                rec["dinoVariant"] = dinoVar;
+                            }
+                            if (computedClip) {
+                                rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
+                                rec["clipVariant"] = clipVar;
+                            }
                             const QString key = !sha.isEmpty() ? sha : metaKey;
-                            if (!key.isEmpty() && (!dino.isEmpty() || !clip.isEmpty()))
+                            if (!key.isEmpty() && !rec.isEmpty())
                                 hashCacheStore(key, rec, metaKey);
                         }
                         g_indexMsTotal += indexTimer.elapsed();
@@ -6245,17 +6349,13 @@ public:
                         auto v = Embed::image(img, Embed::Model::Dino);
                         if (!v.isEmpty())
                             PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
-                                fi.fileName(), mt, fi.size(),
-                                QByteArray(reinterpret_cast<const char *>(v.constData()),
-                                           v.size() * sizeof(float)));
+                                fi.fileName(), mt, fi.size(), embToBytes(v));
                     }
                     if (!img.isNull() && needClip) {
                         auto v = Embed::image(img, Embed::Model::Clip);
                         if (!v.isEmpty())
                             PreviewPack::appendAsyncTo(dir, ".embeddings-clip.pack",
-                                fi.fileName(), mt, fi.size(),
-                                QByteArray(reinterpret_cast<const char *>(v.constData()),
-                                           v.size() * sizeof(float)));
+                                fi.fileName(), mt, fi.size(), embToBytes(v));
                     }
                     if (needOcr) {
                         QString ocr = ocrImage(fi.filePath());
@@ -8638,8 +8738,77 @@ int main(int argc, char **argv) {
                             !hashCacheLookup("newsha").contains("ocr");
             check(stripped && metaHit && reloaded && !meta.isEmpty(),
                   "hash cache migrates, strips OCR/face, meta lookup, log reload");
+            // Merge: storing one model must not erase the other, and an
+            // empty value must not overwrite a good vector.
+            {
+                QJsonObject onlyClip; onlyClip["clip"] = "DD==";
+                onlyClip["clipVariant"] = "s2";
+                hashCacheStore("newsha", onlyClip, meta);
+                QJsonObject emptyDino; emptyDino["dino"] = "";
+                hashCacheStore("newsha", emptyDino, meta);
+                QJsonObject merged = hashCacheLookup("newsha");
+                check(merged["dino"].toString() == "CC==" &&
+                      merged["clip"].toString() == "DD==" &&
+                      merged["clipVariant"].toString() == "s2",
+                      "hash cache merge keeps both models, empty never overwrites");
+            }
             qunsetenv("PHOTON_HASH_CACHE_DIR");
             hashCacheResetForTest();
+        }
+        // Embedding bytes: truncated headers read empty; int8 round-trips.
+        {
+            check(embFromBytesFwd(QByteArray("I1\0\0\200?", 6)).isEmpty() &&
+                  embFromBytesFwd(QByteArray("H1", 2)).isEmpty() &&
+                  embToBytesFwd(QVector<float>{}).isEmpty(),
+                  "truncated/empty embedding bytes read as empty, not garbage");
+            QVector<float> v(512);
+            for (int i = 0; i < v.size(); ++i) v[i] = float(i % 17 - 8) / 64.0f;
+            QVector<float> back = embFromBytesFwd(embToBytesFwd(v));
+            double maxErr = 0;
+            for (int i = 0; i < v.size() && i < back.size(); ++i)
+                maxErr = qMax(maxErr, double(qAbs(v[i] - back[i])));
+            check(back.size() == 512 && maxErr < 0.002,
+                  "int8 embedding round-trip within tolerance");
+        }
+        // Compaction transcodes legacy fp32 embeddings + JSON faces to
+        // int8/binary and prunes meta records, so old packs actually shrink.
+        {
+            QString td = tmp.path() + "/transcode";
+            QDir().mkpath(td);
+            write(td + "/x.jpg", "12345");
+            struct timespec ts[2];
+            ts[0].tv_sec = ts[1].tv_sec = 100; ts[0].tv_nsec = ts[1].tv_nsec = 0;
+            ::utimensat(AT_FDCWD, QFile::encodeName(td + "/x.jpg").constData(), ts, 0);
+            QVector<float> v(512, 0.01f);
+            QByteArray fp32(reinterpret_cast<const char *>(v.constData()),
+                            v.size() * sizeof(float));
+            QJsonArray faceArr;
+            QJsonArray one;
+            for (int i = 0; i < 128; ++i) one.push_back(0.01);
+            faceArr.push_back(one);
+            QFile pf(td + "/" + kPackName);
+            pf.open(QIODevice::WriteOnly);
+            pf.write("PHOTONPK1\n", 10);
+            pf.write(PreviewPack::makeRecord("clip-s2:x.jpg", 100, 5, fp32));
+            pf.write(PreviewPack::makeRecord(
+                "face:x.jpg", 100, 5,
+                QJsonDocument(faceArr).toJson(QJsonDocument::Compact)));
+            pf.write(PreviewPack::makeRecord("meta:x.jpg", 100, 5, "{}"));
+            pf.close();
+            qint64 beforeT = QFileInfo(td + "/" + kPackName).size();
+            auto tc = compactPackFile(td + "/" + kPackName);
+            PreviewPack clipP, faceP, metaP;
+            clipP.load(td, ".embeddings-clip.pack");
+            faceP.load(td, ".face.pack");
+            metaP.load(td, ".meta.pack");
+            QByteArray clipRaw = clipP.readRaw("x.jpg", 100, 5);
+            QByteArray faceRaw = faceP.readRaw("x.jpg", 100, 5);
+            check(tc.first && QFileInfo(td + "/" + kPackName).size() < beforeT / 2 &&
+                  clipRaw.startsWith("I1") && clipRaw.size() == 6 + 512 &&
+                  embFromBytesFwd(clipRaw).size() == 512 &&
+                  faceRaw.startsWith("F1") &&
+                  metaP.readRaw("x.jpg", 100, 5).isEmpty(),
+                  "compaction transcodes fp32/JSON records, prunes meta, shrinks");
         }
         // Duplicate grouping: exact at small n, LSH+verify at large n,
         // same groups on well-separated synthetic clusters.
