@@ -1580,6 +1580,7 @@ public:
         return m_mpv;
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+    void followCursor(const QPoint &c) { if (isVisible()) placeAt(c); }
     // Q flip horizontal, W flip vertical, E rotate 90, I invert.
     // Reset on every new preview; never preserved.
     static QString relativeTime(const QDateTime &dt) {
@@ -5295,7 +5296,7 @@ protected:
         int i = indexAt(ev->pos());
         if (m_preview->isVisible() && i >= 0 &&
             m_entries[i].path == m_preview->path())
-            m_preview->placeAt(QCursor::pos()); // follow mouse
+            m_preview->followCursor(QCursor::pos()); // follow mouse
         if (i != m_hover) {
             m_hover = i;
             update();
