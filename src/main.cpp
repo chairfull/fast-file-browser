@@ -3720,6 +3720,7 @@ public:
         m_pool.setMaxThreadCount(2);
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
         m_embPool.setMaxThreadCount(1);
+        m_facePool.setMaxThreadCount(1); // low priority, after CLIP/DINO
         m_textPool.setMaxThreadCount(1); // search/filter query embeddings
         m_queryPool.setMaxThreadCount(2); // off-thread search/filter scoring
         m_colorTimer.setSingleShot(true);
@@ -4848,20 +4849,20 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         // silently never appeared for those files.
                         const bool needDecode =
                             (needDino && dino.isEmpty()) ||
-                            (needClip && clip.isEmpty()) ||
-                            (needFace && cachedFaces.isEmpty());
+                            (needClip && clip.isEmpty());
                         if (needDecode)
                             img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize.load())
                                                       : makeVideoPoster(path);
                         bool computedDino = false, computedClip = false;
                         if (!img.isNull()) {
-                            if (needDino && dino.isEmpty()) {
-                                dino = Embed::image(img, Embed::Model::Dino);
-                                computedDino = !dino.isEmpty();
-                            }
+                            // CLIP first: tags/search are the priority.
                             if (needClip && clip.isEmpty()) {
                                 clip = Embed::image(img, Embed::Model::Clip);
                                 computedClip = !clip.isEmpty();
+                            }
+                            if (needDino && dino.isEmpty()) {
+                                dino = Embed::image(img, Embed::Model::Dino);
+                                computedDino = !dino.isEmpty();
                             }
                         }
                         // Thermal pause only when inference/OCR actually
@@ -4872,10 +4873,9 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             (needOcr && cachedOcr.isEmpty());
                         if (didModelWork && g_indexPauseMs.load() > 0)
                             QThread::msleep(g_indexPauseMs.load());
+                        // Face detection is lower priority: queued on a
+                        // separate 1-thread pool after embeddings land.
                         QVector<QVector<float>> faceEmbs = cachedFaces;
-                        if (needFace && !img.isNull())
-                            for (const Embed::Face &f : Embed::faces(img))
-                                if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
                         bool ocrWanted = needOcr && g_ocrMode.load() != 2;
                         if (ocrWanted && g_ocrMode.load() == 0 && !clip.isEmpty()) {
                             float ts = textLabelScore(clip);
@@ -4907,7 +4907,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         }
                         g_indexMsTotal += indexTimer.elapsed();
                         ++g_indexCount;
-                        QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
+                        QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, kind, dino, clip, ocr, faceEmbs, needFace] {
                             if (gen != m_embGen.load()) return;
                             if (!dino.isEmpty())
                                 PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
@@ -4918,9 +4918,41 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             if (!ocr.isEmpty())
                                 PreviewPack::appendAsyncTo(dir, ".ocr.pack",
                                                             name, mtime, size, ocr.toUtf8());
-                            if (needFace) {
-                                // Binary face vectors (was JSON, ~10x bigger).
-                                // F2 = written by the fixed detector.
+                            if (needFace && faceEmbs.isEmpty()) {
+                                // Deferred low-priority face pass.
+                                m_facePool.start([this, gen, dir, path, name, mtime, size, kind] {
+                                    if (gen != m_embGen.load()) return;
+                                    QImage fimg = kind == Kind::Image
+                                        ? decodeImage(path, 768) : makeVideoPoster(path);
+                                    QVector<QVector<float>> embs;
+                                    if (!fimg.isNull())
+                                        for (const auto &f : Embed::faces(fimg))
+                                            if (!f.emb.isEmpty()) embs.push_back(f.emb);
+                                    if (g_indexPauseMs.load() > 0)
+                                        QThread::msleep(g_indexPauseMs.load());
+                                    QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, embs] {
+                                        if (gen != m_embGen.load()) return;
+                                        QByteArray fb("F2", 2);
+                                        fb.append(char(embs.size()));
+                                        for (const auto &v : embs) {
+                                            quint16 dim = quint16(v.size());
+                                            fb.append(reinterpret_cast<const char *>(&dim), 2);
+                                            for (float x : v) {
+                                                quint16 h = floatToHalf(x);
+                                                fb.append(reinterpret_cast<const char *>(&h), 2);
+                                            }
+                                        }
+                                        PreviewPack::appendAsyncTo(dir, ".face.pack", name, mtime, size, fb);
+                                        for (auto *list : {&m_entries, &m_baseEntries})
+                                            for (auto &en : *list)
+                                                if (en.path == path) {
+                                                    en.faceEmbs = embs;
+                                                    en.faceChecked = true;
+                                                }
+                                        update();
+                                    }, Qt::QueuedConnection);
+                                });
+                            } else if (needFace) {
                                 QByteArray fb("F2", 2);
                                 fb.append(char(faceEmbs.size()));
                                 for (const auto &v : faceEmbs) {
@@ -4941,7 +4973,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                 if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                 if (!ocr.isEmpty()) e.ocrText = ocr;
                                 if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
-                                if (needFace) e.faceChecked = true;
+                                if (needFace && !faceEmbs.isEmpty()) e.faceChecked = true;
                                 dirty = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
                             }
                             for (auto &e : m_baseEntries)
@@ -4950,7 +4982,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                     if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                     if (!ocr.isEmpty()) e.ocrText = ocr;
                                     if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
-                                if (needFace) e.faceChecked = true;
+                                if (needFace && !faceEmbs.isEmpty()) e.faceChecked = true;
                                     break;
                                 }
                             ++m_embDone;
@@ -6764,6 +6796,7 @@ private:
     QThreadPool m_pool;
     QThreadPool m_countPool;
     QThreadPool m_embPool;
+    QThreadPool m_facePool;
     int m_embDone = 0, m_embTotal = 0;
     bool m_embIndexing = false;
     bool m_menuOpen = false;
