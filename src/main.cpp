@@ -64,7 +64,9 @@
 #include <QTemporaryDir>
 #include <QSaveFile>
 #include <QSharedPointer>
+#include <QRegion>
 #include <QMutex>
+#include <QWaitCondition>
 #include <cmath>
 #include <QCryptographicHash>
 #include <QScrollArea>
@@ -79,6 +81,8 @@
 #include <QPushButton>
 #include <QtConcurrent>
 #include <QFutureWatcher>
+#include <QPointer>
+#include <functional>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -150,6 +154,7 @@ static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
         .setValue("indexOptIn/" + QString::number(qHash(dir)), allowed);
 }
 static QVector<QVector<float>> g_labelEmbs;
+static QVector<float> g_adultNsfw, g_adultSafe;
 static QMutex g_labelMutex;
 static void precomputeLabels() {
     static const char *kLabels[] = {
@@ -162,20 +167,19 @@ static void precomputeLabels() {
     (void)QtConcurrent::run([] {
         QVector<QVector<float>> embs;
         for (const char *l : kLabels) embs.push_back(Embed::textEnsemble(l));
-        if (!embs.isEmpty() && !embs[0].isEmpty()) {
-            QMutexLocker l(&g_labelMutex); g_labelEmbs = embs;
-        }
+        QVector<float> nsfw = Embed::textEnsemble("nude person");
+        QVector<float> safe = Embed::textEnsemble("fully clothed person in public");
+        QMutexLocker l(&g_labelMutex);
+        if (!embs.isEmpty() && !embs[0].isEmpty()) g_labelEmbs = embs;
+        g_adultNsfw = nsfw;
+        g_adultSafe = safe;
     });
 }
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
-    static QVector<float> nsfw, safe;
-    if (nsfw.isEmpty()) {
-        nsfw = Embed::textEnsemble("nude person");
-        safe = Embed::textEnsemble("fully clothed person in public");
-    }
-    if (nsfw.isEmpty() || safe.isEmpty()) return 0;
-    return Embed::cosine(emb, nsfw) - Embed::cosine(emb, safe);
+    QMutexLocker l(&g_labelMutex);
+    if (g_adultNsfw.isEmpty() || g_adultSafe.isEmpty()) return 0;
+    return Embed::cosine(emb, g_adultNsfw) - Embed::cosine(emb, g_adultSafe);
 }
 
 static int g_indexPauseMs = 250; // default cooldown, PC runs hot      // cooldown between indexed files
@@ -255,6 +259,202 @@ struct PackDirLock {
     }
     PackDirLock(const PackDirLock &) = delete;
     PackDirLock &operator=(const PackDirLock &) = delete;
+};
+// Async pack appends: UI callers enqueue records; one writer thread batches
+// them per pack file under a single open/flock/write/flush. Readers see
+// queued and freshly committed records through an in-memory overlay, so
+// caches stay coherent until the next full PreviewPack::load.
+struct PackPendingEntry { QByteArray payload; qint64 mtime = 0, size = 0; };
+struct PackWriteItem {
+    QString path; QByteArray key; QByteArray record;
+    int header = 0; qint64 mtime = 0, size = 0;
+};
+static QMutex &packOverlayMutex() { static QMutex m; return m; }
+static QHash<QString, PackPendingEntry> &pendingPackRecords() {
+    static QHash<QString, PackPendingEntry> h; return h;
+}
+static QHash<QString, PackRecord> &committedPackRecords() {
+    static QHash<QString, PackRecord> h; return h;
+}
+static QString packOverlayKey(const QString &path, const QByteArray &key) {
+    return path + QChar('\0') + QString::fromUtf8(key);
+}
+static bool packOverlayGet(const QString &path, const QByteArray &key,
+                           qint64 mtime, qint64 size, QByteArray *out) {
+    const QString k = packOverlayKey(path, key);
+    PackPendingEntry pending;
+    PackRecord rec;
+    bool havePending = false, haveRec = false;
+    {
+        QMutexLocker lock(&packOverlayMutex());
+        auto pit = pendingPackRecords().constFind(k);
+        if (pit != pendingPackRecords().constEnd() &&
+            pit->mtime == mtime && pit->size == size) {
+            pending = *pit; havePending = true;
+        } else {
+            auto cit = committedPackRecords().constFind(k);
+            if (cit != committedPackRecords().constEnd() &&
+                cit->mtime == mtime && cit->size == size) {
+                rec = *cit; haveRec = true;
+            }
+        }
+    }
+    if (havePending) { if (out) *out = pending.payload; return true; }
+    if (!haveRec) return false;
+    if (!out) return true;
+    QFile f(rec.file);
+    if (!f.open(QIODevice::ReadOnly) || !f.seek(rec.offset)) return false;
+    *out = f.read(rec.len);
+    return true;
+}
+static bool packOverlayHas(const QString &path, const QByteArray &key,
+                           qint64 mtime, qint64 size) {
+    return packOverlayGet(path, key, mtime, size, nullptr);
+}
+class PackWriter {
+public:
+    static PackWriter &instance() { static PackWriter w; return w; }
+    void enqueue(const QString &path, const QByteArray &key, const QByteArray &record,
+                 int header, qint64 mtime, qint64 size) {
+        {
+            QMutexLocker lock(&packOverlayMutex());
+            const QString k = packOverlayKey(path, key);
+            pendingPackRecords().insert(k, PackPendingEntry{record.mid(header), mtime, size});
+            committedPackRecords().remove(k);
+        }
+        {
+            QMutexLocker lock(&m_mutex);
+            m_queue.push_back({path, key, record, header, mtime, size});
+        }
+        m_cv.wakeOne();
+    }
+    qint64 knownSize(const QString &path) {
+        QMutexLocker lock(&m_mutex);
+        return m_knownSize.value(path, -1);
+    }
+    // Block until everything enqueued so far is on disk (compaction/exit).
+    void flush() {
+        QMutexLocker lock(&m_mutex);
+        m_flushRequested = true;
+        m_cv.wakeAll();
+        while (m_flushRequested) m_idleCv.wait(&m_mutex);
+    }
+    void dropCommittedOverlay(const QString &path) {
+        const QString prefix = path + QChar('\0');
+        QMutexLocker lock(&packOverlayMutex());
+        for (auto it = committedPackRecords().begin();
+             it != committedPackRecords().end();) {
+            if (it.key().startsWith(prefix))
+                it = committedPackRecords().erase(it);
+            else
+                ++it;
+        }
+    }
+private:
+    PackWriter() : m_thread([this] { run(); }) {}
+    ~PackWriter() {
+        {
+            QMutexLocker lock(&m_mutex);
+            m_stop = true;
+        }
+        m_cv.wakeAll();
+        if (m_thread.joinable()) m_thread.join();
+    }
+    void run() {
+        for (;;) {
+            QVector<PackWriteItem> batch;
+            {
+                QMutexLocker lock(&m_mutex);
+                while (m_queue.isEmpty() && !m_stop && !m_flushRequested)
+                    m_cv.wait(&m_mutex);
+                if (m_queue.isEmpty()) {
+                    if (m_flushRequested) {
+                        m_flushRequested = false;
+                        m_idleCv.wakeAll();
+                    }
+                    if (m_stop) break;
+                    continue;
+                }
+                m_writing = true;
+                batch.swap(m_queue);
+            }
+            QVector<QString> order;
+            QHash<QString, QVector<PackWriteItem>> groups;
+            for (const auto &it : batch) {
+                if (!groups.contains(it.path)) order.push_back(it.path);
+                groups[it.path].push_back(it);
+            }
+            for (const QString &path : order) writeBatch(path, groups[path]);
+            {
+                QMutexLocker lock(&m_mutex);
+                m_writing = false;
+                m_idleCv.wakeAll();
+            }
+        }
+    }
+    void writeBatch(const QString &path, const QVector<PackWriteItem> &items) {
+        bool ok = false;
+        qint64 newSize = 0;
+        QVector<qint64> offsets;
+        {
+            QMutexLocker plock(&packWriteMutex());
+            PackDirLock dirLock(QFileInfo(path).absolutePath());
+            QFile f(path);
+            if (f.open(QIODevice::ReadWrite)) {
+                const qint64 start = f.size();
+                QByteArray chunk;
+                const bool magic = (start == 0);
+                qint64 pos = start + (magic ? 10 : 0);
+                if (magic) chunk.append("PHOTONPK1\n");
+                offsets.reserve(items.size());
+                for (const auto &it : items) {
+                    offsets.push_back(pos);
+                    chunk.append(it.record);
+                    pos += it.record.size();
+                }
+                if (f.seek(start) && f.write(chunk) == chunk.size() && f.flush()) {
+                    ok = true;
+                    newSize = start + chunk.size();
+                } else {
+                    f.resize(start);
+                    f.flush();
+                }
+            }
+        }
+        if (ok) {
+            {
+                QMutexLocker olock(&packOverlayMutex());
+                for (int i = 0; i < items.size(); ++i) {
+                    const auto &it = items[i];
+                    const QString k = packOverlayKey(path, it.key);
+                    pendingPackRecords().remove(k);
+                    if (committedPackRecords().size() >= 50000)
+                        committedPackRecords().clear();
+                    committedPackRecords().insert(
+                        k, PackRecord{offsets[i] + it.header,
+                                      quint32(it.record.size() - it.header),
+                                      it.mtime, it.size, path});
+                }
+            }
+            QMutexLocker lock(&m_mutex);
+            m_knownSize[path] = newSize;
+        } else {
+            QMutexLocker olock(&packOverlayMutex());
+            for (const auto &it : items) {
+                const QString k = packOverlayKey(path, it.key);
+                auto pit = pendingPackRecords().find(k);
+                if (pit != pendingPackRecords().end() &&
+                    pit->payload == it.record.mid(it.header))
+                    pendingPackRecords().erase(pit);
+            }
+        }
+    }
+    QMutex m_mutex;
+    QWaitCondition m_cv, m_idleCv;
+    QVector<PackWriteItem> m_queue;
+    QHash<QString, qint64> m_knownSize;
+    bool m_stop = false, m_flushRequested = false, m_writing = false;
+    std::thread m_thread;
 };
 struct PreviewPack {
     QString dir;
@@ -346,12 +546,19 @@ struct PreviewPack {
     }
     bool fileChanged() const {
         QFileInfo pf(filePath());
-        return (pf.exists() ? pf.size() : 0) != stamp;
+        const qint64 sz = pf.exists() ? pf.size() : 0;
+        if (sz == stamp) return false;
+        // Our async writer's own committed append is not an external change.
+        return sz != PackWriter::instance().knownSize(filePath());
     }
     QImage readThumb(const QString &name, qint64 mtime, qint64 size) const {
         return QImage::fromData(readRaw(name, mtime, size), "JPEG");
     }
     QByteArray readRaw(const QString &name, qint64 mtime, qint64 size) const {
+        const QByteArray fullKey = (prefix + name).toUtf8();
+        QByteArray pending;
+        if (packOverlayGet(filePath(), fullKey, mtime, size, &pending))
+            return pending;
         auto it = index.constFind(name);
         if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
         QFile f(it->file);
@@ -359,8 +566,40 @@ struct PreviewPack {
         return f.read(it->len);
     }
     bool has(const QString &name, qint64 mtime, qint64 size) const {
+        if (packOverlayHas(filePath(), (prefix + name).toUtf8(), mtime, size))
+            return true;
         auto it = index.constFind(name);
         return it != index.constEnd() && it->mtime == mtime && it->size == size;
+    }
+    static QByteArray makeRecord(const QByteArray &fullKey, qint64 mtime, qint64 size,
+                                 const QByteArray &payload, int *headerLen = nullptr) {
+        QByteArray rec;
+        {
+            QDataStream out(&rec, QIODevice::WriteOnly);
+            out.setByteOrder(QDataStream::LittleEndian);
+            out << quint32(fullKey.size());
+            out.writeRawData(fullKey.constData(), fullKey.size());
+            out << mtime << size << quint32(payload.size());
+        }
+        if (headerLen) *headerLen = rec.size();
+        rec.append(payload);
+        return rec;
+    }
+    // UI-thread append: hand the record to the batched writer thread.
+    void appendAsync(const QString &name, qint64 mtime, qint64 size, const QByteArray &payload) {
+        if (!g_sidecarEnabled || payload.isEmpty()) return;
+        const QByteArray fullKey = (prefix + name).toUtf8();
+        int header = 0;
+        const QByteArray rec = makeRecord(fullKey, mtime, size, payload, &header);
+        PackWriter::instance().enqueue(filePath(), fullKey, rec, header, mtime, size);
+    }
+    static void appendAsyncTo(const QString &dir, const QString &file, const QString &name,
+                              qint64 mtime, qint64 size, const QByteArray &payload) {
+        if (!g_sidecarEnabled || payload.isEmpty()) return;
+        const QByteArray fullKey = (prefixFor(file) + name).toUtf8();
+        int header = 0;
+        const QByteArray rec = makeRecord(fullKey, mtime, size, payload, &header);
+        PackWriter::instance().enqueue(dir + "/" + kPackName, fullKey, rec, header, mtime, size);
     }
     void append(const QString &name, qint64 mtime, qint64 size, const QByteArray &jpeg) {
         if (!g_sidecarEnabled || jpeg.isEmpty()) return;
@@ -398,6 +637,7 @@ struct PreviewPack {
     }
 };
 static QPair<bool, QString> compactPackFile(const QString &path) {
+    PackWriter::instance().flush(); // include queued async appends in compaction
     QMutexLocker lock(&packWriteMutex());
     PackDirLock dirLock(QFileInfo(path).absolutePath());
     QFile in(path);
@@ -456,6 +696,14 @@ static QPair<bool, QString> compactPackFile(const QString &path) {
     if (!out.commit()) return {false, "Pack compaction failed — original kept"};
     if (haveMode)
         ::chmod(QFile::encodeName(path).constData(), st.st_mode & 07777);
+    // Offsets of previously committed async records moved: drop their overlay
+    // entries while still holding the pack write lock, and drop cached indexes
+    // (compaction can shrink back to a previously cached size).
+    {
+        QMutexLocker clock(&PreviewPack::packCacheMutex());
+        PreviewPack::packIndexCache().clear();
+    }
+    PackWriter::instance().dropCommittedOverlay(path);
     return {true, QString("Pack compacted: %1 → %2 (%3 records)")
                       .arg(humanSize(before))
                       .arg(humanSize(QFileInfo(path).size()))
@@ -745,25 +993,26 @@ static QByteArray toJpeg(const QImage &img) {
 // ------------------------------------------------------------------- search
 // Ranked like a web search: exact > prefix > word-prefix > substring >
 // subsequence fuzzy. Multi-token queries require every token to match.
+static int scoreMatchToken(const QString &nameLower, const QString &pathLower,
+                           const QString &tok) {
+    if (nameLower == tok) return 1000;
+    if (nameLower.startsWith(tok)) return 800;
+    int pos = nameLower.indexOf(tok);
+    if (pos > 0) {
+        QChar before = nameLower[pos - 1];
+        return (before == ' ' || before == '_' || before == '-' || before == '.')
+                   ? 700 : 600 - qMin(pos, 100);
+    }
+    if (pathLower.contains(tok)) return 250;
+    // subsequence fuzzy: a p p l e in order
+    int ti = 0;
+    for (QChar c : nameLower) if (ti < tok.size() && c == tok[ti]) ++ti;
+    return ti == tok.size() ? 300 : 0;
+}
 static int scoreMatch(const QString &nameLower, const QString &pathLower, const QStringList &tokens) {
     int total = 0;
     for (const QString &tok : tokens) {
-        int s = 0;
-        if (nameLower == tok) s = 1000;
-        else if (nameLower.startsWith(tok)) s = 800;
-        else {
-            int pos = nameLower.indexOf(tok);
-            if (pos > 0) {
-                QChar before = nameLower[pos - 1];
-                s = (before == ' ' || before == '_' || before == '-' || before == '.') ? 700 : 600 - qMin(pos, 100);
-            } else if (pathLower.contains(tok)) s = 250;
-            else {
-                // subsequence fuzzy: a p p l e in order
-                int ti = 0;
-                for (QChar c : nameLower) if (ti < tok.size() && c == tok[ti]) ++ti;
-                if (ti == tok.size()) s = 300;
-            }
-        }
+        int s = scoreMatchToken(nameLower, pathLower, tok);
         if (s == 0) return 0;
         total += s;
     }
@@ -773,47 +1022,92 @@ static int scoreMatch(const QString &nameLower, const QString &pathLower, const 
 // Ctrl+I filter scoring: every token must match, in any order. Tokens may be
 // plain words (substring, then fuzzy subsequence), globs (*.mp4), or
 // type:video|image|dir, ext:mkv, size:>100mb / size:<2gb.
-static int filterScore(const QString &name, const QString &path, bool isDir,
-                       Kind kind, qint64 size, const QStringList &tokens) {
-    QString nameLower = name.toLower();
-    QString pathLower = path.toLower();
-    int total = 0;
+// Parse/compile once per query, score precomputed metadata per entry.
+struct FilterToken {
+    enum Type { TypeFilter, Ext, Size, Glob, Plain } type = Plain;
+    QString text;
+    QRegularExpression re;
+    bool greater = false, less = false;
+    qint64 want = 0;
+};
+struct FilterMeta {
+    QString nameLower, pathLower, extLower;
+};
+static QVector<FilterToken> compileFilterTokens(const QStringList &tokens) {
+    QVector<FilterToken> out;
+    out.reserve(tokens.size());
     for (const QString &tok : tokens) {
+        FilterToken ft;
         if (tok.startsWith("type:")) {
-            QString t = tok.mid(5);
-            bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
-                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) || (t == "audio" && kind == Kind::Audio) || (t == "pdf" && kind == Kind::Pdf) || (t == "file" && !isDir);
-            if (!ok) return 0;
-            total += 100;
+            ft.type = FilterToken::TypeFilter; ft.text = tok.mid(5);
         } else if (tok.startsWith("ext:")) {
-            if (QFileInfo(name).suffix().toLower() != tok.mid(4)) return 0;
-            total += 100;
+            ft.type = FilterToken::Ext; ft.text = tok.mid(4);
         } else if (tok.startsWith("size:")) {
+            ft.type = FilterToken::Size;
             QString v = tok.mid(5);
-            bool greater = v.startsWith('>');
-            bool less = v.startsWith('<');
-            if (greater || less) v = v.mid(1);
+            ft.greater = v.startsWith('>');
+            ft.less = v.startsWith('<');
+            if (ft.greater || ft.less) v = v.mid(1);
             double mult = 1;
             if (v.endsWith("gb")) { mult = 1e9; v.chop(2); }
             else if (v.endsWith("mb")) { mult = 1e6; v.chop(2); }
             else if (v.endsWith("kb")) { mult = 1e3; v.chop(2); }
-            qint64 want = qint64(v.toDouble() * mult);
-            if (greater && !(size > want)) return 0;
-            if (less && !(size < want)) return 0;
-            if (!greater && !less && size != want) return 0;
-            total += 100;
+            ft.want = qint64(v.toDouble() * mult);
         } else if (tok.contains('*') || tok.contains('?')) {
-            QRegularExpression re(QRegularExpression::wildcardToRegularExpression(tok),
-                                  QRegularExpression::CaseInsensitiveOption);
-            if (!re.match(name).hasMatch()) return 0;
-            total += 500;
+            ft.type = FilterToken::Glob;
+            ft.re = QRegularExpression(QRegularExpression::wildcardToRegularExpression(tok),
+                                       QRegularExpression::CaseInsensitiveOption);
         } else {
-            int sc = scoreMatch(nameLower, pathLower, {tok});
+            ft.type = FilterToken::Plain; ft.text = tok;
+        }
+        out.push_back(std::move(ft));
+    }
+    return out;
+}
+static int scoreFilterTokens(const FilterMeta &m, bool isDir, Kind kind, qint64 size,
+                             const QVector<FilterToken> &compiled) {
+    int total = 0;
+    const int penalty = qMin(int(m.nameLower.size()), 60);
+    for (const FilterToken &ft : compiled) {
+        switch (ft.type) {
+        case FilterToken::TypeFilter: {
+            const QString &t = ft.text;
+            bool ok = (t == "dir" && isDir) || (t == "video" && kind == Kind::Video) ||
+                      (t == "image" && kind == Kind::Image) || (t == "text" && kind == Kind::Text) ||
+                      (t == "audio" && kind == Kind::Audio) || (t == "pdf" && kind == Kind::Pdf) ||
+                      (t == "file" && !isDir);
+            if (!ok) return 0;
+            total += 100;
+            break;
+        }
+        case FilterToken::Ext:
+            if (m.extLower != ft.text) return 0;
+            total += 100;
+            break;
+        case FilterToken::Size:
+            if (ft.greater && !(size > ft.want)) return 0;
+            if (ft.less && !(size < ft.want)) return 0;
+            if (!ft.greater && !ft.less && size != ft.want) return 0;
+            total += 100;
+            break;
+        case FilterToken::Glob:
+            if (!ft.re.match(m.nameLower).hasMatch()) return 0;
+            total += 500;
+            break;
+        case FilterToken::Plain: {
+            int sc = scoreMatchToken(m.nameLower, m.pathLower, ft.text);
             if (sc == 0) return 0;
-            total += sc;
+            total += sc - penalty;
+            break;
+        }
         }
     }
     return total;
+}
+static int filterScore(const QString &name, const QString &path, bool isDir,
+                       Kind kind, qint64 size, const QStringList &tokens) {
+    FilterMeta meta{name.toLower(), path.toLower(), QFileInfo(name).suffix().toLower()};
+    return scoreFilterTokens(meta, isDir, kind, size, compileFilterTokens(tokens));
 }
 struct IndexEntry {
     QString rel; QString nameLower; QString pathLower; bool isDir = false;
@@ -824,10 +1118,15 @@ static QVector<float> embFromBytesFwd(const QByteArray &b) {
     memcpy(v.data(), b.constData(), v.size() * sizeof(float));
     return v;
 }
-static QVector<IndexEntry> buildIndex(const QString &root, bool showHidden = false,
-                                      std::atomic<int> *progress = nullptr,
-                                      const std::atomic<bool> *cancel = nullptr) {
+static QVector<IndexEntry> buildIndex(
+    const QString &root, bool showHidden = false,
+    std::atomic<int> *progress = nullptr,
+    const std::atomic<bool> *cancel = nullptr,
+    const std::function<void(QVector<IndexEntry> &&)> &batchSink = {}) {
     QVector<IndexEntry> out;
+    if (!batchSink) out.reserve(1024);
+    QVector<IndexEntry> batch;
+    if (batchSink) batch.reserve(128);
     QVector<QString> stack{root};
     QDir rootDir(root);
     QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
@@ -850,10 +1149,23 @@ static QVector<IndexEntry> buildIndex(const QString &root, bool showHidden = fal
                 ie.clipEmb = embFromBytesFwd(clipPack.readRaw(fi.fileName(), mt, fi.size()));
                 ie.ocrText = QString::fromUtf8(ocrPack.readRaw(fi.fileName(), mt, fi.size()));
             }
-            out.push_back(std::move(ie));
+            if (batchSink) {
+                batch.push_back(std::move(ie));
+                if (batch.size() >= 128) {
+                    batchSink(std::move(batch));
+                    batch = QVector<IndexEntry>();
+                    batch.reserve(128);
+                }
+            } else {
+                out.push_back(std::move(ie));
+            }
             if (progress) progress->fetch_add(1);
             if (fi.isDir() && !fi.isSymLink()) stack.push_back(fi.filePath());
         }
+    }
+    if (batchSink) {
+        if (!batch.isEmpty()) batchSink(std::move(batch));
+        return {};
     }
     return out;
 }
@@ -1524,10 +1836,45 @@ struct Entry {
     QVector<QVector<float>> faceEmbs; // SFace identity vectors
     QString ocrText; // lowercased OCR text, cached in .ocr.pack
     bool embRequested = false;
+    // Paint-only caches (avoid per-frame QFileInfo/QImage work).
+    mutable QString displayCache;
+    mutable int displayCacheMode = -1;
+    mutable QColor tintCache;
+    mutable bool tintCached = false;
+    // Filter metadata, computed once per entry.
+    QString filterNameLower, filterPathLower, filterExtLower;
+    bool filterMetaReady = false;
 };
+static void ensureFilterMeta(Entry &e) {
+    if (e.filterMetaReady) return;
+    QFileInfo fi(e.path);
+    e.filterNameLower = fi.fileName().toLower();
+    e.filterPathLower = e.name.toLower();
+    e.filterExtLower = fi.suffix().toLower();
+    e.filterMetaReady = true;
+}
+static int filterScoreEntry(Entry &e, const QVector<FilterToken> &compiled) {
+    ensureFilterMeta(e);
+    FilterMeta meta{e.filterNameLower, e.filterPathLower, e.filterExtLower};
+    return scoreFilterTokens(meta, e.isDir, e.kind, e.size, compiled);
+}
 // Shared directory-listing cache: same folder in another tab is instant.
 static QHash<QString, QPair<qint64, QVector<Entry>>> g_listingCache;
 static QMutex g_listingMutex;
+static void invalidateListingCache(const QString &path) {
+    QMutexLocker lock(&g_listingMutex);
+    g_listingCache.remove(path);
+    g_listingCache.remove(path + "|h");
+}
+static void pruneListingCacheLocked() {
+    const int kMaxFolders = 32;
+    while (g_listingCache.size() > kMaxFolders) {
+        auto oldest = g_listingCache.begin();
+        for (auto it = g_listingCache.begin(); it != g_listingCache.end(); ++it)
+            if (it->first < oldest->first) oldest = it;
+        g_listingCache.erase(oldest);
+    }
+}
 // ---- safe transfer engine: the only code allowed to move/copy files.
 // Rules: never overwrite; never move a folder into itself; same-device move
 // is an atomic rename; cross-device (or copy) writes to a .photon-partial
@@ -2221,25 +2568,52 @@ static QString hashCachePath() {
            "/photon/hash-cache.json";
 }
 static QMutex &hashCacheMutex() { static QMutex m; return m; }
-static QJsonObject hashCacheLoad() {
+struct HashCacheState {
+    bool loaded = false;
+    bool dirty = false;
+    int pending = 0;
+    QJsonObject records;
+};
+static HashCacheState &hashCacheState() { static HashCacheState s; return s; }
+static void hashCacheLoadLocked(HashCacheState &st) {
+    if (st.loaded) return;
+    st.loaded = true;
     QFile f(hashCachePath());
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    return QJsonDocument::fromJson(f.readAll()).object();
+    if (!f.open(QIODevice::ReadOnly)) return;
+    st.records = QJsonDocument::fromJson(f.readAll()).object();
+}
+static bool hashCacheFlushLocked(HashCacheState &st) {
+    if (!st.loaded || !st.dirty) return true;
+    QDir().mkpath(QFileInfo(hashCachePath()).absolutePath());
+    QSaveFile f(hashCachePath());
+    if (!f.open(QIODevice::WriteOnly)) return false;
+    f.write(QJsonDocument(st.records).toJson(QJsonDocument::Compact));
+    if (!f.commit()) return false;
+    st.dirty = false;
+    st.pending = 0;
+    return true;
+}
+static void hashCacheFlush() {
+    QMutexLocker lock(&hashCacheMutex());
+    HashCacheState &st = hashCacheState();
+    if (hashCacheFlushLocked(st)) return;
+    st.pending = 0;
 }
 static void hashCacheStore(const QString &sha, const QJsonObject &rec) {
     QMutexLocker lock(&hashCacheMutex());
-    QJsonObject all = hashCacheLoad();
-    all[sha] = rec;
-    QDir().mkpath(QFileInfo(hashCachePath()).absolutePath());
-    QSaveFile f(hashCachePath());
-    if (f.open(QIODevice::WriteOnly)) {
-        f.write(QJsonDocument(all).toJson(QJsonDocument::Compact));
-        f.commit();
+    HashCacheState &st = hashCacheState();
+    hashCacheLoadLocked(st);
+    st.records.insert(sha, rec);
+    st.dirty = true;
+    if (++st.pending >= 64) {
+        if (!hashCacheFlushLocked(st)) st.pending = 0;
     }
 }
 static QJsonObject hashCacheLookup(const QString &sha) {
     QMutexLocker lock(&hashCacheMutex());
-    return hashCacheLoad().value(sha).toObject();
+    HashCacheState &st = hashCacheState();
+    hashCacheLoadLocked(st);
+    return st.records.value(sha).toObject();
 }
 static QString fileSha256(const QString &path) {
     QFile f(path);
@@ -2360,6 +2734,7 @@ private:
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
+    struct ListedFolder { QVector<Entry> entries; PreviewPack pack; };
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
         setMouseTracking(true);
@@ -2405,10 +2780,18 @@ public:
         m_pool.setMaxThreadCount(2);
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
         m_embPool.setMaxThreadCount(1);
+        m_textPool.setMaxThreadCount(1); // search/filter query embeddings
         m_pulseClock.start();
         m_pulseTimer.setInterval(60);
         connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
-            if (isVisible() && !m_selection.isEmpty()) update();
+            if (!isVisible() || !m_grid || m_selection.isEmpty()) return;
+            QRegion region;
+            for (int i : m_selection) {
+                if (i < 0 || i >= m_entries.size()) continue;
+                QRect r = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
+                if (!r.isEmpty()) region += r;
+            }
+            if (!region.isEmpty()) update(region);
         });
         m_pulseTimer.start();
         m_hoverTimer.setSingleShot(true);
@@ -2416,6 +2799,7 @@ public:
         connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
         m_watcher = new QFileSystemWatcher(this);
         connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+            invalidateListingCache(m_dir);
             if (m_searchMode) { invalidateIndex(); return; }
             m_reloadTimer.start(250);
         });
@@ -2426,13 +2810,14 @@ public:
     }
     bool poolsIdle() {
         return m_embPool.activeThreadCount() == 0 &&
+               m_textPool.activeThreadCount() == 0 &&
                m_pool.activeThreadCount() == 0 &&
                m_countPool.activeThreadCount() == 0;
     }
     void prepareClose() {
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
-        m_embPool.clear(); m_pool.clear(); m_countPool.clear();
+        m_embPool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear();
         m_preview->closePreview();
     }
     ~FileView() override {
@@ -2441,6 +2826,7 @@ public:
         ++m_embGen;
         ++m_generation;
         m_embPool.clear();
+        m_textPool.clear();
         m_pool.clear();
         m_countPool.clear();
         delete m_preview;
@@ -2497,8 +2883,12 @@ public:
     void setHideExt(bool s) { m_hideExt = s; update(); }
     QString displayName(const Entry &e) const {
         if (!m_hideExt || e.isDir) return e.name;
-        QString base = QFileInfo(e.name).completeBaseName();
-        return base.isEmpty() ? e.name : base;
+        if (e.displayCacheMode != 1) {
+            QString base = QFileInfo(e.name).completeBaseName();
+            e.displayCache = base.isEmpty() ? e.name : base;
+            e.displayCacheMode = 1;
+        }
+        return e.displayCache;
     }
 
     void navigate(const QString &path, bool pushHistory = true) {
@@ -2522,6 +2912,7 @@ public:
     void goUp() { navigate(QFileInfo(m_dir).absolutePath()); }
     void refresh() {
         invalidateIndex();
+        invalidateListingCache(m_dir);
         if (m_searchMode) {
             if (!m_searchQuery.isEmpty()) search(m_searchQuery);
         } else {
@@ -2544,12 +2935,14 @@ public:
         int token = ++m_loadToken;
         bool showHidden = m_showHidden;
         emit status("Loading " + path + " …");
-        auto *watcher = new QFutureWatcher<QVector<Entry>>(this);
-        connect(watcher, &QFutureWatcher<QVector<Entry>>::finished,
+        auto *watcher = new QFutureWatcher<ListedFolder>(this);
+        connect(watcher, &QFutureWatcher<ListedFolder>::finished,
                 this, [this, watcher, path, resetScroll, sameDir, wasSearch, token] {
-            QVector<Entry> fresh = watcher->result();
+            ListedFolder lr = watcher->result();
             watcher->deleteLater();
             if (token != m_loadToken) return;
+            QVector<Entry> fresh = std::move(lr.entries);
+            PreviewPack loadedPack = std::move(lr.pack);
             QElapsedTimer t; t.start();
             for (int &c : m_hiddenCounts) c = 0;
             QVector<Entry> visible;
@@ -2570,7 +2963,7 @@ public:
                         if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
                             fresh[i].size != m_entries[i].size) { same = false; break; }
                     if (same) { // watcher fired on our own pack append: no-op
-                        if (m_pack.fileChanged()) m_pack.load(path);
+                        if (m_pack.fileChanged()) m_pack = std::move(loadedPack);
                         return;
                     }
                 }
@@ -2592,7 +2985,7 @@ public:
                 m_entries = std::move(fresh);
                 m_baseEntries = m_entries;
                 m_filterQuery.clear();
-                m_pack.load(path);
+                m_pack = std::move(loadedPack);
                 int cached = 0;
                 for (auto &e : m_entries)
                     if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
@@ -2612,12 +3005,16 @@ public:
                                 .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
         });
         watcher->setFuture(QtConcurrent::run([path, showHidden] {
+            ListedFolder res;
             {
                 QMutexLocker lock(&g_listingMutex);
                 auto it = g_listingCache.find(path + (showHidden ? "|h" : ""));
                 if (it != g_listingCache.end() &&
-                    QDateTime::currentMSecsSinceEpoch() - it->first < 30000)
-                    return it->second;
+                    QDateTime::currentMSecsSinceEpoch() - it->first < 30000) {
+                    res.entries = it->second;
+                    res.pack.load(path);
+                    return res;
+                }
             }
             QVector<Entry> fresh;
             QDir d(path);
@@ -2632,39 +3029,111 @@ public:
                 e.isDir = fi.isDir(); e.size = fi.size();
                 e.mtime = fi.lastModified().toSecsSinceEpoch();
                 e.kind = kindOf(e.name, e.isDir);
+                e.filterNameLower = e.name.toLower();
+                e.filterPathLower = e.name.toLower();
+                e.filterExtLower = fi.suffix().toLower();
+                e.filterMetaReady = true;
                 fresh.push_back(std::move(e));
             }
             {
                 QMutexLocker lock(&g_listingMutex);
                 g_listingCache[path + (showHidden ? "|h" : "")] =
                     {QDateTime::currentMSecsSinceEpoch(), fresh};
+                pruneListingCacheLocked();
             }
-            return fresh;
+            res.entries = std::move(fresh);
+            res.pack.load(path); // pack index parse stays off the UI thread
+            return res;
         }));
     }
 
+    // Text query embeddings are computed on a worker and cached, so typing
+    // never blocks the UI thread on ONNX inference.
+    bool textEmbeddingCached(const QString &query, QVector<float> *out = nullptr) {
+        auto it = m_textCache.find(query);
+        if (it == m_textCache.end()) return false;
+        m_textCacheOrder.removeAll(query);
+        m_textCacheOrder.append(query);
+        if (out) *out = it.value();
+        return true;
+    }
+    void pumpTextEmbedding() {
+        if (!m_textRunning.isEmpty()) return;
+        QString q;
+        if (!m_searchSemWant.isEmpty()) q = m_searchSemWant;
+        else if (!m_filterSemWant.isEmpty()) q = m_filterSemWant;
+        if (q.isEmpty() || m_textCache.contains(q)) return;
+        m_textRunning = q;
+        m_textPool.start([this, q] {
+            QVector<float> v = Embed::textEnsemble(q);
+            QMetaObject::invokeMethod(this, [this, q, v] {
+                m_textRunning.clear();
+                while (m_textCache.size() >= 128 && !m_textCacheOrder.isEmpty())
+                    m_textCache.remove(m_textCacheOrder.takeFirst());
+                if (!m_textCache.contains(q)) m_textCacheOrder.append(q);
+                m_textCache.insert(q, v);
+                if (m_searchSemWant == q) m_searchSemWant.clear();
+                if (m_filterSemWant == q) m_filterSemWant.clear();
+                if (m_searchMode && m_indexReady && !m_searchQuery.isEmpty() &&
+                    m_searchQuery.trimmed() == q && q.size() >= 3) {
+                    rerankSearch();
+                } else if (!m_filterQuery.isEmpty()) {
+                    FilterSpec spec = parseFilterQuery();
+                    if (!spec.semQuery.isEmpty() && m_textCache.contains(spec.semQuery))
+                        applyFilters();
+                }
+                pumpTextEmbedding();
+            }, Qt::QueuedConnection);
+        });
+    }
+    struct FilterSpec {
+        QStringList tokens, tagTokens;
+        QString semQuery;
+        bool indexedOnly = false;
+        bool semExplicit = false;
+    };
+    FilterSpec parseFilterQuery() const {
+        FilterSpec spec;
+        for (const QString &t : m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts)) {
+            if (t == "indexed:" || t == "indexed:yes") spec.indexedOnly = true;
+            else if (t.startsWith("tag:")) spec.tagTokens.push_back(t.mid(4));
+            else if (t.startsWith("sem:"))
+                spec.semQuery = QString(t.mid(4)).replace('_', ' ');
+            else spec.tokens.push_back(t);
+        }
+        spec.semExplicit = !spec.semQuery.isEmpty();
+        if (!spec.semExplicit && m_filterQuery.trimmed().size() >= 3 &&
+            spec.tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
+            spec.semQuery = m_filterQuery.trimmed(); // plain words search meaning too
+        return spec;
+    }
     // Search: index built once per root in background, then ranked per keystroke.
+    // Name/OCR hits render immediately; semantic ranking streams in off-thread.
     void search(const QString &query) {
         if (query.trimmed().isEmpty()) {
             m_pendingQuery.clear();
             m_searchQuery.clear();
+            m_searchSemWant.clear();
             loadDir(m_dir, false);
             return;
         }
         m_searchQuery = query;
+        m_searchSemWant.clear();
         if (!m_indexReady || m_indexRoot != m_dir) {
             if (!m_indexBuilding) {
                 m_indexBuilding = true;
                 m_indexRoot = m_dir;
+                m_index.clear();
+                m_indexReady = false;
+                m_indexStreamClock.start();
                 quint64 gen = m_indexGen;
                 QString root = m_dir;
                 bool showHidden = m_showHidden;
                 auto cancel = std::make_shared<std::atomic<bool>>(false);
                 m_indexCancel = cancel;
-                auto *watcher = new QFutureWatcher<QVector<IndexEntry>>(this);
-                connect(watcher, &QFutureWatcher<QVector<IndexEntry>>::finished, this,
+                auto *watcher = new QFutureWatcher<void>(this);
+                connect(watcher, &QFutureWatcher<void>::finished, this,
                         [this, watcher, gen] {
-                            QVector<IndexEntry> result = watcher->result();
                             m_indexBuilding = false;
                             m_indexCancel.reset();
                             watcher->deleteLater();
@@ -2672,14 +3141,38 @@ public:
                                 if (!m_pendingQuery.isEmpty()) search(m_pendingQuery);
                                 return;
                             }
-                            m_index = std::move(result);
                             m_indexReady = true;
                             QString q = m_pendingQuery;
                             m_pendingQuery.clear();
                             if (!q.isEmpty()) search(q);
+                            else if (!m_searchQuery.isEmpty()) refreshSearchFromIndex();
                         });
-                watcher->setFuture(QtConcurrent::run([root, showHidden, cancel] {
-                    return buildIndex(root, showHidden, nullptr, cancel.get());
+                auto self = QPointer<FileView>(this);
+                watcher->setFuture(QtConcurrent::run([root, showHidden, cancel, self, gen] {
+                    auto sink = [self, gen](QVector<IndexEntry> &&batch) {
+                        if (!self) return;
+                        auto held = std::make_shared<QVector<IndexEntry>>(std::move(batch));
+                        QMetaObject::invokeMethod(self.data(), [self, gen, held]() {
+                            if (!self || gen != self->m_indexGen) return;
+                            FileView *v = self.data();
+                            v->m_index.reserve(v->m_index.size() + held->size());
+                            for (IndexEntry &e : *held) v->m_index.push_back(std::move(e));
+                            const bool first = !v->m_indexReady;
+                            if (first) v->m_indexReady = true;
+                            if (first && !v->m_pendingQuery.isEmpty()) {
+                                QString q = v->m_pendingQuery;
+                                v->m_pendingQuery.clear();
+                                v->search(q);
+                            } else if (!v->m_searchQuery.isEmpty() &&
+                                       v->m_filterQuery.isEmpty() && v->m_colorBucket < 0 &&
+                                       (!v->m_indexBuilding ||
+                                        v->m_indexStreamClock.elapsed() >= 300)) {
+                                v->m_indexStreamClock.restart();
+                                v->refreshSearchFromIndex();
+                            }
+                        }, Qt::QueuedConnection);
+                    };
+                    buildIndex(root, showHidden, nullptr, cancel.get(), sink);
                 }));
             }
             m_pendingQuery = query;
@@ -2687,10 +3180,39 @@ public:
             return;
         }
         m_pendingQuery.clear();
+        m_filterQuery.clear();
+        QVector<float> semEmb;
+        bool semPending = false;
+        const QString semQuery = query.trimmed();
+        if (semQuery.size() >= 3 && !textEmbeddingCached(semQuery, &semEmb)) {
+            m_searchSemWant = semQuery;
+            semPending = true;
+            pumpTextEmbedding();
+        }
+        showSearchResults(query, semEmb, semPending);
+    }
+    void refreshSearchFromIndex() {
+        if (m_searchQuery.isEmpty() || m_indexRoot != m_dir) return;
+        QVector<float> semEmb;
+        bool semPending = false;
+        const QString semQuery = m_searchQuery.trimmed();
+        if (semQuery.size() >= 3 && !textEmbeddingCached(semQuery, &semEmb)) {
+            m_searchSemWant = semQuery;
+            semPending = true;
+            pumpTextEmbedding();
+        }
+        showSearchResults(m_searchQuery, semEmb, semPending);
+    }
+    void rerankSearch() {
+        if (!m_indexReady || m_indexRoot != m_dir || m_searchQuery.isEmpty()) return;
+        const QString semQuery = m_searchQuery.trimmed();
+        QVector<float> semEmb;
+        if (semQuery.size() < 3 || !textEmbeddingCached(semQuery, &semEmb)) return;
+        showSearchResults(m_searchQuery, semEmb, false);
+    }
+    void showSearchResults(const QString &query, const QVector<float> &semEmb, bool semPending) {
         QElapsedTimer t; t.start();
         QStringList tokens = query.toLower().split(' ', Qt::SkipEmptyParts);
-        QVector<float> semEmb = query.trimmed().size() >= 3
-                                    ? Embed::textEnsemble(query.trimmed()) : QVector<float>();
         struct Scored { int score; const IndexEntry *e; };
         QVector<Scored> hits;
         for (const auto &e : m_index) {
@@ -2711,7 +3233,8 @@ public:
         if (hits.size() > 500) hits.resize(500);
         m_searchMode = true;
         ++m_generation;
-        m_entries.clear();
+        QVector<Entry> entries;
+        entries.reserve(hits.size());
         for (auto &h : hits) {
             Entry e;
             e.path = QDir(m_dir).filePath(h.e->rel);
@@ -2720,19 +3243,28 @@ public:
             e.isDir = h.e->isDir; e.size = fi.size();
             e.mtime = fi.lastModified().toSecsSinceEpoch();
             e.kind = kindOf(fi.fileName(), e.isDir);
-            m_entries.push_back(std::move(e));
+            e.filterNameLower = fi.fileName().toLower();
+            e.filterPathLower = e.name.toLower();
+            e.filterExtLower = fi.suffix().toLower();
+            e.filterMetaReady = true;
+            entries.push_back(std::move(e));
         }
+        m_entries = std::move(entries);
         m_baseEntries = m_entries;
-        m_filterQuery.clear();
-        if (m_colorBucket >= 0) { applyFilters(); return; }
+        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) { applyFilters(); return; }
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_anchor = m_selected;
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(m_selected);
         m_offset = 0;
         updateScroll(); update();
-        emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
-                        .arg(hits.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
+        if (semPending) {
+            emit status(QString("%1 name matches for \"%2\" · semantic ranking…")
+                            .arg(m_entries.size()).arg(query));
+        } else {
+            emit status(QString("%1 results for \"%2\" · ranked in %3 ms over %4 indexed names")
+                            .arg(m_entries.size()).arg(query).arg(t.elapsed()).arg(m_index.size()));
+        }
     }
     void invalidateIndex() {
         if (m_indexCancel) m_indexCancel->store(true);
@@ -2740,6 +3272,10 @@ public:
         m_index.clear();
         m_indexRoot.clear();
         m_pendingQuery.clear();
+        m_searchSemWant.clear();
+        m_filterSemWant.clear();
+        m_packCache.clear();
+        m_packCacheOrder.clear();
         m_indexReady = false;
     }
     bool hoverPath(const QString &path) { // for --hover-shot diagnostics
@@ -2762,37 +3298,47 @@ public:
     }
     void applyFilters() {
         // Merge back thumbnails/colours generated while filtered.
-        QHash<QString, Entry> prev;
-        for (auto &e : m_entries) prev.insert(e.path, e);
-        for (auto &e : m_baseEntries) {
-            auto it = prev.find(e.path);
-            if (it != prev.end()) {
-                if (e.thumb.isNull()) e.thumb = it->thumb;
-                if (!e.colorKnown && it->colorKnown) { e.colorHist = it->colorHist; e.colorKnown = true; }
-                if (e.dinoEmb.isEmpty()) e.dinoEmb = it->dinoEmb;
-                if (e.clipEmb.isEmpty()) e.clipEmb = it->clipEmb;
-                if (e.ocrText.isEmpty()) e.ocrText = it->ocrText;
+        QHash<QString, int> prevIndex;
+        prevIndex.reserve(m_entries.size() * 2);
+        for (int i = 0; i < m_entries.size(); ++i)
+            prevIndex.insert(m_entries[i].path, i);
+        for (Entry &e : m_baseEntries) {
+            auto it = prevIndex.constFind(e.path);
+            if (it == prevIndex.constEnd()) continue;
+            const Entry &src = m_entries[it.value()];
+            if (e.thumb.isNull()) {
+                e.thumb = src.thumb;
+                e.tintCached = src.tintCached;
+                e.tintCache = src.tintCache;
             }
+            if (!e.colorKnown && src.colorKnown) { e.colorHist = src.colorHist; e.colorKnown = true; }
+            if (e.dinoEmb.isEmpty()) e.dinoEmb = src.dinoEmb;
+            if (e.clipEmb.isEmpty()) e.clipEmb = src.clipEmb;
+            if (e.ocrText.isEmpty()) e.ocrText = src.ocrText;
         }
-        struct Scored { float score; Entry e; };
+        struct Scored { float score; int index; };
         QVector<Scored> hits;
-        QStringList tokens, tagTokens;
-        QString semQuery;
-        bool indexedOnly = false;
-        for (const QString &t : m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts)) {
-            if (t == "indexed:" || t == "indexed:yes") indexedOnly = true;
-            else if (t.startsWith("tag:")) tagTokens.push_back(t.mid(4));
-            else if (t.startsWith("sem:"))
-                semQuery = QString(t.mid(4)).replace('_', ' ');
-            else tokens.push_back(t);
-        }
+        FilterSpec spec = parseFilterQuery();
+        const QStringList &tokens = spec.tokens;
+        const QStringList &tagTokens = spec.tagTokens;
+        const QVector<FilterToken> compiledTokens = compileFilterTokens(tokens);
+        const bool indexedOnly = spec.indexedOnly;
+        const bool semExplicit = spec.semExplicit;
         QVector<float> semEmb;
-        bool semExplicit = !semQuery.isEmpty();
-        if (!semExplicit && m_filterQuery.trimmed().size() >= 3 &&
-            tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
-            semQuery = m_filterQuery.trimmed(); // plain words search meaning too
-        if (!semQuery.isEmpty()) semEmb = Embed::textEnsemble(semQuery);
-        for (Entry e : m_baseEntries) {
+        bool semPending = false;
+        if (!spec.semQuery.isEmpty()) {
+            if (textEmbeddingCached(spec.semQuery, &semEmb)) {
+                if (m_filterSemWant == spec.semQuery) m_filterSemWant.clear();
+            } else {
+                m_filterSemWant = spec.semQuery;
+                semPending = true;
+                pumpTextEmbedding();
+            }
+        } else {
+            m_filterSemWant.clear();
+        }
+        for (int ei = 0; ei < m_baseEntries.size(); ++ei) {
+            Entry &e = m_baseEntries[ei];
             // Default: semantic/tag/similarity filtering skips unindexed
             // media (name-only matches for other kinds still show).
             bool semanticFilter = indexedOnly || !semEmb.isEmpty() ||
@@ -2803,7 +3349,7 @@ public:
                 continue;
             float score = 1.0f;
             if (!tokens.isEmpty()) {
-                int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
+                int sc = filterScoreEntry(e, compiledTokens);
                 if (sc == 0 && semEmb.isEmpty()) continue;
                 score = float(sc); // 0 = name miss; semantic may rescue below
             }
@@ -2859,21 +3405,23 @@ public:
                 score = 100000.0f - it.value() * 1000.0f + score;
             }
             if (score <= 0) continue;
-            hits.push_back({score, e});
+            hits.push_back({score, ei});
         }
         if (!tokens.isEmpty() || m_colorBucket >= 0 || !tagTokens.isEmpty() ||
             m_simActive || !semEmb.isEmpty())
             std::sort(hits.begin(), hits.end(),
                       [](const Scored &a, const Scored &b) { return a.score > b.score; });
         m_entries.clear();
-        for (auto &h : hits) m_entries.push_back(h.e);
+        m_entries.reserve(hits.size());
+        for (const Scored &h : hits) m_entries.push_back(m_baseEntries[h.index]);
         if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) {
             QString what = m_filterQuery;
             if (m_colorBucket >= 0)
                 what += (what.isEmpty() ? "" : " + ") + m_colorName +
                         QString(" ≥%1%").arg(int(m_colorMinFrac * 100));
-            emit status(QString("Filter \"%1\": %2 of %3 shown")
-                            .arg(what).arg(m_entries.size()).arg(m_baseEntries.size()));
+            emit status(QString("Filter \"%1\": %2 of %3 shown%4")
+                            .arg(what).arg(m_entries.size()).arg(m_baseEntries.size())
+                            .arg(semPending ? " · semantic ranking…" : ""));
         }
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_anchor = m_selected;
@@ -2906,7 +3454,14 @@ public:
         if (it == m_packCache.end()) {
             PreviewPack pack;
             pack.load(dir);
+            const int kMaxPackCache = 16;
+            while (m_packCache.size() >= kMaxPackCache && !m_packCacheOrder.isEmpty())
+                m_packCache.remove(m_packCacheOrder.takeFirst());
             it = m_packCache.insert(dir, pack);
+            m_packCacheOrder.append(dir);
+        } else {
+            m_packCacheOrder.removeAll(dir);
+            m_packCacheOrder.append(dir);
         }
         QImage img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
         if (img.isNull()) return false;
@@ -2926,175 +3481,225 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         return QByteArray(reinterpret_cast<const char *>(v.constData()),
                           v.size() * int(sizeof(float)));
     }
+    struct EmbScanItem {
+        int index = -1;
+        QString path, name;
+        qint64 mtime = 0, size = 0;
+        Kind kind = Kind::Other;
+        QVector<float> dino, clip;
+        QString ocr;
+        QVector<QVector<float>> faces;
+        bool faceChecked = false; // record existed (even "[]")
+    };
     void queueEmbeddings(bool background = false) {
         if (m_searchMode || (!background && !isVisible())) return;
         if (m_embLoadedDir == m_dir && m_embTotal > 0 &&
             m_embDone >= m_embTotal) return; // tab swap: already loaded
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
+        if (m_embScanDir == m_dir) return; // cache scan already running
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
-        PreviewPack dinoPack, clipPack, ocrPack, facePack;
-        dinoPack.load(m_dir, ".embeddings-dino.pack");
-        clipPack.load(m_dir, ".embeddings-clip.pack");
-        ocrPack.load(m_dir, ".ocr.pack");
-        facePack.load(m_dir, ".face.pack");
-        quint64 gen = ++m_embGen;
-        m_embLoadedDir = m_dir;
-        QString dir = m_dir;
-        m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
-        for (auto &e : m_baseEntries) {
+        QVector<EmbScanItem> items;
+        for (int i = 0; i < m_baseEntries.size(); ++i) {
+            const Entry &e = m_baseEntries[i];
             if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-            e.dinoEmb = embFromBytes(dinoPack.readRaw(e.name, e.mtime, e.size));
-            e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
-            if (e.ocrText.isEmpty())
-                e.ocrText = QString::fromUtf8(ocrPack.readRaw(e.name, e.mtime, e.size));
-            if (e.faceEmbs.isEmpty()) {
-                QByteArray raw = facePack.readRaw(e.name, e.mtime, e.size);
-                if (!raw.isEmpty() && raw != "[]") {
-                    for (const QJsonValue &fv :
-                         QJsonDocument::fromJson(raw).array()) {
-                        QVector<float> v;
-                        for (const QJsonValue &x : fv.toArray())
-                            v.push_back(float(x.toDouble()));
-                        if (!v.isEmpty()) e.faceEmbs.push_back(v);
+            EmbScanItem it;
+            it.index = i; it.path = e.path; it.name = e.name;
+            it.mtime = e.mtime; it.size = e.size; it.kind = e.kind;
+            items.push_back(std::move(it));
+        }
+        const QString dir = m_dir;
+        const quint64 gen = ++m_embGen;
+        m_embLoadedDir = dir;
+        m_embScanDir = dir;
+        m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
+        // Hoist settings/stat checks out of the per-file loop.
+        const bool folderAllowed = folderIndexingAllowed(dir);
+        const bool indexOn = g_indexingEnabled;
+        const bool haveDinoModel = Embed::modelAvailable(Embed::Model::Dino);
+        const bool haveClipModel = Embed::modelAvailable(Embed::Model::Clip);
+        const bool canDino = indexOn && folderAllowed && haveDinoModel &&
+                             downloadedVariantMatches(true);
+        const bool canClip = indexOn && folderAllowed && haveClipModel &&
+                             downloadedVariantMatches(false);
+        const bool canOcr = indexOn && folderAllowed && tesseractAvailable();
+        const bool canFace = indexOn && folderAllowed && Embed::faceModelsAvailable();
+        const bool haveModels = haveDinoModel || haveClipModel;
+        (void)QtConcurrent::run([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
+            PreviewPack dinoPack, clipPack, ocrPack, facePack;
+            dinoPack.load(dir, ".embeddings-dino.pack");
+            clipPack.load(dir, ".embeddings-clip.pack");
+            ocrPack.load(dir, ".ocr.pack");
+            facePack.load(dir, ".face.pack");
+            for (auto &it : items) {
+                it.dino = embFromBytes(dinoPack.readRaw(it.name, it.mtime, it.size));
+                it.clip = embFromBytes(clipPack.readRaw(it.name, it.mtime, it.size));
+                it.ocr = QString::fromUtf8(ocrPack.readRaw(it.name, it.mtime, it.size));
+                QByteArray raw = facePack.readRaw(it.name, it.mtime, it.size);
+                if (!raw.isEmpty()) {
+                    it.faceChecked = true; // "[]" = checked, no faces
+                    if (raw != "[]") {
+                        for (const QJsonValue &fv : QJsonDocument::fromJson(raw).array()) {
+                            QVector<float> v;
+                            for (const QJsonValue &x : fv.toArray())
+                                v.push_back(float(x.toDouble()));
+                            if (!v.isEmpty()) it.faces.push_back(v);
+                        }
                     }
                 }
             }
-            ++m_embTotal;
-            bool folderAllowed = folderIndexingAllowed(m_dir);
-            bool needDino = g_indexingEnabled && folderAllowed && e.dinoEmb.isEmpty() &&
-                            downloadedVariantMatches(true) &&
-                            Embed::modelAvailable(Embed::Model::Dino);
-            bool needClip = g_indexingEnabled && folderAllowed && e.clipEmb.isEmpty() &&
-                            downloadedVariantMatches(false) &&
-                            Embed::modelAvailable(Embed::Model::Clip);
-            bool needOcr = g_indexingEnabled && folderAllowed && e.ocrText.isEmpty() &&
-                           e.kind == Kind::Image && tesseractAvailable();
-            bool needFace = g_indexingEnabled && folderAllowed &&
-                            e.faceEmbs.isEmpty() && Embed::faceModelsAvailable();
-            if (!needDino && !needClip && !needOcr && !needFace) { ++m_embDone; continue; }
-            QString path = e.path, name = e.name;
-            qint64 mtime = e.mtime, size = e.size;
-            Kind kind = e.kind;
-            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
-                if (gen != m_embGen) return;
-                QElapsedTimer indexTimer; indexTimer.start();
-                QVector<float> dino, clip;
-                QVector<QVector<float>> cachedFaces;
-                QString cachedOcr;
-                QString sha = fileSha256(path);
-                QJsonObject cached = sha.isEmpty() ? QJsonObject()
-                                                   : hashCacheLookup(sha);
-                bool hashHit = !cached.isEmpty();
-                if (hashHit) {
-                    dino = embFromBytes(QByteArray::fromBase64(
-                        cached["dino"].toString().toLatin1()));
-                    clip = embFromBytes(QByteArray::fromBase64(
-                        cached["clip"].toString().toLatin1()));
-                    cachedOcr = cached["ocr"].toString();
-                    for (const QJsonValue &fv : cached["faces"].toArray()) {
-                        QVector<float> v;
-                        for (const QJsonValue &x : fv.toArray())
-                            v.push_back(float(x.toDouble()));
-                        if (!v.isEmpty()) cachedFaces.push_back(v);
-                    }
-                }
-                QImage img;
-                if (!hashHit)
-                    img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
-                                              : makeVideoPoster(path);
-                if (!img.isNull()) {
-                    if (needDino) dino = Embed::image(img, Embed::Model::Dino);
-                    if (needClip) clip = Embed::image(img, Embed::Model::Clip);
-                }
-                if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
-                QVector<QVector<float>> faceEmbs = cachedFaces;
-                if (needFace && !img.isNull())
-                    for (const Embed::Face &f : Embed::faces(img))
-                        if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
-                QString ocr = !cachedOcr.isEmpty() ? cachedOcr
-                              : needOcr ? ocrImage(path) : QString();
-                if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
-                if (!sha.isEmpty() && !hashHit) {
-                    QJsonObject rec;
-                    rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
-                    rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
-                    rec["ocr"] = ocr;
-                    QJsonArray fa;
-                    for (const auto &v : faceEmbs) {
-                        QJsonArray fv;
-                        for (float x : v) fv.append(double(x));
-                        fa.append(fv);
-                    }
-                    rec["faces"] = fa;
-                    hashCacheStore(sha, rec);
-                }
-                g_indexMsTotal += indexTimer.elapsed();
-                ++g_indexCount;
-                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
-                    if (gen != m_embGen) return;
-                    if (!dino.isEmpty()) {
-                        PreviewPack p; p.load(dir, ".embeddings-dino.pack");
-                        p.append(name, mtime, size, embToBytes(dino));
-                    }
-                    if (!clip.isEmpty()) {
-                        PreviewPack p; p.load(dir, ".embeddings-clip.pack");
-                        p.append(name, mtime, size, embToBytes(clip));
-                    }
-                    if (!ocr.isEmpty()) {
-                        PreviewPack p; p.load(dir, ".ocr.pack");
-                        p.append(name, mtime, size, ocr.toUtf8());
-                    }
-                    if (needFace) {
-                        QJsonArray arr;
-                        for (const auto &v : faceEmbs) {
-                            QJsonArray fv;
-                            for (float x : v) fv.append(double(x));
-                            arr.append(fv);
+            QMetaObject::invokeMethod(this, [this, gen, dir, items = std::move(items), canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
+                if (gen != m_embGen || dir != m_dir) return;
+                if (m_embScanDir == dir) m_embScanDir.clear();
+                int done = 0, total = 0;
+                for (auto &it : items) {
+                    if (it.index < 0 || it.index >= m_baseEntries.size() ||
+                        m_baseEntries[it.index].path != it.path)
+                        continue;
+                    Entry &e = m_baseEntries[it.index];
+                    if (e.dinoEmb.isEmpty() && !it.dino.isEmpty()) e.dinoEmb = it.dino;
+                    if (e.clipEmb.isEmpty() && !it.clip.isEmpty()) e.clipEmb = it.clip;
+                    if (e.ocrText.isEmpty() && !it.ocr.isEmpty()) e.ocrText = it.ocr;
+                    if (e.faceEmbs.isEmpty() && !it.faces.isEmpty()) e.faceEmbs = it.faces;
+                    ++total;
+                    const bool needDino = canDino && e.dinoEmb.isEmpty();
+                    const bool needClip = canClip && e.clipEmb.isEmpty();
+                    const bool needOcr = canOcr && e.ocrText.isEmpty() &&
+                                         e.kind == Kind::Image;
+                    const bool needFace = canFace && e.faceEmbs.isEmpty() &&
+                                          !(it.faceChecked && it.faces.isEmpty());
+                    if (!needDino && !needClip && !needOcr && !needFace) { ++done; continue; }
+                    const QString path = e.path, name = e.name;
+                    const qint64 mtime = e.mtime, size = e.size;
+                    const Kind kind = e.kind;
+                    m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
+                        if (gen != m_embGen) return;
+                        QElapsedTimer indexTimer; indexTimer.start();
+                        QVector<float> dino, clip;
+                        QVector<QVector<float>> cachedFaces;
+                        QString cachedOcr;
+                        QString sha = fileSha256(path);
+                        QJsonObject cached = sha.isEmpty() ? QJsonObject()
+                                                           : hashCacheLookup(sha);
+                        bool hashHit = !cached.isEmpty();
+                        if (hashHit) {
+                            dino = embFromBytes(QByteArray::fromBase64(
+                                cached["dino"].toString().toLatin1()));
+                            clip = embFromBytes(QByteArray::fromBase64(
+                                cached["clip"].toString().toLatin1()));
+                            cachedOcr = cached["ocr"].toString();
+                            for (const QJsonValue &fv : cached["faces"].toArray()) {
+                                QVector<float> v;
+                                for (const QJsonValue &x : fv.toArray())
+                                    v.push_back(float(x.toDouble()));
+                                if (!v.isEmpty()) cachedFaces.push_back(v);
+                            }
                         }
-                        PreviewPack p; p.load(dir, ".face.pack");
-                        p.append(name, mtime, size,
-                                 QJsonDocument(arr).toJson(QJsonDocument::Compact));
-                    }
-                    {   // provenance: which models/settings produced this data
-                        QJsonObject meta;
-                        meta["clip"] = "mobileclip2-" + g_clipVariant;
-                        meta["dino"] = "dinov2-" + g_dinoVariant;
-                        meta["decode"] = g_indexDecodeSize;
-                        meta["indexed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
-                        PreviewPack p; p.load(dir, ".meta.pack");
-                        p.append(name, mtime, size,
-                                 QJsonDocument(meta).toJson(QJsonDocument::Compact));
-                    }
-                    for (auto *list : {&m_entries, &m_baseEntries})
-                        for (auto &e : *list)
-                            if (e.path == path) {
+                        QImage img;
+                        if (!hashHit)
+                            img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
+                                                      : makeVideoPoster(path);
+                        if (!img.isNull()) {
+                            if (needDino) dino = Embed::image(img, Embed::Model::Dino);
+                            if (needClip) clip = Embed::image(img, Embed::Model::Clip);
+                        }
+                        if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
+                        QVector<QVector<float>> faceEmbs = cachedFaces;
+                        if (needFace && !img.isNull())
+                            for (const Embed::Face &f : Embed::faces(img))
+                                if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
+                        QString ocr = !cachedOcr.isEmpty() ? cachedOcr
+                                      : needOcr ? ocrImage(path) : QString();
+                        if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
+                        if (!sha.isEmpty() && !hashHit) {
+                            QJsonObject rec;
+                            rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
+                            rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
+                            rec["ocr"] = ocr;
+                            QJsonArray fa;
+                            for (const auto &v : faceEmbs) {
+                                QJsonArray fv;
+                                for (float x : v) fv.append(double(x));
+                                fa.append(fv);
+                            }
+                            rec["faces"] = fa;
+                            hashCacheStore(sha, rec);
+                        }
+                        g_indexMsTotal += indexTimer.elapsed();
+                        ++g_indexCount;
+                        QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
+                            if (gen != m_embGen) return;
+                            if (!dino.isEmpty())
+                                PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
+                                                            name, mtime, size, embToBytes(dino));
+                            if (!clip.isEmpty())
+                                PreviewPack::appendAsyncTo(dir, ".embeddings-clip.pack",
+                                                            name, mtime, size, embToBytes(clip));
+                            if (!ocr.isEmpty())
+                                PreviewPack::appendAsyncTo(dir, ".ocr.pack",
+                                                            name, mtime, size, ocr.toUtf8());
+                            if (needFace) {
+                                QJsonArray arr;
+                                for (const auto &v : faceEmbs) {
+                                    QJsonArray fv;
+                                    for (float x : v) fv.append(double(x));
+                                    arr.append(fv);
+                                }
+                                PreviewPack::appendAsyncTo(dir, ".face.pack", name, mtime, size,
+                                    QJsonDocument(arr).toJson(QJsonDocument::Compact));
+                            }
+                            {   // provenance: which models/settings produced this data
+                                QJsonObject meta;
+                                meta["clip"] = "mobileclip2-" + g_clipVariant;
+                                meta["dino"] = "dinov2-" + g_dinoVariant;
+                                meta["decode"] = g_indexDecodeSize;
+                                meta["indexed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+                                PreviewPack::appendAsyncTo(dir, ".meta.pack", name, mtime, size,
+                                    QJsonDocument(meta).toJson(QJsonDocument::Compact));
+                            }
+                            QRect dirty;
+                            for (int i = 0; i < m_entries.size(); ++i) {
+                                Entry &e = m_entries[i];
+                                if (e.path != path) continue;
                                 if (!dino.isEmpty()) e.dinoEmb = dino;
                                 if (!clip.isEmpty()) e.clipEmb = clip;
                                 if (!ocr.isEmpty()) e.ocrText = ocr;
                                 if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
+                                dirty = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
                             }
-                    ++m_embDone;
-                    update();
-                    emit embedProgress(m_embDone, m_embTotal);
-                    if ((m_simActive || m_filterQuery.contains("sem:")) &&
-                        (m_embDone == m_embTotal || m_embDone % 20 == 0))
-                        applyFilters();
-                }, Qt::QueuedConnection);
-            });
-        }
-        // Mirror loaded embeddings into visible entries.
-        QHash<QString, const Entry *> byPath;
-        for (const auto &b : m_baseEntries) byPath[b.path] = &b;
-        for (auto &e : m_entries)
-            if (const Entry *b = byPath.value(e.path, nullptr)) {
-                e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.ocrText = b->ocrText;
-                e.faceEmbs = b->faceEmbs;
-            }
-        if (!g_indexingEnabled) emit embedProgress(-2, -2);
-        else if (!Embed::available()) emit embedProgress(-1, -1);
-        else emit embedProgress(m_embDone, m_embTotal);
-        update(); // pink dots reflect freshly loaded cached embeddings
+                            for (auto &e : m_baseEntries)
+                                if (e.path == path) {
+                                    if (!dino.isEmpty()) e.dinoEmb = dino;
+                                    if (!clip.isEmpty()) e.clipEmb = clip;
+                                    if (!ocr.isEmpty()) e.ocrText = ocr;
+                                    if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
+                                    break;
+                                }
+                            ++m_embDone;
+                            if (m_embDone >= m_embTotal) hashCacheFlush();
+                            if (!dirty.isEmpty()) update(dirty);
+                            emit embedProgress(m_embDone, m_embTotal);
+                            if ((m_simActive || m_filterQuery.contains("sem:")) &&
+                                (m_embDone == m_embTotal || m_embDone % 20 == 0))
+                                applyFilters();
+                        }, Qt::QueuedConnection);
+                    });
+                }
+                m_embDone = done; m_embTotal = total;
+                // Mirror loaded embeddings into visible entries.
+                QHash<QString, const Entry *> byPath;
+                for (const auto &b : m_baseEntries) byPath[b.path] = &b;
+                for (auto &e : m_entries)
+                    if (const Entry *b = byPath.value(e.path, nullptr)) {
+                        e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.ocrText = b->ocrText;
+                        e.faceEmbs = b->faceEmbs;
+                    }
+                if (!indexOn) emit embedProgress(-2, -2);
+                else if (!haveModels) emit embedProgress(-1, -1);
+                else emit embedProgress(m_embDone, m_embTotal);
+                update();
+            }, Qt::QueuedConnection);
+        });
     }
 signals:
     void pathChanged(const QString &path);
@@ -3113,6 +3718,20 @@ protected:
         if (m_grid) return int((m_entries.size() + cols() - 1) / cols()) * 120 + 4;
         return int(m_entries.size()) * 25 + 4;
     }
+    void visibleRange(int margin, int *first, int *last) const {
+        const int n = m_entries.size();
+        const int colsN = m_grid ? cols() : 1;
+        const int cellH = m_grid ? 120 : 25;
+        const int totalRows = (n + colsN - 1) / colsN;
+        if (n <= 0 || totalRows <= 0) { *first = *last = 0; return; }
+        const int top0 = barHeight() + 2;
+        int firstRow = qMax(0, (m_offset - margin - top0) / cellH);
+        int lastRow = qMax(firstRow, (m_offset + height() + margin - top0) / cellH);
+        if (firstRow >= totalRows) { *first = *last = n; return; }
+        lastRow = qMin(totalRows - 1, lastRow);
+        *first = firstRow * colsN;
+        *last = qMin(n, (lastRow + 1) * colsN);
+    }
     void updateScroll() {
         m_scroll->setGeometry(width() - 14, 0, 14, height());
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
@@ -3130,13 +3749,17 @@ protected:
         return QRect(2, top + 2 + i * 25 - m_offset, width() - 18, 24);
     }
     int indexAt(const QPoint &pos) const {
-        for (int i = 0; i < m_entries.size(); ++i) {
-            QRect r = cellRect(i);
-            if (r.bottom() < 0) continue;
-            if (r.top() > height()) break;
-            if (r.contains(pos)) return i;
-        }
-        return -1;
+        if (m_entries.isEmpty()) return -1;
+        const int colsN = m_grid ? cols() : 1;
+        const int cellH = m_grid ? 120 : 25;
+        const int yrel = pos.y() + m_offset - barHeight() - 2;
+        if (yrel < 0) return -1;
+        const int row = yrel / cellH;
+        const int col = m_grid ? (pos.x() - 2) / 152 : 0;
+        if (col < 0 || col >= colsN) return -1;
+        const int i = row * colsN + col;
+        if (i < 0 || i >= m_entries.size()) return -1;
+        return cellRect(i).contains(pos) ? i : -1;
     }
     enum class SortMode { Name, NameDesc, ModifiedNew, ModifiedOld, SizeBig, SizeSmall, Type };
     void setSortMode(SortMode mode, bool dirsFirst) {
@@ -3180,7 +3803,9 @@ protected:
         QPainter p(this);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         p.fillRect(rect(), palette().base());
-        for (int i = 0; i < m_entries.size(); ++i) {
+        int first = 0, last = 0;
+        visibleRange(0, &first, &last);
+        for (int i = first; i < last; ++i) {
             QRect r = cellRect(i);
             if (r.bottom() < 0) continue;
             if (r.top() > height()) break;
@@ -3296,18 +3921,23 @@ protected:
                 }
                 // Name + size overlaid on the preview itself (hover shows it clear).
                 QRect strip(r.x(), r.bottom() - 13, r.width(), 14);
-                // Tint from the image's own average tone, darkened.
+                // Tint from the image's own average tone, darkened (cached per entry).
                 QColor tint(0, 0, 0);
                 if (!e.thumb.isNull()) {
-                    QImage tiny = e.thumb.scaled(8, 8, Qt::IgnoreAspectRatio,
-                                                 Qt::SmoothTransformation).toImage();
-                    long rr = 0, gg = 0, bb = 0;
-                    for (int y = 4; y < 8; ++y)
-                        for (int x = 0; x < 8; ++x) {
-                            QColor c = tiny.pixelColor(x, y);
-                            rr += c.red(); gg += c.green(); bb += c.blue();
-                        }
-                    tint = QColor(int(rr / 32 * 0.35), int(gg / 32 * 0.35), int(bb / 32 * 0.35));
+                    if (!e.tintCached) {
+                        QImage tiny = e.thumb.scaled(8, 8, Qt::IgnoreAspectRatio,
+                                                     Qt::SmoothTransformation).toImage();
+                        long rr = 0, gg = 0, bb = 0;
+                        for (int y = 4; y < 8; ++y)
+                            for (int x = 0; x < 8; ++x) {
+                                QColor c = tiny.pixelColor(x, y);
+                                rr += c.red(); gg += c.green(); bb += c.blue();
+                            }
+                        e.tintCache = QColor(int(rr / 32 * 0.35), int(gg / 32 * 0.35),
+                                             int(bb / 32 * 0.35));
+                        e.tintCached = true;
+                    }
+                    tint = e.tintCache;
                 }
                 QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
                 QColor t0 = tint; t0.setAlpha(0);
@@ -3458,11 +4088,41 @@ protected:
     }
 
     // ---- thumbnails: visible only, cancellable by generation
+    void evictOffscreenThumbs() {
+        const int kThumbCap = 256;
+        if (m_entries.size() <= kThumbCap) return;
+        int loaded = 0;
+        for (const auto &e : m_entries) if (!e.thumb.isNull()) ++loaded;
+        if (loaded <= kThumbCap) return;
+        int vFirst = 0, vLast = 0;
+        visibleRange(400, &vFirst, &vLast);
+        QSet<QString> keep;
+        keep.reserve(qMax(0, vLast - vFirst));
+        for (int i = vFirst; i < vLast; ++i) keep.insert(m_entries[i].path);
+        for (int i = 0; i < m_entries.size(); ++i) {
+            if (i >= vFirst && i < vLast) continue;
+            Entry &e = m_entries[i];
+            if (e.thumb.isNull()) continue;
+            e.thumb = QPixmap();
+            e.thumbRequested = false;
+            e.tintCached = false;
+        }
+        for (auto &e : m_baseEntries) {
+            if (e.thumb.isNull() || keep.contains(e.path)) continue;
+            e.thumb = QPixmap();
+            e.thumbRequested = false;
+            e.tintCached = false;
+        }
+    }
     void requestVisibleThumbs() {
+        evictOffscreenThumbs();
         quint64 gen = m_generation;
         PreviewPack packCopy = m_pack; // index snapshot for workers
         QVector<int> order;
-        for (int i = 0; i < m_entries.size(); ++i) {
+        int vFirst = 0, vLast = 0;
+        visibleRange(400, &vFirst, &vLast);
+        order.reserve(qMax(0, vLast - vFirst));
+        for (int i = vFirst; i < vLast; ++i) {
             QRect r = cellRect(i);
             if (r.bottom() < -400 || r.top() > height() + 400) continue;
             order.push_back(i);
@@ -3486,7 +4146,8 @@ protected:
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
                                 m_entries[j].dirCount = count;
-                                update();
+                                QRect r = cellRect(j).adjusted(-2, -2, 2, 2).intersected(rect());
+                                if (!r.isEmpty()) update(r);
                                 break;
                             }
                         for (auto &b : m_baseEntries)
@@ -3532,11 +4193,14 @@ protected:
                 if (img.isNull()) return;
                 QMetaObject::invokeMethod(this, [this, gen, name, mtime, size, img, jpeg, generated] {
                     if (gen != m_generation) return; // stale folder: drop, don't write
-                    if (generated) m_pack.append(name, mtime, size, jpeg);
-                    for (auto &e : m_entries) {
+                    if (generated) m_pack.appendAsync(name, mtime, size, jpeg);
+                    for (int i = 0; i < m_entries.size(); ++i) {
+                        Entry &e = m_entries[i];
                         if (e.name == name && e.mtime == mtime) {
                             e.thumb = QPixmap::fromImage(img);
-                            update(); // partial updates left stale tinted cells
+                            e.tintCached = false;
+                            QRect r = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
+                            if (!r.isEmpty()) update(r);
                             break;
                         }
                     }
@@ -3943,14 +4607,12 @@ protected:
                         clip = Embed::image(img, Embed::Model::Clip);
                     }
                     QMetaObject::invokeMethod(this, [this, dir, path, name, mtime, size, dino, clip] {
-                        if (!dino.isEmpty()) {
-                            PreviewPack p; p.load(dir, ".embeddings-dino.pack");
-                            p.append(name, mtime, size, embToBytes(dino));
-                        }
-                        if (!clip.isEmpty()) {
-                            PreviewPack p; p.load(dir, ".embeddings-clip.pack");
-                            p.append(name, mtime, size, embToBytes(clip));
-                        }
+                        if (!dino.isEmpty())
+                            PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack", name,
+                                                        mtime, size, embToBytes(dino));
+                        if (!clip.isEmpty())
+                            PreviewPack::appendAsyncTo(dir, ".embeddings-clip.pack", name,
+                                                        mtime, size, embToBytes(clip));
                         for (auto *list : {&m_entries, &m_baseEntries})
                             for (auto &en : *list)
                                 if (en.path == path) {
@@ -4287,6 +4949,7 @@ public:
     void stopIndexing() {
         ++m_embGen;
         m_embPool.clear();
+        m_embScanDir.clear();
         m_embDone = m_embTotal = 0;
         emit embedProgress(-2, -2);
     }
@@ -4315,6 +4978,11 @@ public:
                 clipPack.load(dir, ".embeddings-clip.pack");
                 ocrPack.load(dir, ".ocr.pack");
                 thumbPack.load(dir);
+                const bool dinoAvail = downloadedVariantMatches(true) &&
+                                       Embed::modelAvailable(Embed::Model::Dino);
+                const bool clipAvail = downloadedVariantMatches(false) &&
+                                       Embed::modelAvailable(Embed::Model::Clip);
+                const bool ocrAvail = tesseractAvailable();
                 for (const QFileInfo &fi : QDir(dir).entryInfoList(
                          QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort)) {
                     if (isPackFile(fi.fileName())) continue;
@@ -4322,15 +4990,10 @@ public:
                     Kind kind = kindOf(fi.fileName(), false);
                     if (kind != Kind::Image && kind != Kind::Video) continue;
                     qint64 mt = fi.lastModified().toSecsSinceEpoch();
-                    bool needDino = !dinoPack.has(fi.fileName(), mt, fi.size()) &&
-                                    downloadedVariantMatches(true) &&
-                                    Embed::modelAvailable(Embed::Model::Dino);
-                    bool needClip = !clipPack.has(fi.fileName(), mt, fi.size()) &&
-                                    downloadedVariantMatches(false) &&
-                                    Embed::modelAvailable(Embed::Model::Clip);
-                    bool needOcr = kind == Kind::Image &&
-                                   !ocrPack.has(fi.fileName(), mt, fi.size()) &&
-                                   tesseractAvailable();
+                    bool needDino = dinoAvail && !dinoPack.has(fi.fileName(), mt, fi.size());
+                    bool needClip = clipAvail && !clipPack.has(fi.fileName(), mt, fi.size());
+                    bool needOcr = ocrAvail && kind == Kind::Image &&
+                                   !ocrPack.has(fi.fileName(), mt, fi.size());
                     if (!needDino && !needClip && !needOcr) { ++skipped; continue; }
                     QImage img;
                     if (kind == Kind::Image) img = decodeImage(fi.filePath(), g_indexDecodeSize);
@@ -4341,21 +5004,24 @@ public:
                     if (!img.isNull() && needDino) {
                         auto v = Embed::image(img, Embed::Model::Dino);
                         if (!v.isEmpty())
-                            dinoPack.append(fi.fileName(), mt, fi.size(),
-                                            QByteArray(reinterpret_cast<const char *>(v.constData()),
-                                                       v.size() * sizeof(float)));
+                            PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
+                                fi.fileName(), mt, fi.size(),
+                                QByteArray(reinterpret_cast<const char *>(v.constData()),
+                                           v.size() * sizeof(float)));
                     }
                     if (!img.isNull() && needClip) {
                         auto v = Embed::image(img, Embed::Model::Clip);
                         if (!v.isEmpty())
-                            clipPack.append(fi.fileName(), mt, fi.size(),
-                                            QByteArray(reinterpret_cast<const char *>(v.constData()),
-                                                       v.size() * sizeof(float)));
+                            PreviewPack::appendAsyncTo(dir, ".embeddings-clip.pack",
+                                fi.fileName(), mt, fi.size(),
+                                QByteArray(reinterpret_cast<const char *>(v.constData()),
+                                           v.size() * sizeof(float)));
                     }
                     if (needOcr) {
                         QString ocr = ocrImage(fi.filePath());
                         if (ocr.isEmpty()) ocr = " ";
-                        ocrPack.append(fi.fileName(), mt, fi.size(), ocr.toUtf8());
+                        PreviewPack::appendAsyncTo(dir, ".ocr.pack",
+                            fi.fileName(), mt, fi.size(), ocr.toUtf8());
                     }
                     ++done;
                     { QMutexLocker l(&g_treeMutex); g_treeDone = done; }
@@ -4423,7 +5089,7 @@ public:
     }
     QString m_pinboardName;
     int m_loadToken = 0;
-    QString m_embLoadedDir;
+    QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
         m_entries = entries;
@@ -4451,6 +5117,7 @@ public:
             e.path = path; e.name = fi.fileName(); e.isDir = fi.isDir();
             e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
             e.kind = kindOf(e.name, e.isDir);
+            ensureFilterMeta(e);
             m_entries.push_back(e);
         }
         m_baseEntries = m_entries;
@@ -4541,13 +5208,14 @@ public:
             if (e.kind == Kind::Other) continue;
             m_forceRegen.insert(e.path);
             e.thumb = QPixmap();
+            e.tintCached = false;
             e.thumbRequested = false;
             e.colorKnown = false;
             ++n;
         }
         for (auto &e : m_baseEntries) {
             if (textOnly && e.kind != Kind::Text) continue;
-            e.thumb = QPixmap(); e.thumbRequested = false; e.colorKnown = false;
+            e.thumb = QPixmap(); e.tintCached = false; e.thumbRequested = false; e.colorKnown = false;
         }
         ++m_generation;
         update();
@@ -4590,6 +5258,7 @@ private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
     QHash<QString, PreviewPack> m_packCache;
+    QStringList m_packCacheOrder;
     SortMode m_sortMode = SortMode::Name;
     bool m_dirsFirst = true;
     PreviewPack m_pack;
@@ -4637,10 +5306,15 @@ private:
     QFileSystemWatcher *m_watcher;
     HoverPreview *m_preview;
     QVector<IndexEntry> m_index;
+    QElapsedTimer m_indexStreamClock;
     QString m_indexRoot, m_pendingQuery, m_searchQuery;
     bool m_indexBuilding = false, m_indexReady = false, m_compacting = false;
     quint64 m_indexGen = 0;
     std::shared_ptr<std::atomic<bool>> m_indexCancel;
+    QThreadPool m_textPool;
+    QHash<QString, QVector<float>> m_textCache;
+    QList<QString> m_textCacheOrder;
+    QString m_textRunning, m_searchSemWant, m_filterSemWant;
 };
 
 
@@ -4668,23 +5342,22 @@ public:
                                  QDir::homePath() + "/.local/share"})
             if (QFileInfo(d).isDir()) m_watcher->addPath(d);
         connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { refresh(); });
-        refresh();
+        QTimer::singleShot(0, this, [this] { refresh(); }); // after first paint
     }
-    void refresh() {
-        clear();
+    struct PlaceRow {
+        bool header = false;
+        QString text, path, icon;
+    };
+    static QVector<PlaceRow> gatherPlaces() {
+        QVector<PlaceRow> rows;
         QSet<QString> seen;
-        auto header = [this](const QString &text) {
-            auto *it = new QListWidgetItem(text, this);
-            it->setFlags(Qt::NoItemFlags);
-            QFont f = it->font(); f.setBold(true); f.setPointSize(9); it->setFont(f);
-            it->setForeground(QColor(140, 140, 150));
+        auto header = [&rows](const QString &text) {
+            rows.push_back({true, text, {}, {}});
         };
-        auto add = [&](const QString &label, const QString &path, const QString &icon) {
+        auto add = [&rows, &seen](const QString &label, const QString &path, const QString &icon) {
             if (path.isEmpty() || seen.contains(path) || !QFileInfo(path).isDir()) return;
             seen.insert(path);
-            auto *it = new QListWidgetItem(icon + "  " + label, this);
-            it->setData(Qt::UserRole, path);
-            it->setToolTip(path);
+            rows.push_back({false, label, path, icon});
         };
         header("PLACES");
         add("Home", QDir::homePath(), "⌂");
@@ -4697,11 +5370,7 @@ public:
         add("Videos", SP::writableLocation(SP::MoviesLocation), "▶");
         add("Trash", QDir::homePath() + "/.local/share/Trash/files", "♻");
         add("Root", "/", "⬢");
-        {   // pinboard is a virtual folder
-            auto *it = new QListWidgetItem("📌  Pinboard", this);
-            it->setData(Qt::UserRole, "photon://pinboard");
-            it->setToolTip("Pinned files (Ctrl+B)");
-        }
+        rows.push_back({false, "Pinboard", "photon://pinboard", "📌"}); // virtual folder
 
         // KDE/Dolphin bookmarks, shared with the rest of Plasma.
         QVector<QPair<QString, QString>> bookmarks;
@@ -4775,19 +5444,58 @@ public:
                 label += QString("  (%1 free)").arg(humanSize(vol.bytesAvailable()));
             add(label, root, "💾");
         }
+        return rows;
     }
-    void highlight(const QString &path) {
+    void populate(const QVector<PlaceRow> &rows) {
+        clear();
+        for (const PlaceRow &r : rows) {
+            if (r.header) {
+                auto *it = new QListWidgetItem(r.text, this);
+                it->setFlags(Qt::NoItemFlags);
+                QFont f = it->font(); f.setBold(true); f.setPointSize(9); it->setFont(f);
+                it->setForeground(QColor(140, 140, 150));
+            } else {
+                auto *it = new QListWidgetItem(r.icon + "  " + r.text, this);
+                it->setData(Qt::UserRole, r.path);
+                it->setToolTip(r.path == "photon://pinboard" ? QString("Pinned files (Ctrl+B)")
+                                                             : r.path);
+            }
+        }
+        applyHighlight();
+    }
+    void applyHighlight() {
         for (int i = 0; i < count(); ++i) {
             auto *it = item(i);
-            if (it->data(Qt::UserRole).toString() == path) { setCurrentItem(it); return; }
+            if (it->data(Qt::UserRole).toString() == m_highlightPath) {
+                setCurrentItem(it);
+                return;
+            }
         }
         clearSelection();
+    }
+    void refresh() {
+        quint64 gen = ++m_refreshGen;
+        auto *watcher = new QFutureWatcher<QVector<PlaceRow>>(this);
+        connect(watcher, &QFutureWatcher<QVector<PlaceRow>>::finished, this,
+                [this, watcher, gen] {
+                    QVector<PlaceRow> rows = watcher->result();
+                    watcher->deleteLater();
+                    if (gen != m_refreshGen) return; // newer refresh pending
+                    populate(rows);
+                });
+        watcher->setFuture(QtConcurrent::run([] { return gatherPlaces(); }));
+    }
+    void highlight(const QString &path) {
+        m_highlightPath = path;
+        applyHighlight();
     }
 signals:
     void navigateTo(const QString &path);
     void openInNewTab(const QString &path);
 private:
     QFileSystemWatcher *m_watcher;
+    quint64 m_refreshGen = 0;
+    QString m_highlightPath;
 };
 
 
@@ -4985,6 +5693,10 @@ public:
         hide();
     }
     void openFocus(const Entry &e) {
+        ++m_loadGen;
+        if (m_pdfCancel) m_pdfCancel->store(true);
+        m_pdfCancel.reset();
+        const quint64 gen = m_loadGen;
         m_rot = 0; m_flipH = m_flipV = m_invert = false;
         m_zoom = 1.0; m_pan = QPoint();
         m_mpv->setTransform(false, false, 0, false);
@@ -5002,40 +5714,105 @@ public:
         m_title->setText(e.name);
         m_zoom = 1.0;
         m_pan = QPoint();
+        m_img = QImage();
+        m_renderImgKey = -1;
+        m_renderPixmap = QPixmap();
+        auto startImageLoad = [this, gen](const QString &path, bool archiveFallback) {
+            auto *watcher = new QFutureWatcher<QImage>(this);
+            connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                    [this, watcher, gen, archiveFallback] {
+                        QImage img = watcher->result();
+                        watcher->deleteLater();
+                        if (gen != m_loadGen) return;
+                        if (img.isNull()) {
+                            m_img = QImage();
+                            m_renderImgKey = -1;
+                            m_imageLabel->setPixmap(QPixmap());
+                            m_hint->setText("No preview");
+                            return;
+                        }
+                        m_img = std::move(img);
+                        m_renderImgKey = -1;
+                        renderImage();
+                        m_hint->setText(archiveFallback
+                            ? "Space/Esc close"
+                            : "Wheel zoom · drag pan · Shift+drag region = search similar · Space/Esc close");
+                    });
+            watcher->setFuture(QtConcurrent::run([path, archiveFallback] {
+                QImage img = decodeImage(path, 1600);
+                if (img.isNull() && archiveFallback)
+                    img = makeArchiveThumb(path, QSize(1000, 750));
+                return img;
+            }));
+        };
         if (e.kind == Kind::Image) {
-            m_img = decodeImage(e.path, 2400);
             m_stack->setCurrentIndex(0);
-            m_hint->setText("Wheel zoom · drag pan · Shift+drag region = search similar · Space/Esc close");
-            renderImage();
+            m_imageLabel->setPixmap(QPixmap());
+            m_hint->setText("Loading image…");
+            startImageLoad(e.path, false);
         } else if (e.kind == Kind::Text) {
-            QFile f(e.path);
-            m_text->setPlainText(f.open(QIODevice::ReadOnly)
-                                     ? QString::fromUtf8(f.read(512 * 1024)) : "");
+            m_text->clear();
             m_stack->setCurrentIndex(1);
-            m_hint->setText("Scroll · select text · Space/Esc close");
+            m_hint->setText("Loading text…");
+            const QString path = e.path;
+            auto *watcher = new QFutureWatcher<QString>(this);
+            connect(watcher, &QFutureWatcher<QString>::finished, this,
+                    [this, watcher, gen] {
+                        QString text = watcher->result();
+                        watcher->deleteLater();
+                        if (gen != m_loadGen) return;
+                        m_text->setPlainText(text);
+                        m_hint->setText("Scroll · select text · Space/Esc close");
+                    });
+            watcher->setFuture(QtConcurrent::run([path] {
+                QFile f(path);
+                if (!f.open(QIODevice::ReadOnly)) return QString();
+                return QString::fromUtf8(f.read(512 * 1024));
+            }));
         } else if (e.kind == Kind::Pdf) {
             while (auto *item = m_pdfLayout->takeAt(0)) { delete item->widget(); delete item; }
-            for (int page = 1; page <= 30; ++page) {
-                QImage img = makePdfThumb(e.path, 900, page);
-                if (img.isNull()) break;
-                auto *l = new QLabel(this);
-                l->setPixmap(QPixmap::fromImage(img));
-                l->setAlignment(Qt::AlignCenter);
-                m_pdfLayout->addWidget(l);
-            }
             m_stack->setCurrentIndex(2);
-            m_hint->setText("Scroll pages · Space/Esc close");
+            m_hint->setText("Rendering PDF pages…");
+            auto cancel = std::make_shared<std::atomic<bool>>(false);
+            m_pdfCancel = cancel;
+            const QString path = e.path;
+            auto *watcher = new QFutureWatcher<QVector<QImage>>(this);
+            connect(watcher, &QFutureWatcher<QVector<QImage>>::finished, this,
+                    [this, watcher, gen] {
+                        QVector<QImage> pages = watcher->result();
+                        watcher->deleteLater();
+                        if (gen != m_loadGen) return;
+                        m_pdfCancel.reset();
+                        while (auto *item = m_pdfLayout->takeAt(0)) { delete item->widget(); delete item; }
+                        for (const QImage &img : pages) {
+                            auto *l = new QLabel(this);
+                            l->setPixmap(QPixmap::fromImage(img));
+                            l->setAlignment(Qt::AlignCenter);
+                            m_pdfLayout->addWidget(l);
+                        }
+                        m_hint->setText(pages.isEmpty() ? "No pages"
+                                                         : "Scroll pages · Space/Esc close");
+                    });
+            watcher->setFuture(QtConcurrent::run([path, cancel] {
+                QVector<QImage> pages;
+                for (int page = 1; page <= 30; ++page) {
+                    if (cancel->load()) break;
+                    QImage img = makePdfThumb(path, 720, page);
+                    if (img.isNull()) break;
+                    pages.push_back(std::move(img));
+                }
+                return pages;
+            }));
         } else if (e.kind == Kind::Video || e.kind == Kind::Audio) {
             m_stack->setCurrentIndex(3);
             m_hint->setText("Space/Esc close");
             m_mpv->setMuted(!g_soundEnabled);
             m_mpv->playFile(e.path);
         } else {
-            m_img = decodeImage(e.path, 1200);
-            if (m_img.isNull()) m_img = makeArchiveThumb(e.path, QSize(800, 600));
             m_stack->setCurrentIndex(0);
-            m_hint->setText("Space/Esc close");
-            renderImage();
+            m_imageLabel->setPixmap(QPixmap());
+            m_hint->setText("Loading preview…");
+            startImageLoad(e.path, true);
         }
         if (parentWidget()) setGeometry(parentWidget()->rect());
         QTimer::singleShot(0, this, [this] { renderImage(); }); // layout settled
@@ -5085,6 +5862,9 @@ public:
         return QWidget::eventFilter(o, e);
     }
     void closeFocus() {
+        ++m_loadGen;
+        if (m_pdfCancel) m_pdfCancel->store(true);
+        m_pdfCancel.reset();
         m_mpv->stop();
         hide();
         emit closed();
@@ -5171,12 +5951,23 @@ private:
         QSize fit = srcSize.scaled(avail, Qt::KeepAspectRatio);
         QSize shown(int(fit.width() * m_zoom), int(fit.height() * m_zoom));
         m_shownSize = shown;
-        QImage img = m_img;
-        if (m_flipH || m_flipV) img = img.mirrored(m_flipH, m_flipV);
-        if (m_rot) img = img.transformed(QTransform().rotate(m_rot));
-        if (m_invert) img.invertPixels();
-        QPixmap pm = QPixmap::fromImage(img).scaled(shown, Qt::IgnoreAspectRatio,
-                                                      Qt::SmoothTransformation);
+        const qint64 key = m_img.cacheKey();
+        if (m_renderImgKey != key || m_renderShown != shown ||
+            m_renderRot != m_rot || m_renderFlipH != m_flipH ||
+            m_renderFlipV != m_flipV || m_renderInvert != m_invert) {
+            QImage img = m_img;
+            if (m_flipH || m_flipV) img = img.mirrored(m_flipH, m_flipV);
+            if (m_rot) img = img.transformed(QTransform().rotate(m_rot));
+            if (m_invert) img.invertPixels();
+            m_renderPixmap = QPixmap::fromImage(
+                img.scaled(shown, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+            m_renderImgKey = key;
+            m_renderShown = shown;
+            m_renderRot = m_rot;
+            m_renderFlipH = m_flipH;
+            m_renderFlipV = m_flipV;
+            m_renderInvert = m_invert;
+        }
         m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
         m_zoomLabel->adjustSize();
         m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
@@ -5188,7 +5979,7 @@ private:
         QPoint origin((avail.width() - shown.width()) / 2 + m_pan.x(),
                       (avail.height() - shown.height()) / 2 + m_pan.y());
         m_shownOrigin = m_imageLabel->mapTo(this, origin);
-        p.drawPixmap(origin, pm);
+        p.drawPixmap(origin, m_renderPixmap);
         m_imageLabel->setPixmap(canvas);
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
@@ -5211,6 +6002,13 @@ private:
     QPoint m_pan, m_panStart, m_dragStart, m_selStart, m_selCur, m_shownOrigin;
     QSize m_shownSize;
     bool m_selecting = false;
+    quint64 m_loadGen = 0;
+    std::shared_ptr<std::atomic<bool>> m_pdfCancel;
+    qint64 m_renderImgKey = -1;
+    QSize m_renderShown;
+    int m_renderRot = 0;
+    bool m_renderFlipH = false, m_renderFlipV = false, m_renderInvert = false;
+    QPixmap m_renderPixmap;
 };
 
 // ---------------------------------------------------------------- main window
@@ -5425,6 +6223,8 @@ public:
         // Kill helper subprocesses so nothing lingers in htop: registered
         // worker-thread helpers (ffmpeg/tesseract/...) plus any child
         // QProcesses (model download curl).
+        hashCacheFlush();
+        PackWriter::instance().flush();
         killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();
         saveSession();

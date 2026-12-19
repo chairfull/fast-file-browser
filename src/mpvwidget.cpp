@@ -5,7 +5,6 @@
 #include <QPainter>
 #include <QtGlobal>
 #include <cstring>
-#include <QProcess>
 #include <QSettings>
 #include <cstdio>
 
@@ -158,24 +157,13 @@ void MpvWidget::playFile(const QString &path) {
     if (!m_mpv) return;
     if (path != m_currentPath) {
         m_hwFallbackTried = false;
-        // Probe dimensions first: offering oversize frames to VAAPI fails
-        // setup repeatedly and can get the GPU command stream rejected.
-        bool oversize = false;
-        QProcess probe;
-        probe.start("ffprobe", {"-v", "quiet", "-select_streams", "v:0",
-                                "-show_entries", "stream=width,height",
-                                "-of", "csv=p=0", path});
-        if (probe.waitForFinished(3000)) {
-            QStringList wh = QString::fromUtf8(probe.readAllStandardOutput())
-                                 .trimmed().split(',');
-            if (wh.size() == 2)
-                oversize = wh[0].toInt() > 2048 || wh[1].toInt() > 1152;
-        }
-        mpv_set_property_string(m_mpv, "hwdec", oversize ? "no" :
+        // No synchronous ffprobe: mpv reports dwidth/dheight, and handleEvents
+        // switches oversize/failed streams to software decode without
+        // freezing the UI on slow or remote files.
+        mpv_set_property_string(m_mpv, "hwdec",
             qEnvironmentVariable("PHOTON_HWDEC",
             QSettings("photon", "photon").value("hwdec", false).toBool()
                 ? QString("vaapi-copy") : QString("no")).toUtf8().constData());
-        if (oversize) m_hwFallbackTried = true;
     }
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
     m_frame = QImage();
