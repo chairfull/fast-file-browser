@@ -1638,9 +1638,10 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.setCompositionMode(QPainter::CompositionMode_Source);
-        p.fillRect(rect(), Qt::transparent);
-        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        // No background fill at all: this is a child overlay, the grid
+        // painted beneath in the same backing store shows through the
+        // image's alpha. (A top-level translucent window depended on the
+        // compositor and showed a filled box when it didn't cooperate.)
         if (!pixmap().isNull())
             p.drawPixmap((width() - pixmap().width()) / 2,
                          (height() - pixmap().height()) / 2, pixmap());
@@ -1653,11 +1654,7 @@ protected:
 class HoverPreview : public QWidget {
     Q_OBJECT
 public:
-    explicit HoverPreview(QWidget *p = nullptr)
-        : QWidget(p, Qt::Tool | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint |
-                     Qt::WindowDoesNotAcceptFocus) {
-        setAttribute(Qt::WA_ShowWithoutActivating);
-        setAttribute(Qt::WA_TranslucentBackground);
+    explicit HoverPreview(QWidget *p = nullptr) : QWidget(p) {
         setAttribute(Qt::WA_NoSystemBackground, true);
         // The preview must never take mouseover events: the grid underneath
         // keeps receiving moves, so sweeping left/right swaps previews and
@@ -1673,7 +1670,6 @@ public:
         m_image->setAutoFillBackground(false);
         setAutoFillBackground(false);
         m_image->setAlignment(Qt::AlignCenter);
-        m_image->setAttribute(Qt::WA_TranslucentBackground);
         m_image->setAttribute(Qt::WA_NoSystemBackground, true);
         m_bar = new ProgressBar(this);
         lay->addWidget(m_image);
@@ -1718,11 +1714,12 @@ public:
         return m_mpv;
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+    void attachTo(QWidget *win) {
+        if (win && parentWidget() != win) { setParent(win); hide(); }
+    }
 protected:
     void paintEvent(QPaintEvent *) override {
-        QPainter p(this);
-        p.setCompositionMode(QPainter::CompositionMode_Source);
-        p.fillRect(rect(), Qt::transparent);
+        // Child overlay: paint nothing, grid shows through alpha.
     }
 public:
     void followCursor(const QPoint &c) { if (isVisible()) placeAt(c); }
@@ -2057,9 +2054,14 @@ private:
         setFixedSize(s.width(), s.height() + 18);
         if (isVisible()) placeAt(m_anchorCursor);
     }
-    void placeAt(const QPoint &cursor) {
-        m_anchorCursor = cursor;
-        QRect avail = bounds(); // locked inside the Photon window
+    void placeAt(const QPoint &cursorGlobal) {
+        m_anchorCursor = cursorGlobal;
+        // Child overlay: work in parent (main window) coordinates.
+        QPoint cursor = parentWidget() ? parentWidget()->mapFromGlobal(cursorGlobal)
+                                       : cursorGlobal;
+        QRect avail = bounds();
+        if (parentWidget())
+            avail = QRect(parentWidget()->mapFromGlobal(avail.topLeft()), avail.size());
         QPoint pos = cursor + QPoint(28, 20);
         if (pos.x() + width() > avail.right())
             pos.setX(cursor.x() - width() - 28); // flip to left of cursor
@@ -5357,6 +5359,7 @@ protected:
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
+        m_preview->attachTo(window());
         m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
         m_preview->setClipEmb(e.clipEmb);
         if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
@@ -5397,13 +5400,15 @@ protected:
         }
     }
     void stepHover(int delta) {
+        // Left/Right while previewing: cycle previews (wrapping), never
+        // move the grid selection/focus.
         m_stepClock.restart();
+        if (m_entries.isEmpty()) return;
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
-            i += delta;
-            if (i < 0 || i >= m_entries.size()) return;
+            i = (i + delta + int(m_entries.size())) % int(m_entries.size());
             if (m_entries[i].kind != Kind::Other) {
-                m_hover = i; m_selected = i;
+                m_hover = i;
                 ensureVisible(i);
                 update();
                 showHover();
@@ -9069,13 +9074,13 @@ int main(int argc, char **argv) {
         int i = args.indexOf("--hover-shot");
         QString file = QFileInfo(args.value(i + 1)).absoluteFilePath();
         QString out = args.value(i + 2);
-        QTimer::singleShot(600, &win, [&win, file] {
-            QCursor::setPos(270, 147); fprintf(stderr, "hovering %s\n", qPrintable(file));
+        QTimer::singleShot(1600, &win, [&win, file] {
+            QCursor::setPos(60, 60); fprintf(stderr, "hovering %s\n", qPrintable(file));
             win.hoverFile(file);
             fprintf(stderr, "hover shown\n");
         });
-        QTimer::singleShot(3500, &app, [out] {
-            QPixmap pm = QGuiApplication::primaryScreen()->grabWindow(0);
+        QTimer::singleShot(3500, &app, [&win, out] {
+            QPixmap pm = win.grab();
             pm.save(out);
             printf("hover shot saved: %s\n", qPrintable(out));
             QApplication::quit();
