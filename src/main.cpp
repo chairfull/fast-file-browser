@@ -2059,12 +2059,24 @@ public:
         // decoding instead of queueing full decodes on the global pool.
         const quint64 gen = ++m_previewGen;
         QString p = path;
+        if (m_hoverCache.contains(p)) {
+            m_basePixmap = m_hoverCache[p];
+            QPixmap pm = m_basePixmap.scaled(fitSize(m_basePixmap.size(), cap),
+                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            m_image->setPixmap(pm);
+            setFixedSize(pm.size());
+            placeAt(cursor);
+            updateInfo();
+            return;
+        }
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap] {
             QImage img = watcher->result();
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
+            if (m_hoverCache.size() > 24) m_hoverCache.clear();
+            m_hoverCache[p] = m_basePixmap;
             QPixmap pm = m_basePixmap.scaled(fitSize(img.size(), cap),
                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
@@ -2250,6 +2262,7 @@ private:
     QLabel *m_info = nullptr;
     QVector<float> m_clipEmb;
     QVector<QVector<float>> m_faceEmbs;
+    QHash<QString, QPixmap> m_hoverCache;
     MpvWidget *m_mpv = nullptr;
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
@@ -3758,7 +3771,7 @@ public:
         });
         m_pulseTimer.start();
         m_hoverTimer.setSingleShot(true);
-        m_hoverTimer.setInterval(350);
+        m_hoverTimer.setInterval(120); // snappier hover
         connect(&m_hoverTimer, &QTimer::timeout, this, [this] { showHover(); });
         m_watcher = new QFileSystemWatcher(this);
         connect(m_watcher, &QFileSystemWatcher::directoryChanged, this,
