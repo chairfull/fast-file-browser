@@ -1002,7 +1002,7 @@ static QImage decodeImage(const QString &path, int maxDim) {
     proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
                           "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
     HelperGuard guard(proc);
-    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
+    if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
     return QImage::fromData(proc.readAllStandardOutput());
 }
 static int thumbSizeSetting();
@@ -1021,7 +1021,7 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
                             QString::number(page), "-r", QString::number(dpi),
                             "-singlefile", path, prefix});
     HelperGuard guard(proc);
-    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
+    if (!proc.waitForFinished(4000)) { proc.kill(); return {}; }
     return QImage(prefix + ".png");
 }
 static QStringList archiveListing(const QString &path) {
@@ -1031,7 +1031,7 @@ static QStringList archiveListing(const QString &path) {
     if (out.isEmpty())
         out = runCapture("python3", {"-c",
             "import zipfile,sys;print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
-            path}, 8000);
+            path}, 2000);
     return QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts);
 }
 static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)) {
@@ -1090,7 +1090,7 @@ static QImage makeVideoPoster(const QString &path) {
     // One poster frame only — no storyboard, no sampling database.
     double dur = 0;
     QByteArray probe = runCapture("ffprobe", {"-v","quiet","-show_entries","format=duration",
-                                              "-of","csv=p=0", path}, 8000);
+                                              "-of","csv=p=0", path}, 3000);
     dur = probe.trimmed().toDouble();
     double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
     int ts = thumbSizeSetting(); // fit poster in ts x ts, tall videos included
@@ -1098,7 +1098,7 @@ static QImage makeVideoPoster(const QString &path) {
                             ":force_original_aspect_ratio=decrease").arg(ts);
     for (double t : {at, 1.0, 0.0}) {
         QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-threads","1","-ss",QString::number(t,'f',2),
-            "-i",path,"-frames:v","1","-vf",scale,"-f","image2pipe","-vcodec","mjpeg","-"});
+            "-i",path,"-frames:v","1","-vf",scale,"-f","image2pipe","-vcodec","mjpeg","-"}, 4000);
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;
     }
@@ -1126,7 +1126,7 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
                           "-filter_complex", filter, "-frames:v", "1",
                           "-f", "image2pipe", "-vcodec", "png", "-"});
     HelperGuard guard(proc);
-    if (!proc.waitForFinished(8000)) { proc.kill(); return {}; }
+    if (!proc.waitForFinished(4000)) { proc.kill(); return {}; }
     QImage img = QImage::fromData(proc.readAllStandardOutput());
     if (img.isNull()) return {};
     QImage out(size, QImage::Format_RGB32);
@@ -1134,6 +1134,16 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     QPainter p(&out);
     p.drawImage(0, 0, img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
     return out;
+}
+static bool textPreviewDark() {
+    QSettings st("photon", "photon");
+    QString mode = st.value("textPreviewTheme", "Auto").toString();
+    if (mode == "Dark") return true;
+    if (mode == "Light") return false;
+    QString theme = st.value("theme", "System").toString();
+    if (theme == "Dark") return true;
+    if (theme == "Light") return false;
+    return qApp->palette().color(QPalette::Window).lightness() < 128;
 }
 static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     QFile f(path);
@@ -1155,13 +1165,14 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
         size.setWidth(qBound(220, longest + 16, size.width()));
         size.setHeight(qBound(40, shown * 16 + 10, size.height()));
     }
+    bool dark = textPreviewDark();
     QImage img(size, QImage::Format_RGB32);
-    img.fill(QColor(24, 24, 28));
+    img.fill(dark ? QColor(24, 24, 28) : QColor(250, 250, 247));
     QPainter p(&img);
     QFont font("monospace");
     font.setPixelSize(size.width() > 200 ? 13 : 7);
     p.setFont(font);
-    p.setPen(QColor(210, 215, 220));
+    p.setPen(dark ? QColor(210, 215, 220) : QColor(35, 38, 42));
     int lineH = size.width() > 200 ? 16 : 9;
     int y = lineH;
     QFontMetrics fm(font);
@@ -1183,7 +1194,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
         };
         if (trimmed.startsWith('#') && !trimmed.startsWith("#include")) {
             bool heading = path.endsWith(".md", Qt::CaseInsensitive);
-            draw(line, heading ? QColor(130, 200, 255) : QColor(120, 130, 120));
+            draw(line, heading ? (dark ? QColor(130, 200, 255) : QColor(20, 90, 180)) : QColor(120, 130, 120));
         } else if (trimmed.startsWith("//") || trimmed.startsWith("/*") ||
                    trimmed.startsWith("*") || trimmed.startsWith("<!--")) {
             draw(line, QColor(120, 130, 120));
@@ -1194,21 +1205,22 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
                 if (c == '"' || c == '\'' || c == '`') {
                     int j = line.indexOf(c, i + 1);
                     if (j < 0) j = line.size() - 1;
-                    draw(line.mid(i, j - i + 1), QColor(240, 200, 120));
+                    draw(line.mid(i, j - i + 1), dark ? QColor(240, 200, 120) : QColor(160, 100, 10));
                     i = j + 1;
                 } else if (c.isDigit()) {
                     int j = i;
                     while (j < line.size() && (line[j].isDigit() || line[j] == '.')) ++j;
-                    draw(line.mid(i, j - i), QColor(255, 160, 120));
+                    draw(line.mid(i, j - i), dark ? QColor(255, 160, 120) : QColor(190, 80, 20));
                     i = j;
                 } else if (c.isLetter() || c == '_' || c == '$') {
                     int j = i;
                     while (j < line.size() && (line[j].isLetterOrNumber() || line[j] == '_' || line[j] == '$')) ++j;
                     QString word = line.mid(i, j - i);
-                    QColor col = keywords.contains(word) ? QColor(200, 140, 255)
+                    QColor col = keywords.contains(word)
+                                     ? (dark ? QColor(200, 140, 255) : QColor(120, 40, 180))
                                  : (j < line.size() && line[j] == '(')
-                                       ? QColor(130, 200, 255)
-                                       : QColor(210, 215, 220);
+                                       ? (dark ? QColor(130, 200, 255) : QColor(20, 90, 180))
+                                       : (dark ? QColor(210, 215, 220) : QColor(35, 38, 42));
                     draw(word, col);
                     i = j;
                 } else {
@@ -7735,6 +7747,11 @@ private:
             quality->setRange(10, 100);
             quality->setValue(st.value("thumbQuality", 75).toInt());
             form->addRow("Quality:", quality);
+            auto *textTheme = new QComboBox(&dlg);
+            textTheme->addItems({"Auto (follow app theme)", "Dark", "Light"});
+            QString tt = st.value("textPreviewTheme", "Auto").toString();
+            textTheme->setCurrentIndex(tt == "Dark" ? 1 : tt == "Light" ? 2 : 0);
+            form->addRow("Text preview theme:", textTheme);
             auto *smooth = new QCheckBox("Bilinear filtering", &dlg);
             smooth->setChecked(st.value("thumbSmooth", true).toBool());
             form->addRow(smooth);
@@ -7748,6 +7765,9 @@ private:
                 st.setValue("thumbFormat", fmt->currentText());
                 st.setValue("thumbQuality", quality->value());
                 st.setValue("thumbSmooth", smooth->isChecked());
+                st.setValue("textPreviewTheme",
+                            textTheme->currentIndex() == 1 ? "Dark"
+                            : textTheme->currentIndex() == 2 ? "Light" : "Auto");
                 g_thumbSmooth = smooth->isChecked(); // filtering applies now
                 forEachView([](FileView *fv) { fv->update(); });
                 statusBar()->showMessage("Preview settings saved — regenerate previews to apply size/format");
