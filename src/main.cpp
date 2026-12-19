@@ -3593,6 +3593,21 @@ public:
                         return p;
                     }();
                     pw->setFuture(QtConcurrent::run(packPool, [pdir] {
+                        // Idle compaction: big pack, once per dir per session.
+                        static QSet<QString> compacted;
+                        static QMutex cm;
+                        QString packPath = pdir + "/" + kPackName;
+                        qint64 sz = QFileInfo(packPath).size();
+                        bool doCompact = false;
+                        {
+                            QMutexLocker l(&cm);
+                            if (sz > 32 * 1024 * 1024 &&
+                                !compacted.contains(pdir)) {
+                                compacted.insert(pdir);
+                                doCompact = true;
+                            }
+                        }
+                        if (doCompact) compactPackFile(packPath);
                         PreviewPack pk;
                         pk.load(pdir);
                         return pk;
