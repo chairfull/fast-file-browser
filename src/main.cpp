@@ -1235,10 +1235,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
                 QFileInfo fi(fp);
                 img = subPack.readThumb(name, fi.lastModified().toSecsSinceEpoch(), fi.size());
-                if (img.isNull()) {
-                    int cellDim = qMax(size.width(), size.height()) / cells;
-                    img = decodeImage(fp, qMax(168, cellDim));
-                }
+                // Pack-only: no pack thumb = no montage cell. Never decode
+                // folder contents for an icon (lag/heat).
             } else {
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
                 QFileInfo fi(fp);
@@ -3397,7 +3395,11 @@ public:
         m_scrollDebounce.setInterval(90);
         connect(&m_scrollDebounce, &QTimer::timeout, this, [this] {
             ++m_generation; // queued jobs for the old viewport become stale
-            for (auto &e : m_entries) if (e.thumb.isNull()) e.thumbRequested = false;
+            m_countPool.clear(); // queued counts for old viewport: drop
+            for (auto &e : m_entries) {
+                if (e.thumb.isNull()) e.thumbRequested = false;
+                if (e.dirCount < 0) e.countRequested = false;
+            }
             requestVisibleThumbs();
         });
         m_pool.setMaxThreadCount(2);
@@ -3631,6 +3633,7 @@ public:
                 m_dir = path;
                 m_preview->closePreview();
                 ++m_generation;
+                m_countPool.clear(); // previous folder's queued counts
                 m_entries = std::move(fresh);
                 m_baseEntries = m_entries;
                 m_filterQuery.clear();
@@ -5078,10 +5081,24 @@ protected:
                 e.countRequested = true;
                 QString path = e.path;
                 m_countPool.start([this, gen, path] {
+                    // Cancellable + bounded: a recursive count is a
+                    // nice-to-have label, never a reason to hog CPU/IO
+                    // after the user scrolled/navigated away. Stale
+                    // walks abort within 512 entries; queued stale
+                    // walks are cleared on scroll/load (see below).
+                    if (gen != m_generation) return;
                     qint64 count = 0;
-                    QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot,
+                    qint64 visited = 0;
+                    QDirIterator it(path, QDir::Files | QDir::Dirs |
+                                              QDir::NoDotAndDotDot,
                                     QDirIterator::Subdirectories);
-                    while (it.hasNext() && count < 100000) { it.next(); ++count; }
+                    while (it.hasNext() && count < 100000 && visited < 250000) {
+                        it.next();
+                        ++visited;
+                        if ((visited & 511) == 0 && gen != m_generation) return;
+                        if (it.fileInfo().isFile()) ++count;
+                    }
+                    if (visited >= 250000 && count < 100000) count = 100000;
                     QMetaObject::invokeMethod(this, [this, gen, path, count] {
                         if (gen != m_generation) return;
                         for (int j = 0; j < m_entries.size(); ++j)
@@ -7221,7 +7238,8 @@ public:
         saveSession();
         QMainWindow::closeEvent(ev);
         // Pools may be wedged in decodes; exit now, helpers already killed.
-        QTimer::singleShot(300, qApp, [] { std::_Exit(0); });
+        killAllHelpers();
+        std::_Exit(0);
     }
     FileView *view() {
         auto *v = static_cast<FileView *>(m_activeTabs->currentWidget());
