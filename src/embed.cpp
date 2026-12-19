@@ -530,6 +530,9 @@ QVector<Face> faces(const QImage &img) {
     }
     OrtSession *rec = session(g_sface, "sface.onnx");
     for (const RawFace &f : kept) {
+        // Small/low-confidence faces give noisy identity vectors:
+        // skip them for recognition (they poison clusters).
+        if (f.box.width() < 40 || f.score < 0.75f) continue;
         Face face;
         face.score = f.score;
         face.box = QRectF(f.box.x() / rgb.width(), f.box.y() / rgb.height(),
