@@ -116,6 +116,7 @@ static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
+static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
 bool g_colorPopupOpen = false;
 std::atomic<long long> g_indexMsTotal{0};
 std::atomic<long long> g_indexCount{0};
@@ -1088,9 +1089,12 @@ static QImage makeVideoPoster(const QString &path) {
                                               "-of","csv=p=0", path}, 8000);
     dur = probe.trimmed().toDouble();
     double at = dur > 20 ? qMin(dur * 0.10, 60.0) : (dur > 2 ? dur * 0.25 : 0.5);
+    int ts = thumbSizeSetting(); // fit poster in ts x ts, tall videos included
+    QString scale = QString("scale=w=min(%1\\,iw):h=min(%1\\,ih)"
+                            ":force_original_aspect_ratio=decrease").arg(ts);
     for (double t : {at, 1.0, 0.0}) {
         QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-threads","1","-ss",QString::number(t,'f',2),
-            "-i",path,"-frames:v","1","-vf","scale=168:-2","-f","image2pipe","-vcodec","mjpeg","-"});
+            "-i",path,"-frames:v","1","-vf",scale,"-f","image2pipe","-vcodec","mjpeg","-"});
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;
     }
@@ -4737,7 +4741,7 @@ protected:
 
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, g_thumbSmooth);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         p.fillRect(rect(), palette().base());
         int first = 0, last = 0;
@@ -5162,7 +5166,7 @@ protected:
                         : kind == Kind::Video ? makeVideoPoster(path)
                         : kind == Kind::Text ? makeTextThumb(path)
                         : kind == Kind::Audio ? makeAudioThumb(path)
-                        : kind == Kind::Pdf ? makePdfThumb(path)
+                        : kind == Kind::Pdf ? makePdfThumb(path, thumbSizeSetting())
                         : kind == Kind::Archive ? makeArchiveThumb(path)
                         : makeFolderThumb(path, 2, QSize(150, 118),
                                           &m_generation, gen);
@@ -7057,6 +7061,7 @@ public:
         setVariants(settings.value("clipVariant", "s2").toString(),
                     settings.value("dinoVariant", "b").toString());
         g_previewInfo = settings.value("previewInfo", false).toBool();
+        g_thumbSmooth = settings.value("thumbSmooth", true).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
         m_showSize = settings.value("showSize", true).toBool();
@@ -7714,7 +7719,9 @@ private:
                 st.setValue("thumbFormat", fmt->currentText());
                 st.setValue("thumbQuality", quality->value());
                 st.setValue("thumbSmooth", smooth->isChecked());
-                statusBar()->showMessage("Preview settings saved — regenerate previews to apply");
+                g_thumbSmooth = smooth->isChecked(); // filtering applies now
+                forEachView([](FileView *fv) { fv->update(); });
+                statusBar()->showMessage("Preview settings saved — regenerate previews to apply size/format");
             }
         });
         edit->addAction("Indexing Properties…", this, [this] {

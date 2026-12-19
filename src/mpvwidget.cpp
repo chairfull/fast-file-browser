@@ -9,7 +9,8 @@
 #include <cstdio>
 
 MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
-    setAttribute(Qt::WA_OpaquePaintEvent);
+    // Not opaque: paint leaves the letterbox area unpainted so the focus
+    // backdrop (or grid, in hover) shows there instead of black bars.
     m_mpv = mpv_create();
     if (!m_mpv) return;
     mpv_set_option_string(m_mpv, "vo", "libmpv");
@@ -27,7 +28,6 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     mpv_set_option_string(m_mpv, "loop-file", "inf");
     mpv_set_option_string(m_mpv, "keep-open", "yes");
     mpv_set_option_string(m_mpv, "osd-level", "0");
-    mpv_set_option_string(m_mpv, "panscan", "1.0"); // cover-fill, no bars
     mpv_set_option_string(m_mpv, "input-default-bindings", "no");
     mpv_set_option_string(m_mpv, "config", "no");
     if (mpv_initialize(m_mpv) < 0) { mpv_destroy(m_mpv); m_mpv = nullptr; return; }
@@ -98,10 +98,28 @@ void MpvWidget::paintEvent(QPaintEvent *) {
     // Frame is rendered at widget size; when rotated 90/270 the widget was
     // resized swapped, so draw into the swapped rect.
     QSize ds = (m_rot % 2) ? QSize(height(), width()) : size();
-    // Cover-fill: no black bars (crop overflow instead).
-    QSize cover = img.size().scaled(ds, Qt::KeepAspectRatioByExpanding);
-    p.drawImage(QRect(-cover.width() / 2, -cover.height() / 2,
-                      cover.width(), cover.height()), img);
+    // mpv bakes letterbox bars into the frame when widget and video aspects
+    // differ. Crop just the bars out of the source and fit the real picture
+    // inside the widget: no black bars, and no panscan crop of the picture
+    // itself (a 9:16 video in a 16:9 window would lose ~68% of its height).
+    QRectF src(0, 0, img.width(), img.height());
+    QSizeF dest = ds;
+    if (m_vw > 0 && m_vh > 0) {
+        double va = double(m_vw) / m_vh;
+        if (double(img.width()) / img.height() > va) {
+            double w = img.height() * va;
+            src = QRectF((img.width() - w) / 2, 0, w, img.height());
+        } else {
+            double h = img.width() / va;
+            src = QRectF(0, (img.height() - h) / 2, img.width(), h);
+        }
+        if (double(ds.width()) / ds.height() > va)
+            dest = QSizeF(ds.height() * va, ds.height());
+        else
+            dest = QSizeF(ds.width(), ds.width() / va);
+    }
+    p.drawImage(QRectF(-dest.width() / 2, -dest.height() / 2,
+                       dest.width(), dest.height()), img, src);
 }
 
 void MpvWidget::handleEvents() {
