@@ -1265,7 +1265,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
 }
 static QByteArray toJpeg(const QImage &img) {
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
-    // WebP ~30% smaller than JPEG at same quality, alpha included.
+    if (img.hasAlphaChannel()) { img.save(&buf, "PNG"); return b; }
+    // WebP ~30% smaller than JPEG at same quality.
     if (!img.save(&buf, "WEBP", 75)) {
         b.clear(); buf.seek(0);
         if (img.hasAlphaChannel()) img.save(&buf, "PNG");
@@ -1531,6 +1532,8 @@ public:
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(0);
         m_image = new QLabel(this);
+        m_image->setAutoFillBackground(false);
+        setAutoFillBackground(false);
         m_image->setAlignment(Qt::AlignCenter);
         m_image->setStyleSheet("background: transparent;");
         m_bar = new ProgressBar(this);
