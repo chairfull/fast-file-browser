@@ -8414,24 +8414,43 @@ private:
             QDialog dlg(this);
             dlg.setWindowTitle("👤 Faces");
             auto *lay = new QVBoxLayout(&dlg);
-            auto *list = new QTableWidget(int(clusters.size()), 3, &dlg);
-            list->setHorizontalHeaderLabels({"Person", "Photos", "Best match"});
+            auto *list = new QTableWidget(int(clusters.size()), 4, &dlg);
+            list->setHorizontalHeaderLabels({"Preview", "Person", "Photos", "Best match"});
+            list->setIconSize(QSize(64, 64));
+            list->verticalHeader()->setDefaultSectionSize(68);
             list->setSortingEnabled(true);
             list->setSelectionBehavior(QAbstractItemView::SelectRows);
             for (int r = 0; r < clusters.size(); ++r) {
                 const auto &c = clusters[r];
                 float best = 0; for (float sc : c.scores) best = qMax(best, sc);
+                // Representative: highest-likelihood photo. Regenerated
+                // from the cluster each open, so moves/deletes just fall
+                // back to the next-best photo; identity is the embedding.
+                int rep = 0;
+                for (int k = 1; k < c.scores.size(); ++k)
+                    if (c.scores[k] > c.scores[rep]) rep = k;
+                QPixmap pix = c.photos[rep].thumb;
+                if (pix.isNull()) {
+                    QImage img = decodeImage(c.photos[rep].path, 128);
+                    if (!img.isNull()) pix = QPixmap::fromImage(img);
+                }
+                auto *pv = new QTableWidgetItem;
+                if (!pix.isNull())
+                    pv->setIcon(QIcon(pix.scaled(64, 64, Qt::KeepAspectRatio,
+                                                 Qt::SmoothTransformation)));
+                pv->setData(Qt::UserRole, r);
+                list->setItem(r, 0, pv);
                 auto *n = new QTableWidgetItem(c.name);
                 n->setData(Qt::UserRole, r);
-                list->setItem(r, 0, n);
+                list->setItem(r, 1, n);
                 auto *cnt = new QTableWidgetItem;
                 cnt->setData(Qt::DisplayRole, int(c.photos.size()));
-                list->setItem(r, 1, cnt);
+                list->setItem(r, 2, cnt);
                 auto *bm = new QTableWidgetItem;
                 bm->setData(Qt::DisplayRole, int(best * 100));
-                list->setItem(r, 2, bm);
+                list->setItem(r, 3, bm);
             }
-            list->sortByColumn(1, Qt::DescendingOrder);
+            list->sortByColumn(2, Qt::DescendingOrder);
             if (clusters.isEmpty()) {
                 int withFaces = 0, total = 0;
                 for (const Entry &e : view()->entriesSnapshot()) {
@@ -8471,7 +8490,7 @@ private:
                 if (!found) people.push_back({name.trimmed(), clusters[i].emb});
                 saveFaceRegistry(people); g_faceRegistryDirty = true;
                 clusters[i].name = name.trimmed();
-                if (list->item(row,0)) list->item(row,0)->setText(clusters[i].name);
+                if (list->item(row,1)) list->item(row,1)->setText(clusters[i].name);
             });
             connect(show, &QPushButton::clicked, &dlg, [&] {
                 int row = list->currentRow();
