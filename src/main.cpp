@@ -2749,8 +2749,10 @@ public:
         QVector<Scored> hits;
         QStringList tokens, tagTokens;
         QString semQuery;
+        bool indexedOnly = false;
         for (const QString &t : m_filterQuery.toLower().split(' ', Qt::SkipEmptyParts)) {
-            if (t.startsWith("tag:")) tagTokens.push_back(t.mid(4));
+            if (t == "indexed:" || t == "indexed:yes") indexedOnly = true;
+            else if (t.startsWith("tag:")) tagTokens.push_back(t.mid(4));
             else if (t.startsWith("sem:"))
                 semQuery = QString(t.mid(4)).replace('_', ' ');
             else tokens.push_back(t);
@@ -2762,6 +2764,8 @@ public:
             semQuery = m_filterQuery.trimmed(); // plain words search meaning too
         if (!semQuery.isEmpty()) semEmb = Embed::textEnsemble(semQuery);
         for (Entry e : m_baseEntries) {
+            if (indexedOnly && e.dinoEmb.isEmpty() && e.clipEmb.isEmpty())
+                continue;
             float score = 1.0f;
             if (!tokens.isEmpty()) {
                 int sc = filterScore(QFileInfo(e.path).fileName(), e.name, e.isDir, e.kind, e.size, tokens);
