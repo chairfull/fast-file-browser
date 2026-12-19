@@ -8418,7 +8418,7 @@ private:
             list->setHorizontalHeaderLabels({"Preview", "Person", "Photos", "Best match"});
             list->setIconSize(QSize(64, 64));
             list->verticalHeader()->setDefaultSectionSize(68);
-            list->setSortingEnabled(true);
+            list->setSortingEnabled(false); // enable after fill or rows scramble
             list->setSelectionBehavior(QAbstractItemView::SelectRows);
             for (int r = 0; r < clusters.size(); ++r) {
                 const auto &c = clusters[r];
@@ -8429,11 +8429,7 @@ private:
                 int rep = 0;
                 for (int k = 1; k < c.scores.size(); ++k)
                     if (c.scores[k] > c.scores[rep]) rep = k;
-                QPixmap pix = c.photos[rep].thumb;
-                if (pix.isNull()) {
-                    QImage img = decodeImage(c.photos[rep].path, 128);
-                    if (!img.isNull()) pix = QPixmap::fromImage(img);
-                }
+                QPixmap pix = c.photos[rep].thumb; // cached preview only, no sync decode
                 auto *pv = new QTableWidgetItem;
                 if (!pix.isNull())
                     pv->setIcon(QIcon(pix.scaled(64, 64, Qt::KeepAspectRatio,
@@ -8450,7 +8446,27 @@ private:
                 bm->setData(Qt::DisplayRole, int(best * 100));
                 list->setItem(r, 3, bm);
             }
+            list->setSortingEnabled(true);
             list->sortByColumn(2, Qt::DescendingOrder);
+            // Async-fill missing previews from pack thumbs.
+            for (int r = 0; r < clusters.size(); ++r) {
+                if (!list->item(r,0) || !list->item(r,0)->icon().isNull()) continue;
+                int ci = list->item(r,0)->data(Qt::UserRole).toInt();
+                const auto &c = clusters[ci];
+                int rep = 0;
+                for (int k = 1; k < c.scores.size(); ++k)
+                    if (c.scores[k] > c.scores[rep]) rep = k;
+                QString path = c.photos[rep].path;
+                (void)QtConcurrent::run([list, r, path] {
+                    QImage img = decodeImage(path, 128);
+                    if (img.isNull()) return;
+                    QMetaObject::invokeMethod(list, [list, r, img] {
+                        if (list->item(r,0))
+                            list->item(r,0)->setIcon(QIcon(QPixmap::fromImage(img)
+                                .scaled(64,64,Qt::KeepAspectRatio,Qt::SmoothTransformation)));
+                    }, Qt::QueuedConnection);
+                });
+            }
             if (clusters.isEmpty()) {
                 int withFaces = 0, total = 0;
                 for (const Entry &e : view()->entriesSnapshot()) {
