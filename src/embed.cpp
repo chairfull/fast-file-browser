@@ -111,6 +111,9 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (!loadOrt() || !QFile::exists(modelPath(file))) return nullptr;
     OrtSessionOptions *opts = nullptr;
     ignoreStatus(g_api->CreateSessionOptions(&opts));
+    // Silence ORT graph warnings (old SFace exporter initializers etc).
+    if (g_api->SetSessionLogSeverityLevel)
+        ignoreStatus(g_api->SetSessionLogSeverityLevel(opts, 3)); // ERROR
     int threads = QSettings("photon", "photon").value("indexThreads", 3).toInt();
     ignoreStatus(g_api->SetIntraOpNumThreads(opts, threads)); // 0 = all cores
     ignoreStatus(g_api->SetInterOpNumThreads(opts, 1));
