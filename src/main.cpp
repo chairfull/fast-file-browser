@@ -55,6 +55,8 @@
 #include <QSocketNotifier>
 #include <QSplitter>
 #include <QListWidget>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <QStorageInfo>
 #include <QStandardPaths>
 #include <QXmlStreamReader>
@@ -6596,6 +6598,8 @@ public:
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
     QVector<Entry> entriesSnapshot() const { return m_baseEntries; }
+    void setPersonEmb(const QVector<float> &e) { m_personEmb = e; }
+    QVector<float> personEmb() const { return m_personEmb; }
     void forceRescan() { m_embLoadedDir.clear(); m_embScanComplete = false; m_embIndexing = false; queueEmbeddings(); }
     // Stage 2 (idle/deep): sample video frames every ~5s for faces.
     // Stage 1 is the poster frame during normal indexing.
@@ -6816,6 +6820,7 @@ private:
     int m_embDone = 0, m_embTotal = 0;
     bool m_embIndexing = false;
     bool m_menuOpen = false;
+    QVector<float> m_personEmb;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
     std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<int> m_embPending{0};  // queued+running embedding jobs (this view)
@@ -7862,8 +7867,28 @@ public:
         connect(tw->tabBar(), &QWidget::customContextMenuRequested, this, [this, tw](const QPoint &pos) {
             int idx = tw->tabBar()->tabAt(pos);
             if (idx < 0) return;
-            auto *v = static_cast<FileView *>(tw->widget(idx));
+            auto *v = qobject_cast<FileView *>(tw->widget(idx));
             QMenu menu(this);
+            if (v && !v->personEmb().isEmpty()) {
+                menu.addAction("👤 Rename Person…", this, [this, tw, idx, v] {
+                    QString cur = tw->tabText(idx);
+                    if (cur.startsWith("👤 ")) cur = cur.mid(3);
+                    bool ok = false;
+                    QString name = QInputDialog::getText(this, "Rename person",
+                        "Name:", QLineEdit::Normal, cur, &ok);
+                    if (!ok || name.trimmed().isEmpty()) return;
+                    auto people = loadFaceRegistry();
+                    bool found = false;
+                    for (auto &p : people)
+                        if (Embed::cosine(v->personEmb(), p.emb) > 0.36f) {
+                            p.name = name.trimmed(); found = true; break;
+                        }
+                    if (!found) people.push_back({name.trimmed(), v->personEmb()});
+                    saveFaceRegistry(people); g_faceRegistryDirty = true;
+                    tw->setTabText(idx, "👤 " + name.trimmed());
+                });
+                menu.addSeparator();
+            }
             menu.addSection("Sort by");
             auto *group = new QActionGroup(&menu);
             const QVector<QPair<QString, FileView::SortMode>> modes = {
@@ -8115,9 +8140,10 @@ public:
         v->setFocus();
         return v;
     }
-    void addVirtualTab(const QVector<Entry> &entries, const QString &label) {
+    FileView *addVirtualTab(const QVector<Entry> &entries, const QString &label) {
         FileView *v = addTab(QString());
         v->setVirtualEntries(entries, label);
+        return v;
     }
 private:
     void applyTheme(const QString &name) {
@@ -8368,32 +8394,53 @@ private:
         });
         edit->addAction("👤 Faces in Folder…", this, [this] {
             if (!view()) return;
-            struct Cluster { QVector<float> emb; QVector<Entry> photos; QString name; };
+            struct Cluster { QVector<float> emb; QVector<Entry> photos; QVector<float> scores; QString name; };
             QVector<Cluster> clusters;
             for (const Entry &e : view()->entriesSnapshot())
                 for (const auto &f : e.faceEmbs) {
                     bool placed = false;
-                    for (auto &c : clusters)
-                        if (Embed::cosine(f, c.emb) > 0.36f) {
-                            bool dup=false; for (auto &p:c.photos) if(p.path==e.path) dup=true; if(!dup) c.photos.push_back(e);
+                    for (auto &c : clusters) {
+                        float cos = Embed::cosine(f, c.emb);
+                        if (cos > 0.36f) {
+                            bool dup=false;
+                            for (int pi=0;pi<c.photos.size();++pi)
+                                if(c.photos[pi].path==e.path){dup=true;c.scores[pi]=qMax(c.scores[pi],cos);}
+                            if(!dup){c.photos.push_back(e);c.scores.push_back(cos);}
                             placed = true; break;
                         }
-                    if (!placed) clusters.push_back({f, {e}, faceNameFor(f, true)});
+                    }
+                    if (!placed) clusters.push_back({f, {e}, {1.0f}, faceNameFor(f, true)});
                 }
             QDialog dlg(this);
             dlg.setWindowTitle("👤 Faces");
             auto *lay = new QVBoxLayout(&dlg);
-            auto *list = new QListWidget(&dlg);
-            for (const auto &c : clusters)
-                list->addItem(QString("%1 — %2 photo(s)").arg(c.name).arg(c.photos.size()));
+            auto *list = new QTableWidget(int(clusters.size()), 3, &dlg);
+            list->setHorizontalHeaderLabels({"Person", "Photos", "Best match"});
+            list->setSortingEnabled(true);
+            list->setSelectionBehavior(QAbstractItemView::SelectRows);
+            for (int r = 0; r < clusters.size(); ++r) {
+                const auto &c = clusters[r];
+                float best = 0; for (float sc : c.scores) best = qMax(best, sc);
+                auto *n = new QTableWidgetItem(c.name);
+                n->setData(Qt::UserRole, r);
+                list->setItem(r, 0, n);
+                auto *cnt = new QTableWidgetItem;
+                cnt->setData(Qt::DisplayRole, int(c.photos.size()));
+                list->setItem(r, 1, cnt);
+                auto *bm = new QTableWidgetItem;
+                bm->setData(Qt::DisplayRole, int(best * 100));
+                list->setItem(r, 2, bm);
+            }
+            list->sortByColumn(1, Qt::DescendingOrder);
             if (clusters.isEmpty()) {
                 int withFaces = 0, total = 0;
                 for (const Entry &e : view()->entriesSnapshot()) {
                     ++total; if (!e.faceEmbs.isEmpty()) ++withFaces;
                 }
-                list->addItem(QString("No faces found. Entries %1, with face data %2, face models %3")
+                list->setRowCount(1);
+                list->setItem(0, 0, new QTableWidgetItem(QString("No faces found. Entries %1, with face data %2, face models %3")
                     .arg(total).arg(withFaces)
-                    .arg(Embed::faceModelsAvailable() ? "present" : "MISSING — Edit → Debug → Download Embedding Models"));
+                    .arg(Embed::faceModelsAvailable() ? "present" : "MISSING — Edit → Debug → Download Embedding Models")));
             }
             lay->addWidget(list);
             auto *row = new QHBoxLayout;
@@ -8408,7 +8455,8 @@ private:
             });
             lay->addLayout(row);
             connect(rename, &QPushButton::clicked, &dlg, [&] {
-                int i = list->currentRow();
+                int row = list->currentRow();
+                int i = row >= 0 && list->item(row,0) ? list->item(row,0)->data(Qt::UserRole).toInt() : -1;
                 if (i < 0 || i >= clusters.size()) return;
                 bool ok = false;
                 QString name = QInputDialog::getText(&dlg, "Rename person",
@@ -8423,13 +8471,25 @@ private:
                 if (!found) people.push_back({name.trimmed(), clusters[i].emb});
                 saveFaceRegistry(people); g_faceRegistryDirty = true;
                 clusters[i].name = name.trimmed();
-                list->item(i)->setText(QString("%1 — %2 photo(s)")
-                    .arg(clusters[i].name).arg(clusters[i].photos.size()));
+                if (list->item(row,0)) list->item(row,0)->setText(clusters[i].name);
             });
             connect(show, &QPushButton::clicked, &dlg, [&] {
-                int i = list->currentRow();
+                int row = list->currentRow();
+                int i = row >= 0 && list->item(row,0) ? list->item(row,0)->data(Qt::UserRole).toInt() : -1;
                 if (i < 0 || i >= clusters.size()) return;
-                addVirtualTab(clusters[i].photos, "👤 " + clusters[i].name);
+                QVector<int> order;
+                for (int k = 0; k < clusters[i].photos.size(); ++k) order.push_back(k);
+                std::sort(order.begin(), order.end(), [&](int a, int b){
+                    return clusters[i].scores[a] > clusters[i].scores[b]; });
+                QVector<Entry> photos;
+                for (int k : order) {
+                    Entry e = clusters[i].photos[k];
+                    e.name = QString("%1 (%2%)").arg(e.name)
+                        .arg(int(clusters[i].scores[k] * 100));
+                    photos.push_back(e);
+                }
+                FileView *v = addVirtualTab(photos, "👤 " + clusters[i].name);
+                if (v) v->setPersonEmb(clusters[i].emb);
                 dlg.accept();
             });
             dlg.resize(420, 480);
