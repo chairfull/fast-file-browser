@@ -1025,9 +1025,9 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     return QImage(prefix + ".png");
 }
 static QStringList archiveListing(const QString &path) {
-    QByteArray out = runCapture("unzip", {"-Z1", path}, 8000);
+    QByteArray out = runCapture("unzip", {"-Z1", path}, 2000);
     if (out.isEmpty())
-        out = runCapture("tar", {"-tf", path}, 8000);
+        out = runCapture("tar", {"-tf", path}, 2000);
     if (out.isEmpty())
         out = runCapture("python3", {"-c",
             "import zipfile,sys;print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
@@ -1036,8 +1036,12 @@ static QStringList archiveListing(const QString &path) {
 }
 static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)) {
     // Krita .kra (and cbz/epub) are zips with a built-in preview image.
+    QString lower = path.toLower();
+    bool zipLike = lower.endsWith(".kra") || lower.endsWith(".cbz") ||
+                   lower.endsWith(".epub") || lower.endsWith(".zip");
     for (const char *member : {"preview.png", "mergedimage.png", "cover.jpg", "cover.png"}) {
-        QByteArray data = runCapture("unzip", {"-p", path, member}, 8000);
+        if (!zipLike) break;
+        QByteArray data = runCapture("unzip", {"-p", path, member}, 1500);
         QImage img = QImage::fromData(data);
         if (!img.isNull())
             return img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
