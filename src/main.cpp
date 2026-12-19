@@ -124,6 +124,11 @@ bool g_blurAdult = false;
 static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
 bool g_colorPopupOpen = false;
 std::atomic<long long> g_indexMsTotal{0};
+// Wall-clock indexing rate (job timers miss queue/GUI/pause contention
+// and get diluted by cache hits, making ETA wildly optimistic).
+static double g_wallMsPerFile = 0;
+static qint64 g_wallLastMs = 0;
+static int g_wallLastDone = -1;
 std::atomic<long long> g_indexCount{0};
 // Helper subprocesses (ffmpeg/tesseract/pdftoppm/unzip/...) run as stack
 // QProcesses on worker threads, so findChildren<QProcess*>() on the main
@@ -8090,8 +8095,17 @@ public:
             else if (total == 0) m_embLabel->clear();
             else {
                 QString avg;
-                if (g_indexCount > 0) {
-                    double ms = double(g_indexMsTotal) / double(g_indexCount);
+                {
+                    qint64 now = QDateTime::currentMSecsSinceEpoch();
+                    if (g_wallLastDone >= 0 && done > g_wallLastDone && now > g_wallLastMs) {
+                        double inst = double(now - g_wallLastMs) / (done - g_wallLastDone);
+                        g_wallMsPerFile = g_wallMsPerFile > 0
+                            ? 0.8 * g_wallMsPerFile + 0.2 * inst : inst;
+                    }
+                    if (done != g_wallLastDone) { g_wallLastDone = done; g_wallLastMs = now; }
+                }
+                if (g_wallMsPerFile > 0) {
+                    double ms = g_wallMsPerFile;
                     avg = ms >= 1000 ? QString(" · %1s/file").arg(ms / 1000, 0, 'f', 1)
                                      : QString(" · %1ms/file").arg(int(ms));
                 }
@@ -8207,9 +8221,8 @@ protected:
             if (v->embTotal() > 0 && v->embDone() < v->embTotal()) {
                 int remaining = v->embTotal() - v->embDone();
                 QString eta;
-                if (g_indexCount > 0) {
-                    double secs = remaining * double(g_indexMsTotal) /
-                                  double(g_indexCount) / 1000.0;
+                if (g_wallMsPerFile > 0) {
+                    double secs = remaining * g_wallMsPerFile / 1000.0;
                     eta = secs >= 3600 ? QString(" (~%1h left)").arg(secs / 3600, 0, 'f', 1)
                         : secs >= 60 ? QString(" (~%1m left)").arg(int(secs / 60))
                                      : QString(" (~%1s left)").arg(int(secs));
