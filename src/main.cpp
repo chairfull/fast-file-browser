@@ -144,19 +144,45 @@ static QMutex g_treeMutex;
 static QString g_treeDir;
 static int g_treeDone = 0;
 static bool g_treeActive = false;
+// Stable per-folder settings key (SHA-1 of the clean path). Shared by
+// folder cats/sort and the indexing opt-out below.
+static QString folderSettingsKey(const QString &path) {
+    return QString::fromLatin1(QCryptographicHash::hash(
+        QDir::cleanPath(path).toUtf8(), QCryptographicHash::Sha1).toHex());
+}
 // Per-folder indexing opt-out (tab right-click). Default: index.
+// Stored as indexOptOut/<sha1>=true only when the user opts out. The old
+// indexOptIn/<qHash> key defaulted to false, so folders never indexed
+// unless explicitly enabled; a stored old value is an explicit user
+// choice (true=enable, false=disable after toggling) and is migrated
+// verbatim, while an absent old value means "never chose" -> default on.
 static bool folderIndexingAllowed(const QString &dir) {
-    return QSettings("photon", "photon")
-        .value("indexOptIn/" + QString::number(qHash(dir)), false).toBool();
+    QSettings settings("photon", "photon");
+    const QString key = "indexOptOut/" + folderSettingsKey(dir);
+    if (settings.contains(key)) return !settings.value(key).toBool();
+    const QString oldKey = "indexOptIn/" + QString::number(qHash(dir));
+    if (settings.contains(oldKey)) {
+        const bool allowed = settings.value(oldKey).toBool();
+        settings.setValue(key, !allowed);
+        settings.remove(oldKey);
+        return allowed;
+    }
+    return true;
 }
 static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
-    QSettings("photon", "photon")
-        .setValue("indexOptIn/" + QString::number(qHash(dir)), allowed);
+    QSettings settings("photon", "photon");
+    settings.setValue("indexOptOut/" + folderSettingsKey(dir), !allowed);
+    settings.remove("indexOptIn/" + QString::number(qHash(dir)));
 }
 static QVector<QVector<float>> g_labelEmbs;
 static QVector<float> g_adultNsfw, g_adultSafe;
 static QMutex g_labelMutex;
+static std::atomic<bool> g_labelsStarted{false};
 static void precomputeLabels() {
+    // Lazy: only on first semantic/label/indexing need, never at startup,
+    // and only when the CLIP model that produces label embeddings exists.
+    if (!Embed::modelAvailable(Embed::Model::Clip)) return;
+    if (g_labelsStarted.exchange(true)) return;
     static const char *kLabels[] = {
         "person", "face", "dog", "cat", "animal", "bird", "car", "vehicle",
         "building", "house", "city", "street", "beach", "ocean", "forest",
@@ -164,7 +190,13 @@ static void precomputeLabels() {
         "tree", "snow", "night", "indoor", "room", "screenshot", "text",
         "drawing", "cartoon", "landscape", "portrait", "group of people",
         "water", "fire", "weapon", "boat", "airplane", "train"};
-    (void)QtConcurrent::run([] {
+    static QThreadPool *labelPool = [] {
+        auto *pool = new QThreadPool;
+        pool->setMaxThreadCount(1); // background: never compete with browsing
+        pool->setExpiryTimeout(30000);
+        return pool;
+    }();
+    labelPool->start([] {
         QVector<QVector<float>> embs;
         for (const char *l : kLabels) embs.push_back(Embed::textEnsemble(l));
         QVector<float> nsfw = Embed::textEnsemble("nude person");
@@ -174,6 +206,23 @@ static void precomputeLabels() {
         g_adultNsfw = nsfw;
         g_adultSafe = safe;
     });
+}
+// One-shot lazy model warmup + label precompute. Called when a media
+// folder is opened for indexing, or semantic search/similarity is used;
+// a text-only session never pays session creation or ~126 label runs.
+static std::atomic<bool> g_embedWarmStarted{false};
+static void ensureEmbedWarmup() {
+    if (!Embed::modelAvailable(Embed::Model::Dino) &&
+        !Embed::modelAvailable(Embed::Model::Clip))
+        return;
+    if (!g_embedWarmStarted.exchange(true)) Embed::warmup();
+    precomputeLabels();
+}
+static void resetEmbedWarmup() { // models (re)downloaded / variant switch
+    g_embedWarmStarted = false;
+    g_labelsStarted = false;
+    QMutexLocker l(&g_labelMutex);
+    g_labelEmbs.clear(); g_adultNsfw.clear(); g_adultSafe.clear();
 }
 static float adultScoreEmb(const QVector<float> &emb) {
     if (emb.isEmpty()) return 0;
@@ -186,10 +235,18 @@ static bool adultLabelsReady() {
     return !g_adultNsfw.isEmpty() && !g_adultSafe.isEmpty();
 }
 
-static int g_indexPauseMs = 250; // default cooldown, PC runs hot      // cooldown between indexed files
-static int g_indexDecodeSize = 256; // decode size fed to models
+static std::atomic<int> g_indexPauseMs{250}; // default cooldown, PC runs hot      // cooldown between indexed files
+static std::atomic<int> g_indexDecodeSize{256}; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
-static QString g_dinoVariant = "b";  // s | b // View toggle: background embedding indexing
+static QString g_dinoVariant = "b";  // s | b
+// Variant strings are written from the settings dialog while worker
+// threads read them (pack prefixes, provenance): guard every access.
+static QMutex &variantMutex() { static QMutex m; return m; }
+static QString clipVariant() { QMutexLocker l(&variantMutex()); return g_clipVariant; }
+static QString dinoVariant() { QMutexLocker l(&variantMutex()); return g_dinoVariant; }
+static void setVariants(const QString &clip, const QString &dino) {
+    QMutexLocker l(&variantMutex()); g_clipVariant = clip; g_dinoVariant = dino;
+}
 static bool g_previewInfo = false;  // View/P toggle: properties overlay on preview
 // True only when the model file on disk is the selected variant. Marker
 // absent = pre-marker download, which was always DINO-B + CLIP-S2. Without
@@ -200,7 +257,7 @@ static bool downloadedVariantMatches(bool dino) {
     QString have = marker.open(QIODevice::ReadOnly)
         ? QString::fromUtf8(marker.readAll()).trimmed()
         : (dino ? "b" : "s2");
-    return have == (dino ? g_dinoVariant : g_clipVariant);
+    return have == (dino ? dinoVariant() : clipVariant());
 }
 
 enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Other };
@@ -2897,10 +2954,7 @@ public:
         }
         if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
     }
-    static QString folderKey(const QString &path) {
-        return QString::fromLatin1(QCryptographicHash::hash(
-            QDir::cleanPath(path).toUtf8(), QCryptographicHash::Sha1).toHex());
-    }
+    static QString folderKey(const QString &path) { return folderSettingsKey(path); }
     void loadFolderCats(const QString &path) {
         int mask = QSettings().value("folderCats/" + folderKey(path), 31).toInt();
         for (int i = 0; i < 5; ++i) m_cats[i] = mask & (1 << i);
@@ -3106,6 +3160,7 @@ public:
         if (!m_searchSemWant.isEmpty()) q = m_searchSemWant;
         else if (!m_filterSemWant.isEmpty()) q = m_filterSemWant;
         if (q.isEmpty() || m_textCache.contains(q)) return;
+        ensureEmbedWarmup();
         m_textRunning = q;
         m_textPool.start([this, q] {
             QVector<float> v = Embed::textEnsemble(q);
@@ -3588,6 +3643,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         const bool canOcr = indexOn && folderAllowed && tesseractAvailable();
         const bool canFace = indexOn && folderAllowed && Embed::faceModelsAvailable();
         const bool haveModels = haveDinoModel || haveClipModel;
+        if (haveModels && !items.isEmpty()) ensureEmbedWarmup();
         (void)QtConcurrent::run([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
             PreviewPack dinoPack, clipPack, ocrPack, facePack;
             dinoPack.load(dir, ".embeddings-dino.pack");
@@ -3612,7 +3668,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                 }
             }
             QMetaObject::invokeMethod(this, [this, gen, dir, items = std::move(items), canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
-                if (gen != m_embGen || dir != m_dir) return;
+                if (gen != m_embGen.load() || dir != m_dir) return;
                 if (m_embScanDir == dir) m_embScanDir.clear();
                 int done = 0, total = 0;
                 for (auto &it : items) {
@@ -3672,8 +3728,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         const bool didModelWork =
                             (!img.isNull() && (needDino || needClip || needFace)) ||
                             (needOcr && cachedOcr.isEmpty());
-                        if (didModelWork && g_indexPauseMs > 0)
-                            QThread::msleep(g_indexPauseMs);
+                        if (didModelWork && g_indexPauseMs.load() > 0)
+                            QThread::msleep(g_indexPauseMs.load());
                         QVector<QVector<float>> faceEmbs = cachedFaces;
                         if (needFace && !img.isNull())
                             for (const Embed::Face &f : Embed::faces(img))
@@ -3720,9 +3776,9 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             }
                             {   // provenance: which models/settings produced this data
                                 QJsonObject meta;
-                                meta["clip"] = "mobileclip2-" + g_clipVariant;
-                                meta["dino"] = "dinov2-" + g_dinoVariant;
-                                meta["decode"] = g_indexDecodeSize;
+                                meta["clip"] = "mobileclip2-" + clipVariant();
+                                meta["dino"] = "dinov2-" + dinoVariant();
+                                meta["decode"] = g_indexDecodeSize.load();
                                 meta["indexed"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
                                 PreviewPack::appendAsyncTo(dir, ".meta.pack", name, mtime, size,
                                     QJsonDocument(meta).toJson(QJsonDocument::Compact));
@@ -4719,7 +4775,7 @@ protected:
                 emit status("Re-indexing " + name + " …");
                 (void)QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
                     QImage img = kind == Kind::Image
-                        ? decodeImage(path, g_indexDecodeSize)
+                        ? decodeImage(path, g_indexDecodeSize.load())
                         : makeVideoPoster(path);
                     QVector<float> dino, clip;
                     if (!img.isNull()) {
@@ -5117,7 +5173,7 @@ public:
                                    !ocrPack.has(fi.fileName(), mt, fi.size());
                     if (!needDino && !needClip && !needOcr) { ++skipped; continue; }
                     QImage img;
-                    if (kind == Kind::Image) img = decodeImage(fi.filePath(), g_indexDecodeSize);
+                    if (kind == Kind::Image) img = decodeImage(fi.filePath(), g_indexDecodeSize.load());
                     else {
                         QImage poster = thumbPack.readThumb(fi.fileName(), mt, fi.size());
                         if (!poster.isNull()) img = poster;
@@ -5147,7 +5203,7 @@ public:
                     ++done;
                     { QMutexLocker l(&g_treeMutex); g_treeDone = done; }
                     if ((!img.isNull() && (needDino || needClip)) || needOcr)
-                        if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
+                        if (g_indexPauseMs.load() > 0) QThread::msleep(g_indexPauseMs.load());
                 }
             }
             { QMutexLocker l(&g_treeMutex); g_treeActive = false; g_treeDir.clear(); }
@@ -5389,7 +5445,7 @@ private:
     QThreadPool m_embPool;
     int m_embDone = 0, m_embTotal = 0;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
-    quint64 m_embGen = 0; // separate from thumb generation: scrolling must not kill indexing
+    std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
@@ -6157,8 +6213,8 @@ public:
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
         g_indexDecodeSize = settings.value("indexDecodeSize", 256).toInt();
-        g_clipVariant = settings.value("clipVariant", "s2").toString();
-        g_dinoVariant = settings.value("dinoVariant", "b").toString();
+        setVariants(settings.value("clipVariant", "s2").toString(),
+                    settings.value("dinoVariant", "b").toString());
         g_previewInfo = settings.value("previewInfo", false).toBool();
         m_showHidden = settings.value("showHidden", false).toBool();
         m_grid = settings.value("grid", true).toBool();
@@ -6298,9 +6354,10 @@ public:
         qApp->installEventFilter(this);
         if (startDir == QDir::homePath() && !restoreSession())
             addTab(startDir);
-        // Views load before they're visible, so boot indexing never kicked
-        // off. Start it once the window is up.
-        if (g_indexingEnabled) { Embed::warmup(); precomputeLabels(); }
+        // Model warmup + label precompute are lazy (ensureEmbedWarmup on
+        // first media-folder indexing / semantic use): a text-only or
+        // no-models session pays nothing at startup. Views load before
+        // they're visible, so kick indexing once the window is up.
         QTimer::singleShot(600, this, [this] {
             if (view()) view()->queueEmbeddings();
         });
@@ -6786,7 +6843,7 @@ private:
             auto *pause = new QSpinBox(&dlg);
             pause->setRange(0, 10000);
             pause->setSuffix(" ms");
-            pause->setValue(g_indexPauseMs);
+            pause->setValue(g_indexPauseMs.load());
             form->addRow("Pause between files (cooldown):", pause);
             auto *threads = new QSpinBox(&dlg);
             threads->setRange(0, 16);
@@ -6795,15 +6852,15 @@ private:
             form->addRow("Indexing threads (0 = all):", threads);
             auto *decode = new QComboBox(&dlg);
             decode->addItems({"256", "384", "512", "768"});
-            decode->setCurrentText(QString::number(g_indexDecodeSize));
+            decode->setCurrentText(QString::number(g_indexDecodeSize.load()));
             form->addRow("Image decode size:", decode);
             auto *clip = new QComboBox(&dlg);
             clip->addItems({"s0 (fastest)", "s2 (balanced)", "b (best, slow)"});
-            clip->setCurrentIndex(g_clipVariant == "s0" ? 0 : g_clipVariant == "b" ? 2 : 1);
+            clip->setCurrentIndex(clipVariant() == "s0" ? 0 : clipVariant() == "b" ? 2 : 1);
             form->addRow("Text-search model (MobileCLIP2):", clip);
             auto *dino = new QComboBox(&dlg);
             dino->addItems({"s (fast)", "b (best)"});
-            dino->setCurrentIndex(g_dinoVariant == "s" ? 0 : 1);
+            dino->setCurrentIndex(dinoVariant() == "s" ? 0 : 1);
             form->addRow("Similarity model (DINOv2):", dino);
             form->addRow(new QLabel(
                 "Model change needs Edit → Debug → Download Embedding Models,\n"
@@ -6814,14 +6871,14 @@ private:
             if (dlg.exec() != QDialog::Accepted) return;
             g_indexPauseMs = pause->value();
             g_indexDecodeSize = decode->currentText().toInt();
-            g_clipVariant = QStringList{"s0", "s2", "b"}[clip->currentIndex()];
-            g_dinoVariant = dino->currentIndex() == 0 ? "s" : "b";
+            setVariants(QStringList{"s0", "s2", "b"}[clip->currentIndex()],
+                        dino->currentIndex() == 0 ? "s" : "b");
             QSettings settings("photon", "photon");
-            settings.setValue("indexPauseMs", g_indexPauseMs);
+            settings.setValue("indexPauseMs", g_indexPauseMs.load());
             settings.setValue("indexThreads", threads->value());
-            settings.setValue("indexDecodeSize", g_indexDecodeSize);
-            settings.setValue("clipVariant", g_clipVariant);
-            settings.setValue("dinoVariant", g_dinoVariant);
+            settings.setValue("indexDecodeSize", g_indexDecodeSize.load());
+            settings.setValue("clipVariant", clipVariant());
+            settings.setValue("dinoVariant", dinoVariant());
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
         });
@@ -6874,11 +6931,11 @@ private:
             QString dir = Embed::modelsDir();
             QDir().mkpath(dir);
             statusBar()->showMessage("Downloading embedding models to " + dir + " …");
-            QString dinoUrl = g_dinoVariant == "s"
+            QString dinoUrl = dinoVariant() == "s"
                 ? "https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx"
                 : "https://huggingface.co/onnx-community/dinov2-base/resolve/main/onnx/model.onnx";
             QString clipBase = "https://huggingface.co/plhery/mobileclip2-onnx/resolve/main/onnx/" +
-                               g_clipVariant + "/";
+                               clipVariant() + "/";
             QString script =
                 "cd '" + dir + "' && "
                 "curl -sL -C - -o dino.onnx " + dinoUrl + " && "
@@ -6887,10 +6944,10 @@ private:
                 "curl -sL -C - -o tokenizer.json https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx/resolve/main/tokenizer.json && "
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1 && "
-                "echo " + g_clipVariant + " > clip-variant.txt && " +
+                "echo " + clipVariant() + " > clip-variant.txt && " +
                 "curl -sL -C - -o yunet.onnx https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx && "
                 "curl -sL -C - -o sface.onnx https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx && "
-                "echo " + g_dinoVariant + " > dino-variant.txt";
+                "echo " + dinoVariant() + " > dino-variant.txt";
             auto *proc = new QProcess(this);
             auto *dlg = new QProgressDialog(
                 "Downloading embedding models…\nResumes if interrupted.", "Cancel",
@@ -6914,7 +6971,7 @@ private:
             connect(proc, &QProcess::finished, this, [this, proc, poll, dlg](int code) {
                 poll->stop(); poll->deleteLater();
                 dlg->close(); dlg->deleteLater();
-                if (code == 0) { Embed::resetSessions(); Embed::warmup(); }
+                if (code == 0) { Embed::resetSessions(); resetEmbedWarmup(); ensureEmbedWarmup(); }
                 m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
                 statusBar()->showMessage(code == 0
                     ? "Embedding models ready — reopen folder to index"
