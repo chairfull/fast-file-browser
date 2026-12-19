@@ -1501,6 +1501,9 @@ struct Entry {
     QString ocrText; // lowercased OCR text, cached in .ocr.pack
     bool embRequested = false;
 };
+// Shared directory-listing cache: same folder in another tab is instant.
+static QHash<QString, QPair<qint64, QVector<Entry>>> g_listingCache;
+static QMutex g_listingMutex;
 // ---- safe transfer engine: the only code allowed to move/copy files.
 // Rules: never overwrite; never move a folder into itself; same-device move
 // is an atomic rename; cross-device (or copy) writes to a .photon-partial
@@ -2558,6 +2561,13 @@ public:
                                 .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
         });
         watcher->setFuture(QtConcurrent::run([path, showHidden] {
+            {
+                QMutexLocker lock(&g_listingMutex);
+                auto it = g_listingCache.find(path + (showHidden ? "|h" : ""));
+                if (it != g_listingCache.end() &&
+                    QDateTime::currentMSecsSinceEpoch() - it->first < 30000)
+                    return it->second;
+            }
             QVector<Entry> fresh;
             QDir d(path);
             QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
@@ -2572,6 +2582,11 @@ public:
                 e.mtime = fi.lastModified().toSecsSinceEpoch();
                 e.kind = kindOf(e.name, e.isDir);
                 fresh.push_back(std::move(e));
+            }
+            {
+                QMutexLocker lock(&g_listingMutex);
+                g_listingCache[path + (showHidden ? "|h" : "")] =
+                    {QDateTime::currentMSecsSinceEpoch(), fresh};
             }
             return fresh;
         }));
