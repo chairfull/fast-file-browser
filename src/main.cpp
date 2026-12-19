@@ -75,6 +75,9 @@
 #include <QScrollArea>
 #include <QStackedWidget>
 #include <QTextEdit>
+#include <QSyntaxHighlighter>
+#include <QMimeDatabase>
+#include <QIcon>
 #include <QComboBox>
 #include <QPushButton>
 #include <QGridLayout>
@@ -274,8 +277,16 @@ static Kind kindOf(const QString &name, bool isDir) {
     if (vid.contains(ext)) return Kind::Video;
     static const QStringList txt = {"txt","md","log","json","xml","csv","tsv","ini","cfg","conf",
         "sh","bash","py","js","ts","c","h","cpp","hpp","rs","go","java","html","css","yml","yaml",
-        "toml","srt","nfo","gd","lua","pl","rb","php","sql","diff","patch","gitignore","env"};
+        "toml","srt","nfo","gd","lua","pl","rb","php","sql","diff","patch","gitignore","env",
+        "mjs","cjs","jsx","tsx","vue","svelte","scss","sass","less","kt","kts","swift","cs","fs","hs",
+        "ml","ex","exs","erl","clj","scala","groovy","ps1","bat","cmd","asm","s","proto","graphql",
+        "prisma","tf","hcl","nix","cmake","gradle","properties","conf","desktop","service","reg"};
     if (txt.contains(ext)) return Kind::Text;
+    QString lowerName = name.toLower();
+    if (lowerName == "makefile" || lowerName == "dockerfile" ||
+        lowerName == "cmakelists.txt" || lowerName.startsWith(".git") ||
+        lowerName == ".env" || lowerName == "license" || lowerName == "readme")
+        return Kind::Text;
     static const QStringList aud = {"mp3","flac","ogg","oga","wav","m4a","opus","aac","wma","aiff","mid","midi"};
     if (aud.contains(ext)) return Kind::Audio;
     if (ext == "pdf") return Kind::Pdf;
@@ -992,9 +1003,17 @@ static QImage decodeImage(const QString &path, int maxDim) {
     QImageReader r(path);
     r.setAutoTransform(true);
     QSize s = r.size();
-    if (s.isValid()) r.setScaledSize(s.scaled(maxDim, maxDim, Qt::KeepAspectRatio));
-    QImage img = r.read();
-    if (!img.isNull()) return img;
+    // In-process decode can't be timed out or killed, so huge rasters and
+    // big SVGs (unbounded render complexity) go straight to the ffmpeg
+    // subprocess below, where the 3s cap applies.
+    bool huge = s.isValid() && qint64(s.width()) * s.height() > 64LL * 1024 * 1024;
+    bool bigSvg = path.endsWith(".svg", Qt::CaseInsensitive) &&
+                  QFileInfo(path).size() > 2 * 1024 * 1024;
+    if (!huge && !bigSvg) {
+        if (s.isValid()) r.setScaledSize(s.scaled(maxDim, maxDim, Qt::KeepAspectRatio));
+        QImage img = r.read();
+        if (!img.isNull()) return img;
+    }
     // Qt image-format plugins for webp/avif/heic/jxl are often not installed;
     // ffmpeg (already a dependency) decodes all of them.
     QProcess proc;
@@ -1009,7 +1028,8 @@ static int thumbSizeSetting();
 static QImage makeImageThumb(const QString &path) {
     return decodeImage(path, thumbSizeSetting());
 }
-static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs);
+static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs,
+                             int maxBytes = 16 * 1024 * 1024);
 static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     // First page via pdftoppm (poppler-utils, usually present with KDE).
     int dpi = qMax(10, width * 72 / 612);
@@ -1025,13 +1045,24 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     return QImage(prefix + ".png");
 }
 static QStringList archiveListing(const QString &path) {
-    QByteArray out = runCapture("unzip", {"-Z1", path}, 2000);
-    if (out.isEmpty())
-        out = runCapture("tar", {"-tf", path}, 2000);
-    if (out.isEmpty())
-        out = runCapture("python3", {"-c",
-            "import zipfile,sys;print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()))",
-            path}, 2000);
+    // Only the tool that can actually read this extension: trying all three
+    // tripled the worst case (3 x 2s) on formats none of them handle (7z/rar
+    // get the generic icon instead). Listing output is capped too -- the
+    // thumb shows a count and the first lines, never a million names.
+    QString lower = path.toLower();
+    QByteArray out;
+    if (lower.endsWith(".tar") || lower.endsWith(".gz") || lower.endsWith(".xz") ||
+        lower.endsWith(".bz2")) {
+        out = runCapture("tar", {"-tf", path}, 2000, 256 * 1024);
+    } else if (lower.endsWith(".zip") || lower.endsWith(".kra") || lower.endsWith(".cbz") ||
+               lower.endsWith(".epub") || lower.endsWith(".docx") || lower.endsWith(".odt") ||
+               lower.endsWith(".jar")) {
+        out = runCapture("unzip", {"-Z1", path}, 2000, 256 * 1024);
+        if (out.isEmpty())
+            out = runCapture("python3", {"-c",
+                "import zipfile,sys;print('\n'.join(zipfile.ZipFile(sys.argv[1]).namelist()[:2000]))",
+                path}, 2000, 256 * 1024);
+    }
     return QString::fromUtf8(out).split('\n', Qt::SkipEmptyParts);
 }
 static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)) {
@@ -1041,8 +1072,16 @@ static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)
                    lower.endsWith(".epub") || lower.endsWith(".zip");
     for (const char *member : {"preview.png", "mergedimage.png", "cover.jpg", "cover.png"}) {
         if (!zipLike) break;
-        QByteArray data = runCapture("unzip", {"-p", path, member}, 1500);
-        QImage img = QImage::fromData(data);
+        // Byte-capped and decoded scaled: a .kra mergedimage.png is the
+        // full canvas (could be 8000x8000) and must not decode whole
+        // in-process, where no timeout can kill it.
+        QByteArray data = runCapture("unzip", {"-p", path, member}, 1500, 32 * 1024 * 1024);
+        QBuffer buf(&data);
+        buf.open(QIODevice::ReadOnly);
+        QImageReader r(&buf);
+        QSize s = r.size();
+        if (s.isValid()) r.setScaledSize(s.scaled(size, Qt::KeepAspectRatio));
+        QImage img = r.read();
         if (!img.isNull())
             return img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     }
@@ -1067,7 +1106,15 @@ static QImage makeArchiveThumb(const QString &path, QSize size = QSize(150, 118)
     }
     return img;
 }
-static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs = 20000) {
+// Every helper is bounded in time AND output bytes, and output is drained
+// as it arrives: a timeout alone doesn't stop a helper streaming gigabytes
+// into RAM (zip-bomb member, million-entry listing), and waiting without
+// draining lets a full pipe wedge the helper until the timeout anyway.
+// Over-cap output is truncated and the helper killed; callers that need
+// whole output (image members) fail decode on the truncation, callers that
+// sample it (listings) keep the head.
+static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs,
+                             int maxBytes) {
     QProcess p;
     if (prog == "tesseract") {
         // Tesseract's OpenMP build grabs 4 cores per image by default,
@@ -1079,12 +1126,22 @@ static QByteArray runCapture(const QString &prog, const QStringList &args, int t
     p.start(prog, args);
     HelperGuard guard(p); // waitForStarted inside
     if (p.state() == QProcess::NotRunning && guard.pid == 0) return {};
-    if (!p.waitForFinished(timeoutMs)) {
-        p.kill();
-        p.waitForFinished(3000); // reap: no "destroyed while running"
-        return {};
+    QByteArray out;
+    QElapsedTimer clock;
+    clock.start();
+    while (p.state() != QProcess::NotRunning) {
+        qint64 left = timeoutMs - clock.elapsed();
+        if (left <= 0) { p.kill(); p.waitForFinished(3000); return {}; }
+        if (p.waitForReadyRead(int(qMin<qint64>(left, 100))))
+            out += p.readAllStandardOutput();
+        if (out.size() > maxBytes) {
+            p.kill();
+            p.waitForFinished(3000); // reap: no "destroyed while running"
+            return out.left(maxBytes);
+        }
     }
-    return p.readAllStandardOutput();
+    out += p.readAllStandardOutput();
+    return out.left(maxBytes);
 }
 static QImage makeVideoPoster(const QString &path) {
     // One poster frame only — no storyboard, no sampling database.
@@ -1134,6 +1191,40 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     QPainter p(&out);
     p.drawImage(0, 0, img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
     return out;
+}
+static QImage makeSystemIconThumb(const QString &path) {
+    // Real desktop icon for types Photon has no preview for (Breeze etc).
+    // Offscreen/VM theme may be empty/hicolor (no mimetypes); on Kubuntu
+    // Breeze is set. If current theme can't resolve, try installed ones.
+    if (!QIcon::themeSearchPaths().contains("/usr/share/icons"))
+        QIcon::setThemeSearchPaths(QIcon::themeSearchPaths()
+                                   << "/usr/share/icons"
+                                   << QDir::homePath() + "/.local/share/icons");
+    auto tryTheme = [](const QString &t) {
+        return !t.isEmpty() && QFileInfo::exists("/usr/share/icons/" + t);
+    };
+    if (!tryTheme(QIcon::themeName()) || QIcon::themeName() == "hicolor")
+        for (const char *t : {"breeze", "Adwaita", "Humanity"})
+            if (tryTheme(t)) { QIcon::setThemeName(t); break; }
+    QMimeDatabase db;
+    QMimeType mt = db.mimeTypeForFile(path, QMimeDatabase::MatchExtension);
+    QStringList names = {mt.iconName(), mt.genericIconName(),
+                         "application-x-executable", "text-x-generic"};
+    for (const QString &n : names) {
+        if (n.isEmpty()) continue;
+        QIcon icon = QIcon::fromTheme(n);
+        if (icon.isNull()) continue;
+        QPixmap pm = icon.pixmap(96, 96);
+        if (!pm.isNull()) {
+            QImage canvas(150, 118, QImage::Format_RGB32);
+            canvas.fill(qApp->palette().color(QPalette::Base));
+            QPainter cp(&canvas);
+            cp.setRenderHint(QPainter::SmoothPixmapTransform);
+            cp.drawPixmap((150 - pm.width()) / 2, (118 - pm.height()) / 2, pm);
+            return canvas;
+        }
+    }
+    return {};
 }
 static bool textPreviewDark() {
     QSettings st("photon", "photon");
@@ -3750,6 +3841,9 @@ public:
                 updateScroll();
                 update();
                 requestVisibleThumbs();
+                // View may not have final geometry yet at load: retry once
+                // settled so visible thumbs/icons actually get requested.
+                QTimer::singleShot(120, this, [this] { requestVisibleThumbs(); update(); });
                 queueEmbeddings();
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
@@ -5172,7 +5266,19 @@ protected:
                 });
             }
             if (e.thumbRequested || !e.thumb.isNull()) continue;
-            if (e.kind == Kind::Other) continue;
+            if (e.kind == Kind::Other) {
+                // QIcon/QPixmap are GUI-thread only: resolve here, cache by ext.
+                static QHash<QString, QPixmap> iconCache;
+                QString ext = QFileInfo(e.name).suffix().toLower();
+                auto it = iconCache.find(ext);
+                if (it == iconCache.end()) {
+                    QImage img = makeSystemIconThumb(e.path);
+                    it = iconCache.insert(ext, img.isNull() ? QPixmap()
+                                          : QPixmap::fromImage(img));
+                }
+                if (!it->isNull()) e.thumb = *it;
+                continue;
+            }
             QString name = e.name, path = e.path;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
@@ -5209,6 +5315,7 @@ protected:
                         : kind == Kind::Audio ? makeAudioThumb(path)
                         : kind == Kind::Pdf ? makePdfThumb(path, thumbSizeSetting())
                         : kind == Kind::Archive ? makeArchiveThumb(path)
+                        : kind == Kind::Other ? makeSystemIconThumb(path)
                         : makeFolderThumb(path, 2, QSize(150, 118),
                                           &m_generation, gen);
                     generated = !img.isNull();
@@ -6659,6 +6766,29 @@ private:
 // Focus mode (Space): centred object, dark translucent backdrop.
 // Image: wheel zoom, drag pan, Shift+drag region -> similarity search.
 // Text: scroll + select. PDF: scroll pages. Video: controls + speed.
+class PhotonHighlighter : public QSyntaxHighlighter {
+public:
+    bool dark = true;
+    using QSyntaxHighlighter::QSyntaxHighlighter;
+protected:
+    void highlightBlock(const QString &text) override {
+        auto fmt = [](const QColor &c) { QTextCharFormat f; f.setForeground(c); return f; };
+        QColor kw = dark ? QColor(200,140,255) : QColor(120,40,180);
+        QColor str = dark ? QColor(240,200,120) : QColor(160,100,10);
+        QColor num = dark ? QColor(255,160,120) : QColor(190,80,20);
+        QColor com = QColor(120,130,120);
+        static const QRegularExpression kwRe(
+            "\\b(if|else|for|while|return|function|func|var|let|const|class|struct|enum|import|from|include|public|private|static|void|int|float|double|bool|true|false|null|nullptr|new|delete|switch|case|break|continue|def|print|extends|signal|await|async|yield|in|of|not|and|or)\\b");
+        static const QRegularExpression strRe("\"[^\"]*\"|'[^']*'|`[^`]*`");
+        static const QRegularExpression numRe("\\b[0-9][0-9.]*\\b");
+        for (auto m : kwRe.globalMatch(text)) setFormat(m.capturedStart(), m.capturedLength(), fmt(kw));
+        for (auto m : numRe.globalMatch(text)) setFormat(m.capturedStart(), m.capturedLength(), fmt(num));
+        for (auto m : strRe.globalMatch(text)) setFormat(m.capturedStart(), m.capturedLength(), fmt(str));
+        QString t = text.trimmed();
+        if (t.startsWith("//") || t.startsWith("#") || t.startsWith("/*") || t.startsWith("*"))
+            setFormat(0, text.size(), fmt(com));
+    }
+};
 class FocusOverlay : public QWidget {
     Q_OBJECT
 public:
@@ -6706,7 +6836,8 @@ public:
         m_text->setStyleSheet("background:#1a1a1e;color:#e8e8e8;font-family:monospace;");
         m_text->setTextInteractionFlags(Qt::TextSelectableByMouse |
                                         Qt::TextSelectableByKeyboard);
-        m_text->installEventFilter(this); // wheel = zoom, Ctrl+C copies
+        m_text->installEventFilter(this); // Space exits; wheel scrolls natively
+        m_highlighter = new PhotonHighlighter(m_text->document());
         m_stack->addWidget(m_text);
         // pdf page
         m_pdfScroll = new QScrollArea(this);
@@ -6817,6 +6948,11 @@ public:
             m_hint->setText("Loading image…");
             startImageLoad(e.path, false);
         } else if (e.kind == Kind::Text) {
+            bool dark = textPreviewDark();
+            m_highlighter->dark = dark;
+            m_text->setStyleSheet(dark
+                ? "background:#18181c;color:#d2d7dc;font-family:monospace;"
+                : "background:#fafaf7;color:#23262a;font-family:monospace;");
             m_text->clear();
             m_stack->setCurrentIndex(1);
             m_hint->setText("Loading text…");
@@ -6918,12 +7054,9 @@ public:
             m_zoomLabel->show(); m_zoomLabel->raise();
             return true;
         }
-        if (o == m_text && e->type() == QEvent::Wheel) {
-            auto *we = static_cast<QWheelEvent *>(e);
-            QFont f = m_text->font();
-            f.setPointSize(qBound(7, f.pointSize() + (we->angleDelta().y() > 0 ? 1 : -1), 40));
-            m_text->setFont(f);
-            return true;
+        if (o == m_text && e->type() == QEvent::KeyPress) {
+            auto *ke = static_cast<QKeyEvent *>(e);
+            if (ke->key() == Qt::Key_Space) { closeFocus(); return true; }
         }
         return QWidget::eventFilter(o, e);
     }
@@ -7057,6 +7190,7 @@ private:
     bool m_dragging = false;
     QStackedWidget *m_stack;
     QTextEdit *m_text;
+    PhotonHighlighter *m_highlighter = nullptr;
     QScrollArea *m_pdfScroll;
     QWidget *m_pdfInner;
     QVBoxLayout *m_pdfLayout;
