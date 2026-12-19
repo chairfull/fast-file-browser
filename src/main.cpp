@@ -5592,6 +5592,7 @@ protected:
 
     // ---- hover / Imagus
     void showHover() {
+        if (m_menuOpen) return;
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
@@ -5979,7 +5980,7 @@ protected:
                 setVirtualEntries(hits, "👤 Person");
                 emit status(QString("Person: %1 matches in folder").arg(hits.size()));
             });
-        if (e.kind == Kind::Image || e.kind == Kind::Video)
+        if (e.kind == Kind::Image || e.kind == Kind::Video) {
             menu.addAction("👤 Force Face Test", this, [this, e] {
                 QString dir = m_dir, path = e.path, name = e.name;
                 qint64 mtime = e.mtime, size = e.size; Kind kind = e.kind;
@@ -6051,6 +6052,7 @@ protected:
                     }, Qt::QueuedConnection);
                 });
             });
+        }
         if (e.kind == Kind::Image)
             menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
         if (m_simActive)
@@ -6070,7 +6072,10 @@ protected:
             m_hover = m_selected;
             showHover();
         });
+        m_menuOpen = true;
+        closePreviewNow();
         menu.exec(globalPos);
+        m_menuOpen = false;
     }
     void renameSelected() {
         if (m_selected < 0) return;
@@ -6701,6 +6706,7 @@ private:
     QThreadPool m_embPool;
     int m_embDone = 0, m_embTotal = 0;
     bool m_embIndexing = false;
+    bool m_menuOpen = false;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
     std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<quint64> m_generation{0};
