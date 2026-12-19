@@ -3512,11 +3512,17 @@ public:
         bool dirsFirst = m_dirsFirst;
         if (!sameDir) m_thumbFailed.clear();
         emit status("Loading " + path + " …");
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+            qWarning() << "[load] start" << path << "token" << token;
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
                 this, [this, watcher, path, resetScroll, sameDir, wasSearch, token] {
             ListedFolder lr = watcher->result();
             watcher->deleteLater();
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                qWarning() << "[load]" << path << "entries" << lr.entries.size()
+                           << "token" << token << "current" << m_loadToken
+                           << "error" << lr.error;
             if (token != m_loadToken) return;
             m_loadingDir.clear();
             QVector<Entry> fresh = std::move(lr.entries);
