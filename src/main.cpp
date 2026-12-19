@@ -292,7 +292,7 @@ static QString faceNameFor(const QVector<float> &emb, bool createFiller = false)
     static QVector<FacePerson> cache;
     if (g_faceRegistryDirty) { cache = loadFaceRegistry(); g_faceRegistryDirty = false; }
     for (const auto &p : cache)
-        if (Embed::cosine(emb, p.emb) > 0.36f) return p.name;
+        if (Embed::cosine(emb, p.emb) > 0.45f) return p.name;
     if (!createFiller) return QString();
     QString name = QString("Person %1").arg(cache.size() + 1);
     cache.push_back({name, emb});
@@ -6107,7 +6107,7 @@ protected:
                 QVector<Entry> hits;
                 for (const Entry &en : m_baseEntries)
                     for (const auto &v : en.faceEmbs)
-                        if (Embed::cosine(ref, v) > 0.36f) {
+                        if (Embed::cosine(ref, v) > 0.45f) {
                             hits.push_back(en);
                             break;
                         }
@@ -6724,7 +6724,7 @@ public:
                         if (f.emb.isEmpty()) continue;
                         bool known = false;
                         for (const auto &v : embs)
-                            if (Embed::cosine(f.emb, v) > 0.36f) known = true;
+                            if (Embed::cosine(f.emb, v) > 0.45f) known = true;
                         if (!known) embs.push_back(f.emb);
                     }
                     QThread::msleep(50); // idle-friendly
@@ -7975,7 +7975,7 @@ public:
                     auto people = loadFaceRegistry();
                     bool found = false;
                     for (auto &p : people)
-                        if (Embed::cosine(v->personEmb(), p.emb) > 0.36f) {
+                        if (Embed::cosine(v->personEmb(), p.emb) > 0.45f) {
                             p.name = name.trimmed(); found = true; break;
                         }
                     if (!found) people.push_back({name.trimmed(), v->personEmb()});
@@ -8513,7 +8513,7 @@ private:
                     bool placed = false;
                     for (auto &c : clusters) {
                         float cos = Embed::cosine(f, c.emb);
-                        if (cos > 0.36f) {
+                        if (cos > 0.45f) {
                             bool dup=false;
                             for (int pi=0;pi<c.photos.size();++pi)
                                 if(c.photos[pi].path==e.path){dup=true;c.scores[pi]=qMax(c.scores[pi],cos);}
@@ -8670,7 +8670,7 @@ private:
                 auto people = loadFaceRegistry();
                 bool found = false;
                 for (auto &p : people)
-                    if (Embed::cosine(clusters[i].emb, p.emb) > 0.36f) {
+                    if (Embed::cosine(clusters[i].emb, p.emb) > 0.45f) {
                         p.name = name.trimmed(); found = true; break;
                     }
                 if (!found) people.push_back({name.trimmed(), clusters[i].emb});
