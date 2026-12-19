@@ -1150,37 +1150,38 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     return img;
 }
 // Folder mini-grid: 2x2 montage of the first image/video previews inside.
-static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = QSize(150, 118)) {
-    QDir dir(path);
-    QFileInfoList infos = dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot,
-                                            QDir::Name | QDir::IgnoreCase);
+static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = QSize(150, 118),
+                              const std::atomic<quint64> *cancelGen = nullptr, quint64 gen = 0) {
+    // Unsorted iterator, stop as soon as enough candidates are decoded:
+    // a 100k-file folder must not be enumerated+sorted for 4 previews.
+    // Extension test (lexical) before any stat/decode. Order is now
+    // directory order instead of name order -- montage only.
     QVector<QImage> thumbs;
     PreviewPack subPack;
     bool subPackLoaded = false;
-    // Images first (cheap), then videos (poster from subfolder pack if present).
     for (int pass = 0; pass < 2 && thumbs.size() < cells * cells; ++pass) {
-        for (const QFileInfo &fi : infos) {
-            if (thumbs.size() >= cells * cells) break;
-            Kind k = kindOf(fi.fileName(), false);
+        QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot);
+        while (it.hasNext() && thumbs.size() < cells * cells) {
+            if (cancelGen && cancelGen->load() != gen) return {};
+            const QString fp = it.next();
+            const QString name = QFileInfo(fp).fileName();
+            Kind k = kindOf(name, false);
             if (pass == 0 && k != Kind::Image) continue;
             if (pass == 1 && k != Kind::Video) continue;
             QImage img;
             if (k == Kind::Image) {
                 int cellDim = qMax(size.width(), size.height()) / cells;
-                img = decodeImage(fi.absoluteFilePath(), qMax(168, cellDim));
+                img = decodeImage(fp, qMax(168, cellDim));
             } else {
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
-                // Pack posters only: generating video posters just for a
-                // folder montage starves the thumbnail queue.
-                img = subPack.readThumb(fi.fileName(), fi.lastModified().toSecsSinceEpoch(), fi.size());
+                QFileInfo fi(fp);
+                img = subPack.readThumb(name, fi.lastModified().toSecsSinceEpoch(), fi.size());
             }
             if (!img.isNull()) thumbs.push_back(img);
         }
     }
     if (thumbs.isEmpty()) return {};
     int rowsUsed = (int(thumbs.size()) + cells - 1) / cells;
-    // Hover (4x4) shrinks to content; grid (2x2) stays full-size so the
-    // silhouette clip doesn't stretch a half-height montage tall.
     if (cells > 2 && rowsUsed < cells) size.setHeight(size.height() * rowsUsed / cells);
     QImage out(size, QImage::Format_RGB32);
     out.fill(QColor(30, 30, 34));
@@ -1188,8 +1189,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     int cw = size.width() / cells, ch = size.height() / cells;
     for (int i = 0; i < thumbs.size(); ++i) {
         QRect cell((i % cells) * cw, (i / cells) * ch, cw, ch);
-        QSize s = thumbs[i].size().scaled(cell.size(), Qt::KeepAspectRatioByExpanding);
-        QRect tr(QPoint(cell.center().x() - s.width() / 2, cell.center().y() - s.height() / 2), s);
+        QSize sz = thumbs[i].size().scaled(cell.size(), Qt::KeepAspectRatioByExpanding);
+        QRect tr(QPoint(cell.center().x() - sz.width() / 2, cell.center().y() - sz.height() / 2), sz);
         p.save();
         p.setClipRect(cell.adjusted(0, 0, -1, -1));
         p.drawImage(tr, thumbs[i]);
@@ -1463,12 +1464,11 @@ public:
         m_image = new QLabel(this);
         m_image->setAlignment(Qt::AlignCenter);
         m_image->setStyleSheet("background: transparent;");
-        m_mpv = new MpvWidget(this);
         m_bar = new ProgressBar(this);
         lay->addWidget(m_image);
-        lay->addWidget(m_mpv);
         lay->addWidget(m_bar);
-        connect(m_bar, &ProgressBar::seekTo, this, [this](double f) { m_mpv->seekFraction(f); });
+        connect(m_bar, &ProgressBar::seekTo, this,
+                [this](double f) { if (m_mpv) m_mpv->seekFraction(f); });
         m_info = new QLabel(this);
         m_info->setAlignment(Qt::AlignRight | Qt::AlignBottom);
         m_info->setStyleSheet(
@@ -1479,10 +1479,19 @@ public:
         m_info->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        hide();
+    }
+    // mpv handle + render context are created on first video/audio
+    // hover, not per tab at startup. Software rendering unchanged.
+    MpvWidget *ensureMpv() {
+        if (m_mpv) return m_mpv;
+        m_mpv = new MpvWidget(this);
+        m_mpv->setAttribute(Qt::WA_TransparentForMouseEvents);
+        static_cast<QVBoxLayout *>(layout())->insertWidget(1, m_mpv);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
             m_bar->frac = dur > 0 ? pos / dur : 0;
-            auto fmt = [](double s) {
-                int t = int(s);
+            auto fmt = [](double sec) {
+                int t = int(sec);
                 return QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0')).arg(t % 60, 2, 10, QChar('0'));
             };
             m_bar->label = m_name + "   " + fmt(pos) + " / " + fmt(dur) +
@@ -1495,7 +1504,7 @@ public:
             if (w > 0 && h > 0 && m_isVideo)
                 resizeToFit(m_rot % 2 ? h : w, m_rot % 2 ? w : h);
         });
-        hide();
+        return m_mpv;
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
     // Q flip horizontal, W flip vertical, E rotate 90, I invert.
@@ -1560,7 +1569,7 @@ public:
         if (m_vw > 0 && m_vh > 0) lines << QString("%1×%2").arg(m_vw).arg(m_vh);
         else if (!m_basePixmap.isNull())
             lines << QString("%1×%2").arg(m_basePixmap.width()).arg(m_basePixmap.height());
-        if (m_isVideo && m_mpv->duration() > 0) {
+        if (m_isVideo && m_mpv && m_mpv->duration() > 0) {
             int t = int(m_mpv->duration());
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
@@ -1591,7 +1600,7 @@ public:
     }
     void resetTransform() {
         m_flipH = m_flipV = m_invert = false; m_rot = 0;
-        m_mpv->setTransform(false, false, 0, false);
+        if (m_mpv) m_mpv->setTransform(false, false, 0, false);
     }
     void transformPreview(int key) {
         if (key == Qt::Key_Q) m_flipH = !m_flipH;
@@ -1599,7 +1608,7 @@ public:
         else if (key == Qt::Key_E) m_rot = (m_rot + 1) % 4;
         else if (key == Qt::Key_I) m_invert = !m_invert;
         else return;
-        if (m_isVideo && m_mpv->isVisible()) {
+        if (m_isVideo && m_mpv && m_mpv->isVisible()) {
             m_mpv->setTransform(m_flipH, m_flipV, m_rot, m_invert);
             if (key == Qt::Key_E && m_vw > 0)
                 resizeToFit(m_rot % 2 ? m_vh : m_vw, m_rot % 2 ? m_vw : m_vh);
@@ -1642,7 +1651,7 @@ public:
         setUpdatesEnabled(false);
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
-        m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
+        if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
         m_image->setPixmap(QPixmap());
         m_image->setText(QString());
@@ -1655,7 +1664,10 @@ public:
         placeAt(cursor);
         show(); raise();
         setUpdatesEnabled(true);
-        // Decode full image scaled to fit, off the UI thread.
+        // Decode full image scaled to fit, off the UI thread, on a
+        // dedicated 2-thread preview pool; stale hovers drop out before
+        // decoding instead of queueing full decodes on the global pool.
+        const quint64 gen = ++m_previewGen;
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap] {
@@ -1669,7 +1681,8 @@ public:
             setFixedSize(pm.size());
             placeAt(cursor);
         });
-        watcher->setFuture(QtConcurrent::run([p, cap] {
+        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap] {
+            if (m_previewGen.load() != gen) return QImage();
             return decodeImage(p, qMax(cap.width(), cap.height()));
         }));
     }
@@ -1677,7 +1690,7 @@ public:
         setUpdatesEnabled(false);
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
-        m_mpv->stop(); m_mpv->hide(); m_bar->hide(); m_image->show();
+        if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
         if (!g_previewFill) cap.setWidth(qMin(760, cap.width()));
         m_image->setPixmap(QPixmap());
@@ -1686,6 +1699,7 @@ public:
         placeAt(cursor);
         show(); raise();
         setUpdatesEnabled(true);
+        const quint64 gen = ++m_previewGen;
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor] {
@@ -1703,8 +1717,10 @@ public:
             setFixedSize(img.size());
             placeAt(cursor);
         });
-        watcher->setFuture(QtConcurrent::run([p, cap, mode] {
-            return mode == 1 ? makeFolderThumb(p, 4, QSize(cap.width() / 2, cap.height() / 2))
+        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode] {
+            if (m_previewGen.load() != gen) return QImage();
+            return mode == 1 ? makeFolderThumb(p, 4, QSize(cap.width() / 2, cap.height() / 2),
+                                               &m_previewGen, gen)
                  : mode == 2 ? makePdfThumb(p, cap.width())
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
                              : makeTextThumb(p, QSize(cap.width(), cap.height()));
@@ -1714,7 +1730,7 @@ public:
         setUpdatesEnabled(false);
         m_isVideo = true; // scrub/pause/progress machinery applies
         m_path = path; m_name = QFileInfo(path).fileName();
-        m_image->show(); m_mpv->hide();
+        m_image->show(); ensureMpv()->hide();
         m_bar->label = m_name;
         if (!thumb.isNull())
             m_image->setPixmap(thumb.scaled(600, 300, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
@@ -1725,23 +1741,23 @@ public:
         placeAt(cursor);
         show(); raise();
         setUpdatesEnabled(true);
-        m_mpv->setMuted(!g_soundEnabled);
+        ensureMpv()->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
     void showVideo(const QString &path, const QPoint &cursor) {
         setUpdatesEnabled(false);
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform();
-        m_image->hide(); m_mpv->show(); m_bar->show();
+        m_image->hide(); ensureMpv()->show(); m_bar->show();
         m_bar->label = m_name;
         resizeToFit(854, 480);
         placeAt(cursor);
         show(); raise();
         setUpdatesEnabled(true);
-        m_mpv->setMuted(!g_soundEnabled);
+        ensureMpv()->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
-    void closePreview() { m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
+    void closePreview() { ++m_previewGen; if (m_mpv) m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
 protected:
     void showEvent(QShowEvent *e) override {
         QWidget::showEvent(e);
@@ -1775,9 +1791,9 @@ protected:
 public:
     bool isVideo() const { return m_isVideo; }
     QString path() const { return m_path; }
-    MpvWidget *mpv() { return m_mpv; }
+    MpvWidget *mpv() { return ensureMpv(); }
     double scrubStep(bool shift) const {
-        double dur = m_mpv->duration();
+        double dur = m_mpv ? m_mpv->duration() : 0;
         if (dur <= 0) return shift ? 30.0 : 5.0;
         return shift ? qBound(5.0, dur * 0.06, 60.0)
                      : qBound(0.5, dur * 0.01, 15.0);
@@ -1790,18 +1806,27 @@ protected:
     void wheelEvent(QWheelEvent *e) override {
         if (!m_isVideo) return;
         double step = scrubStep(e->modifiers() & Qt::ShiftModifier);
-        m_mpv->seekRelative(e->angleDelta().y() > 0 ? step : -step);
+        if (m_mpv) m_mpv->seekRelative(e->angleDelta().y() > 0 ? step : -step);
         e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override {
-        if (e->key() == Qt::Key_Space && m_isVideo) m_mpv->togglePause();
-        else if (e->key() == Qt::Key_M && m_isVideo) m_mpv->setMuted(!m_mpv->muted());
+        if (e->key() == Qt::Key_Space && m_isVideo && m_mpv) m_mpv->togglePause();
+        else if (e->key() == Qt::Key_M && m_isVideo && m_mpv) m_mpv->setMuted(!m_mpv->muted());
         else if (e->key() == Qt::Key_Escape) closePreview();
         else if (e->key() == Qt::Key_Right) emit stepFile(1);
         else if (e->key() == Qt::Key_Left) emit stepFile(-1);
         else QWidget::keyPressEvent(e);
     }
 private:
+    static QThreadPool *previewPool() {
+        static QThreadPool *pool = [] {
+            auto *pl = new QThreadPool;
+            pl->setMaxThreadCount(2);
+            pl->setExpiryTimeout(30000);
+            return pl;
+        }();
+        return pool;
+    }
     void resizeToFit(int w, int h) {
         QSize cap = capSize(18);
         QSize s = fitSize(QSize(w, h), cap);
@@ -1809,7 +1834,7 @@ private:
             QSize up = QSize(280, 280 * h / qMax(1, w));
             if (up.height() <= cap.height()) s = up;
         }
-        m_mpv->setFixedSize(s);
+        ensureMpv()->setFixedSize(s);
         setFixedSize(s.width(), s.height() + 18);
         if (isVisible()) placeAt(m_anchorCursor);
     }
@@ -1829,7 +1854,8 @@ private:
     QLabel *m_image;
     QLabel *m_info = nullptr;
     QVector<float> m_clipEmb;
-    MpvWidget *m_mpv;
+    MpvWidget *m_mpv = nullptr;
+    std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
     bool m_isVideo = false;
     bool m_flipH = false, m_flipV = false, m_invert = false;
@@ -2136,8 +2162,17 @@ static void invalidateListingCache(const QString &path) {
     g_listingCache.remove(path + "|h");
 }
 static void pruneListingCacheLocked() {
+    // Bound by total cached entries, not just folder count: 32 folders
+    // of 100k entries is not a cache, it is a memory leak with a cap.
     const int kMaxFolders = 32;
-    while (g_listingCache.size() > kMaxFolders) {
+    const qint64 kMaxEntries = 200000;
+    auto totalEntries = [] {
+        qint64 n = 0;
+        for (const auto &v : g_listingCache) n += v.second.size();
+        return n;
+    };
+    while (g_listingCache.size() > 1 &&
+           (g_listingCache.size() > kMaxFolders || totalEntries() > kMaxEntries)) {
         auto oldest = g_listingCache.begin();
         for (auto it = g_listingCache.begin(); it != g_listingCache.end(); ++it)
             if (it->first < oldest->first) oldest = it;
@@ -2414,14 +2449,17 @@ static CachedData cachedDataFor(const QString &src,
     return out;
 }
 static void storeCachedData(const QString &dst, const CachedData &data,
-                            QHash<QString, std::shared_ptr<PreviewPack>> &cache) {
+                            QHash<QString, std::shared_ptr<PreviewPack>> &) {
     QFileInfo dfi(dst);
     if (dfi.isSymLink() || !dfi.exists() || dfi.isDir()) return;
+    // Batched async appends (overlay keeps them readable immediately)
+    // instead of four synchronous pack writes per transferred file.
     for (int i = 0; i < 4; ++i) {
         if (data.payloads[i].isEmpty()) continue;
-        cachedPack(cache, dfi.absolutePath(), kCachePacks[i])
-            ->append(dfi.fileName(), dfi.lastModified().toSecsSinceEpoch(),
-                     dfi.size(), data.payloads[i]);
+        PreviewPack::appendAsyncTo(dfi.absolutePath(), kCachePacks[i],
+                                   dfi.fileName(),
+                                   dfi.lastModified().toSecsSinceEpoch(),
+                                   dfi.size(), data.payloads[i]);
     }
 }
 static bool movePathNoOverwrite(const QString &src, const QString &dst,
@@ -2452,7 +2490,8 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
                                      bool forceCopyPath = false,
                                      const QHash<QString, int> *decisions = nullptr,
                                      QStringList *newConflicts = nullptr,
-                                     TransferProgress *prog = nullptr) {
+                                     TransferProgress *prog = nullptr,
+                                     const QHash<QString, qint64> *knownSizes = nullptr) {
     int done = 0, skipped = 0;
     QString dest = QDir::cleanPath(destDir);
     if (!QFileInfo(dest).isDir()) return {0, int(paths.size())};
@@ -2483,7 +2522,11 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
         bool ok = false;
         if (!copy && !forceCopyPath && renameNoReplace(src, dst) == 0) {
             ok = true;
-            if (prog) prog->doneBytes += treeSize(dst);
+            // Progress from the caller's precomputed size; never re-walk
+            // the renamed tree just to move a progress bar.
+            if (prog)
+                prog->doneBytes += knownSizes ? knownSizes->value(src, 0)
+                                               : (sfi.isDir() ? 0 : sfi.size());
         } else if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
             if (!trashed.isEmpty()) movePathNoOverwrite(trashed, dst);
         } else {
@@ -2761,16 +2804,33 @@ static SimDesc simDescriptor(const QImage &src, const QVector<float> &hist) {
     QImage g = src.scaled(32, 32, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                    .convertToFormat(QImage::Format_Grayscale8);
     double px[32][32];
+    for (int y = 0; y < 32; ++y) {
+        const uchar *line = g.constScanLine(y);
+        for (int x = 0; x < 32; ++x) px[y][x] = line[x];
+    }
+    // Precomputed cosine tables (was 2 cos() per inner iteration) and
+    // separable DCT: rows then columns, same coefficients.
+    struct CosTable { double t[8][32]; };
+    static const CosTable cosTable = [] {
+        CosTable c{};
+        for (int u = 0; u < 8; ++u)
+            for (int x = 0; x < 32; ++x)
+                c.t[u][x] = std::cos((2 * x + 1) * u * M_PI / 64.0);
+        return c;
+    }();
+    const auto &cosT = cosTable.t;
+    double rows[32][8] = {};
     for (int y = 0; y < 32; ++y)
-        for (int x = 0; x < 32; ++x) px[y][x] = g.pixelColor(x, y).red();
+        for (int u = 0; u < 8; ++u) {
+            double acc = 0;
+            for (int x = 0; x < 32; ++x) acc += px[y][x] * cosT[u][x];
+            rows[y][u] = acc;
+        }
     double dct[8][8], sum = 0;
     for (int v = 0; v < 8; ++v)
         for (int u = 0; u < 8; ++u) {
             double acc = 0;
-            for (int y = 0; y < 32; ++y)
-                for (int x = 0; x < 32; ++x)
-                    acc += px[y][x] * std::cos((2 * x + 1) * u * M_PI / 64.0) *
-                           std::cos((2 * y + 1) * v * M_PI / 64.0);
+            for (int y = 0; y < 32; ++y) acc += rows[y][u] * cosT[v][y];
             dct[v][u] = acc;
             if (u || v) sum += acc;
         }
@@ -2782,19 +2842,25 @@ static SimDesc simDescriptor(const QImage &src, const QVector<float> &hist) {
     d.phash = h;
     QImage small = src.scaled(4, 4, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                        .convertToFormat(QImage::Format_RGB32);
-    for (int y = 0; y < 4; ++y)
+    for (int y = 0; y < 4; ++y) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
         for (int x = 0; x < 4; ++x) {
-            QColor c = small.pixelColor(x, y);
             int i = (y * 4 + x) * 3;
-            d.layout[i] = c.redF(); d.layout[i + 1] = c.greenF(); d.layout[i + 2] = c.blueF();
+            d.layout[i] = qRed(line[x]) / 255.0f;
+            d.layout[i + 1] = qGreen(line[x]) / 255.0f;
+            d.layout[i + 2] = qBlue(line[x]) / 255.0f;
         }
+    }
     QImage e = src.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                    .convertToFormat(QImage::Format_Grayscale8);
     double total = 0;
-    for (int y = 1; y < 63; ++y)
+    for (int y = 1; y < 63; ++y) {
+        const uchar *up = e.constScanLine(y - 1);
+        const uchar *mid = e.constScanLine(y);
+        const uchar *down = e.constScanLine(y + 1);
         for (int x = 1; x < 63; ++x) {
-            double gx = e.pixelColor(x + 1, y).red() - e.pixelColor(x - 1, y).red();
-            double gy = e.pixelColor(x, y + 1).red() - e.pixelColor(x, y - 1).red();
+            double gx = mid[x + 1] - mid[x - 1];
+            double gy = down[x] - up[x];
             double mag = std::hypot(gx, gy);
             if (mag < 24) continue;
             double ang = std::atan2(gy, gx);
@@ -2803,6 +2869,7 @@ static SimDesc simDescriptor(const QImage &src, const QVector<float> &hist) {
             d.edges[bin] += float(mag);
             total += mag;
         }
+    }
     if (total > 0) for (float &v : d.edges) v /= float(total);
     return d;
 }
@@ -2819,6 +2886,99 @@ static float simDistance(const SimDesc &a, const SimDesc &b) {
     for (int i = 0; i < 8; ++i) edges += std::abs(a.edges[i] - b.edges[i]);
     edges /= 2.0f;
     return 0.35f * ph + 0.35f * layout + 0.15f * hist + 0.15f * edges;
+}
+
+// Duplicate grouping over DINO embeddings (cosine > 0.92). Small n:
+// exact brute force (original greedy seeding). Large n: random-projection
+// LSH candidate generation (8 tables x 4 sign bits; at the 0.92 threshold
+// a true pair shares a bucket with ~99.9% probability, nearer duplicates
+// higher) + exact cosine verification of every candidate, union-find
+// grouping. Recall risk is only for pairs sitting exactly at threshold.
+static QHash<QString, int> findDuplicateGroups(
+    const QVector<Entry> &entries,
+    const std::atomic<bool> *cancel = nullptr) {
+    QVector<int> idx;
+    for (int i = 0; i < entries.size(); ++i)
+        if (!entries[i].dinoEmb.isEmpty()) idx.push_back(i);
+    QVector<int> parent(entries.size());
+    for (int i = 0; i < parent.size(); ++i) parent[i] = i;
+    std::function<int(int)> find = [&](int x) {
+        return parent[x] == x ? x : parent[x] = find(parent[x]);
+    };
+    auto unite = [&](int a, int b) {
+        a = find(a); b = find(b);
+        if (a != b) parent[qMax(a, b)] = qMin(a, b);
+    };
+    auto verify = [&](int a, int b) {
+        if (Embed::cosine(entries[a].dinoEmb, entries[b].dinoEmb) > 0.92f)
+            unite(a, b);
+    };
+    const int n = idx.size();
+    if (n < 2000) {
+        for (int a = 0; a < n; ++a) {
+            if (cancel && cancel->load()) return {};
+            for (int b = a + 1; b < n; ++b) verify(idx[a], idx[b]);
+        }
+    } else {
+        const int dim = entries[idx[0]].dinoEmb.size();
+        const int kTables = 8, kBits = 4, kPlanes = kTables * kBits;
+        // Deterministic Gaussian-ish hyperplanes (splitmix64 + Box-Muller
+        // would be overkill; uniform[-1,1] signs work the same for LSH).
+        QVector<QVector<float>> planes(kPlanes, QVector<float>(dim));
+        quint64 state = 0x9E3779B97F4A7C15ull;
+        auto nextRand = [&] {
+            state += 0x9E3779B97F4A7C15ull;
+            quint64 z = state;
+            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+            return z ^ (z >> 31);
+        };
+        for (auto &plane : planes)
+            for (float &v : plane)
+                v = float(nextRand() % 2000000) / 1000000.0f - 1.0f;
+        QVector<QHash<int, QVector<int>>> buckets(kTables);
+        for (int ii = 0; ii < n; ++ii) {
+            if (cancel && (ii & 1023) == 0 && cancel->load()) return {};
+            const QVector<float> &emb = entries[idx[ii]].dinoEmb;
+            if (emb.size() != dim) continue;
+            for (int t = 0; t < kTables; ++t) {
+                int key = 0;
+                for (int b = 0; b < kBits; ++b) {
+                    const QVector<float> &plane = planes[t * kBits + b];
+                    double dot = 0;
+                    for (int d = 0; d < dim; ++d) dot += double(plane[d]) * emb[d];
+                    if (dot >= 0) key |= (1 << b);
+                }
+                buckets[t][key].push_back(idx[ii]);
+            }
+        }
+        QSet<quint64> seen;
+        for (const auto &table : buckets)
+            for (const QVector<int> &bucket : table) {
+                if (cancel && cancel->load()) return {};
+                for (int a = 0; a < bucket.size(); ++a)
+                    for (int b = a + 1; b < bucket.size(); ++b) {
+                        const quint64 pairKey =
+                            (quint64(quint32(qMin(bucket[a], bucket[b]))) << 32) |
+                            quint32(qMax(bucket[a], bucket[b]));
+                        if (seen.contains(pairKey)) continue;
+                        seen.insert(pairKey);
+                        verify(bucket[a], bucket[b]);
+                    }
+            }
+    }
+    QHash<int, int> groupId;
+    QHash<int, int> groupSize;
+    for (int i : idx) groupSize[find(i)]++;
+    QHash<QString, int> out;
+    int groups = 0;
+    for (int i : idx) {
+        const int root = find(i);
+        if (groupSize.value(root) < 2) continue;
+        if (!groupId.contains(root)) groupId.insert(root, groups++);
+        out[entries[i].path] = groupId.value(root);
+    }
+    return out;
 }
 
 // Pinboards: plain JSON in ~/.local/share/photon/pinboards/<name>.json
@@ -4687,6 +4847,10 @@ protected:
     void evictOffscreenThumbs() {
         const int kThumbCap = 256;
         if (m_entries.size() <= kThumbCap) return;
+        // The loaded-count scan is O(n): at most twice a second, not on
+        // every arrow key / resize / filter application.
+        if (m_evictClock.isValid() && m_evictClock.elapsed() < 500) return;
+        m_evictClock.restart();
         int loaded = 0;
         for (const auto &e : m_entries) if (!e.thumb.isNull()) ++loaded;
         if (loaded <= kThumbCap) return;
@@ -5356,13 +5520,16 @@ protected:
         watcher.setFuture(QtConcurrent::run(
             [paths, dest, move, &undo, decisions, &newConflicts, &prog] {
                 qint64 total = 0;
+                QHash<QString, qint64> knownSizes;
                 for (const QString &p : paths) {
                     if (prog.cancelled) break;
-                    total += treeSize(p, &prog.cancelled);
+                    const qint64 sz = treeSize(p, &prog.cancelled);
+                    knownSizes.insert(QDir::cleanPath(p), sz);
+                    total += sz;
                 }
                 prog.totalBytes = total;
                 return transferPaths(paths, dest, !move, &undo, false, &decisions,
-                                     &newConflicts, &prog);
+                                     &newConflicts, &prog, &knownSizes);
             }));
         dlg.show();
         loop.exec();
@@ -5518,42 +5685,71 @@ private:
     QVector<float> m_simDino, m_simClip;
     bool m_simActive = false;
 public:
+    // Decode + descriptor + ONNX setup off the UI thread; only the
+    // finished reference lands back for applyFilters().
     void setSimilarityImage(const QImage &img, const QString &path) {
-        m_simRefPath = path;
-        m_simDesc = simDescriptor(img, colorHistogram(img));
-        m_simDino = Embed::image(img, Embed::Model::Dino);
-        m_simClip = Embed::image(img, Embed::Model::Clip);
-        m_simActive = true;
-        emit similarityChanged(path, QPixmap::fromImage(img));
-        applyFilters();
+        ensureEmbedWarmup();
+        emit status("Preparing similarity reference…");
+        m_queryPool.start([this, img, path] {
+            SimDesc desc = simDescriptor(img, colorHistogram(img));
+            QVector<float> dino = Embed::image(img, Embed::Model::Dino);
+            QVector<float> clip = Embed::image(img, Embed::Model::Clip);
+            QMetaObject::invokeMethod(this, [this, path, img, desc, dino, clip] {
+                m_simRefPath = path;
+                m_simDesc = desc;
+                m_simDino = dino;
+                m_simClip = clip;
+                m_simActive = true;
+                emit similarityChanged(path, QPixmap::fromImage(img));
+                applyFilters();
+            }, Qt::QueuedConnection);
+        });
     }
     void searchByCrop(const QString &path) {
-        QImage img = decodeImage(path, 1024);
-        if (img.isNull()) { emit status("No image for crop search"); return; }
-        QDialog dlg(this);
-        dlg.setWindowTitle("Drag a region — search by crop");
-        auto *label = new CropLabel(img, &dlg);
-        auto *lay = new QVBoxLayout(&dlg);
-        lay->addWidget(label);
-        auto *hint = new QLabel("Drag a rectangle around the thing you want more of.", &dlg);
-        lay->addWidget(hint);
-        connect(label, &CropLabel::cropped, &dlg, [&](const QImage &crop) {
-            setSimilarityImage(crop, path);
-            dlg.accept();
+        m_queryPool.start([this, path] {
+            QImage img = decodeImage(path, 1024);
+            QMetaObject::invokeMethod(this, [this, path, img] {
+                if (img.isNull()) { emit status("No image for crop search"); return; }
+                QDialog dlg(this);
+                dlg.setWindowTitle("Drag a region — search by crop");
+                auto *label = new CropLabel(img, &dlg);
+                auto *lay = new QVBoxLayout(&dlg);
+                lay->addWidget(label);
+                auto *hint = new QLabel("Drag a rectangle around the thing you want more of.", &dlg);
+                lay->addWidget(hint);
+                connect(label, &CropLabel::cropped, &dlg, [this, path, &dlg](const QImage &crop) {
+                    setSimilarityImage(crop, path);
+                    dlg.accept();
+                });
+                dlg.exec();
+            }, Qt::QueuedConnection);
         });
-        dlg.exec();
     }
     void setSimilarityRef(const QString &path) {
-        QImage img = decodeImage(path, 512);
-        if (img.isNull()) img = makeVideoPoster(path);
-        if (img.isNull()) { emit status("No preview for similarity reference"); return; }
-        m_simRefPath = path;
-        m_simDesc = simDescriptor(img, colorHistogram(img));
-        m_simDino = Embed::image(img, Embed::Model::Dino);
-        m_simClip = Embed::image(img, Embed::Model::Clip);
-        m_simActive = true;
-        emit similarityChanged(path, QPixmap::fromImage(img));
-        applyFilters();
+        ensureEmbedWarmup();
+        emit status("Preparing similarity reference…");
+        m_queryPool.start([this, path] {
+            QImage img = decodeImage(path, 512);
+            if (img.isNull()) img = makeVideoPoster(path);
+            if (img.isNull()) {
+                QMetaObject::invokeMethod(this, [this] {
+                    emit status("No preview for similarity reference");
+                }, Qt::QueuedConnection);
+                return;
+            }
+            SimDesc desc = simDescriptor(img, colorHistogram(img));
+            QVector<float> dino = Embed::image(img, Embed::Model::Dino);
+            QVector<float> clip = Embed::image(img, Embed::Model::Clip);
+            QMetaObject::invokeMethod(this, [this, path, img, desc, dino, clip] {
+                m_simRefPath = path;
+                m_simDesc = desc;
+                m_simDino = dino;
+                m_simClip = clip;
+                m_simActive = true;
+                emit similarityChanged(path, QPixmap::fromImage(img));
+                applyFilters();
+            }, Qt::QueuedConnection);
+        });
     }
     void clearSimilarity() {
         m_simActive = false; m_simRefPath.clear();
@@ -5753,14 +5949,16 @@ public:
         emit pathChanged("📌 " + name);
     }
     void findDuplicates() {
-        // Async: O(n^2) cosine must never lock the UI.
         QVector<Entry> entries = m_baseEntries;
         emit status("Finding duplicates…");
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        m_dupCancel = cancel;
         auto *watcher = new QFutureWatcher<QHash<QString, int>>(this);
         connect(watcher, &QFutureWatcher<QHash<QString, int>>::finished,
-                this, [this, watcher, entries] {
-            m_dupGroup = watcher->result();
+                this, [this, watcher, entries, cancel] {
             watcher->deleteLater();
+            if (cancel->load()) { emit status("Duplicate search cancelled"); return; }
+            m_dupGroup = watcher->result();
             QSet<int> groups;
             for (int g : m_dupGroup) groups.insert(g);
             emit status(groups.isEmpty()
@@ -5770,31 +5968,8 @@ public:
             applyFilters();
             if (!m_dupGroup.isEmpty()) emit duplicatesReady(m_dupGroup, entries);
         });
-        watcher->setFuture(QtConcurrent::run([entries] {
-            QVector<int> idx;
-            for (int i = 0; i < entries.size(); ++i)
-                if (!entries[i].dinoEmb.isEmpty()) idx.push_back(i);
-            QVector<int> groupOf(entries.size(), -1);
-            int groups = 0;
-            for (int a = 0; a < idx.size(); ++a) {
-                if (groupOf[idx[a]] >= 0) continue;
-                QVector<int> members{idx[a]};
-                for (int b = a + 1; b < idx.size(); ++b) {
-                    if (groupOf[idx[b]] >= 0) continue;
-                    if (Embed::cosine(entries[idx[a]].dinoEmb,
-                                      entries[idx[b]].dinoEmb) > 0.92f)
-                        members.push_back(idx[b]);
-                }
-                if (members.size() > 1) {
-                    for (int m : members) groupOf[m] = groups;
-                    ++groups;
-                }
-            }
-            QHash<QString, int> out;
-            for (int i = 0; i < entries.size(); ++i)
-                if (groupOf[i] >= 0) out[entries[i].path] = groupOf[i];
-            return out;
-        }));
+        watcher->setFuture(QtConcurrent::run(
+            [entries, cancel] { return findDuplicateGroups(entries, cancel.get()); }));
     }
     void compactPack() {
         // Rewrite .photon.pack keeping only the latest record per key.
@@ -5918,6 +6093,7 @@ private:
     std::shared_ptr<std::atomic<bool>> m_dupCancel;
     double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
+    QElapsedTimer m_evictClock;
     QElapsedTimer m_typeTimer;
     QElapsedTimer m_stepClock;
     QString m_typeBuffer;
@@ -7935,6 +8111,55 @@ int main(int argc, char **argv) {
                   "hash cache migrates, strips OCR/face, meta lookup, log reload");
             qunsetenv("PHOTON_HASH_CACHE_DIR");
             hashCacheResetForTest();
+        }
+        // Duplicate grouping: exact at small n, LSH+verify at large n,
+        // same groups on well-separated synthetic clusters.
+        {
+            auto makeEntries = [](int clusters, int perCluster, int singles) {
+                QVector<Entry> es;
+                quint64 state = 12345;
+                auto rnd = [&] {
+                    state = state * 6364136223846793005ull + 1442695040888963407ull;
+                    return float((state >> 33) % 2000000) / 1000000.0f - 1.0f;
+                };
+                auto norm = [](QVector<float> v) {
+                    double n = 0; for (float x : v) n += double(x) * x;
+                    n = std::sqrt(n);
+                    for (float &x : v) x = float(x / n);
+                    return v;
+                };
+                for (int c = 0; c < clusters; ++c) {
+                    QVector<float> centre(768);
+                    for (float &x : centre) x = rnd();
+                    centre = norm(centre);
+                    for (int k = 0; k < perCluster; ++k) {
+                        Entry e;
+                        e.path = QString("/dup/c%1_%2.jpg").arg(c).arg(k);
+                        QVector<float> v = centre;
+                        for (float &x : v) x += rnd() * 0.01f; // cos ~0.98 pairwise
+                        e.dinoEmb = norm(v);
+                        es.push_back(e);
+                    }
+                }
+                for (int i = 0; i < singles; ++i) {
+                    Entry e;
+                    e.path = QString("/dup/s%1.jpg").arg(i);
+                    QVector<float> v(768);
+                    for (float &x : v) x = rnd();
+                    e.dinoEmb = norm(v);
+                    es.push_back(e);
+                }
+                return es;
+            };
+            auto small = findDuplicateGroups(makeEntries(3, 4, 20));
+            QSet<int> smallGroups;
+            for (int g : small) smallGroups.insert(g);
+            auto large = findDuplicateGroups(makeEntries(50, 10, 3000));
+            QSet<int> largeGroups;
+            for (int g : large) largeGroups.insert(g);
+            check(small.size() == 12 && smallGroups.size() == 3 &&
+                  large.size() == 500 && largeGroups.size() == 50,
+                  "duplicate grouping exact small-n and LSH large-n agree");
         }
         // Cross-process flock: loads share, appends exclude, loads wait on EX.
         {
