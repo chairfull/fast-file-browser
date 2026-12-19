@@ -57,6 +57,7 @@
 #include <QStandardPaths>
 #include <QXmlStreamReader>
 #include <QRegularExpression>
+#include <QtEndian>
 #include <QSlider>
 #include <QLibrary>
 #include <QActionGroup>
@@ -291,7 +292,51 @@ static QString humanSize(qint64 n) {
 // Append-only record log: name, mtime, size, jpeg bytes. Last record wins.
 // Scan reads only headers (seeking over image data), so opening a folder
 // with 10k cached previews is one sequential pass over a single file.
-struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; QString file; };
+struct PackRecord { qint64 offset = 0; quint32 len = 0; qint64 mtime = 0; qint64 size = 0; QString file; qint64 fileSize = -1; };
+// Bounded cache of open pack fds, read with pread (thread-safe, no seek,
+// no open/close per record). Keyed by path+file size so an appended or
+// replaced pack never serves bytes through a stale descriptor; compaction
+// clears it explicitly (it can shrink back to a previously seen size).
+static QMutex &packFdMutex() { static QMutex m; return m; }
+static QHash<QString, int> &packFdCache() { static QHash<QString, int> c; return c; }
+static QStringList &packFdOrder() { static QStringList o; return o; }
+static void clearPackFdCache() {
+    QMutexLocker lock(&packFdMutex());
+    for (int fd : packFdCache()) ::close(fd);
+    packFdCache().clear(); packFdOrder().clear();
+}
+static QByteArray packPread(const QString &path, qint64 fileSize, qint64 offset, quint32 len) {
+    if (len == 0) return {};
+    const QString key = path + QChar(0x1f) + QString::number(fileSize);
+    int fd = -1;
+    {
+        QMutexLocker lock(&packFdMutex());
+        auto it = packFdCache().find(key);
+        if (it != packFdCache().end()) {
+            fd = it.value();
+            packFdOrder().removeAll(key); packFdOrder().append(key);
+        } else {
+            fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return {};
+            while (packFdCache().size() >= 64 && !packFdOrder().isEmpty()) {
+                const QString old = packFdOrder().takeFirst();
+                auto oit = packFdCache().find(old);
+                if (oit != packFdCache().end()) { ::close(oit.value()); packFdCache().erase(oit); }
+            }
+            packFdCache().insert(key, fd); packFdOrder().append(key);
+        }
+    }
+    QByteArray out(int(len), Qt::Uninitialized);
+    qint64 done = 0;
+    while (done < len) {
+        ssize_t n = ::pread(fd, out.data() + done, size_t(len - done), off_t(offset + done));
+        if (n < 0) { if (errno == EINTR) continue; return {}; }
+        if (n == 0) break;
+        done += n;
+    }
+    out.resize(int(done));
+    return out;
+}
 static QRecursiveMutex &packWriteMutex() {
     static QRecursiveMutex m; return m;
 }
@@ -363,10 +408,8 @@ static bool packOverlayGet(const QString &path, const QByteArray &key,
     if (havePending) { if (out) *out = pending.payload; return true; }
     if (!haveRec) return false;
     if (!out) return true;
-    QFile f(rec.file);
-    if (!f.open(QIODevice::ReadOnly) || !f.seek(rec.offset)) return false;
-    *out = f.read(rec.len);
-    return true;
+    *out = packPread(rec.file, rec.fileSize, rec.offset, rec.len);
+    return out->size() == int(rec.len);
 }
 static bool packOverlayHas(const QString &path, const QByteArray &key,
                            qint64 mtime, qint64 size) {
@@ -494,7 +537,7 @@ private:
                     committedPackRecords().insert(
                         k, PackRecord{offsets[i] + it.header,
                                       quint32(it.record.size() - it.header),
-                                      it.mtime, it.size, path});
+                                      it.mtime, it.size, path, newSize});
                 }
             }
             QMutexLocker lock(&m_mutex);
@@ -525,85 +568,190 @@ struct PreviewPack {
     qint64 stamp = -1;
     QString filePath() const { return dir + "/" + kPackName; }
     static QString prefixFor(const QString &legacyFile) {
-        if (legacyFile.contains("dino")) return "dino-" + g_dinoVariant + ":";
-        if (legacyFile.contains("clip")) return "clip-" + g_clipVariant + ":";
+        if (legacyFile.contains("dino")) return "dino-" + dinoVariant() + ":";
+        if (legacyFile.contains("clip")) return "clip-" + clipVariant() + ":";
         if (legacyFile.contains("ocr")) return "ocr:";
         if (legacyFile.contains("meta")) return "meta:";
         if (legacyFile.contains("face")) return "face:";
         return "thumb:";
     }
-    void loadFile(const QString &path, bool typed) {
-        QFile f(path);
-        if (!f.open(QIODevice::ReadOnly)) return;
-        QDataStream in(&f);
-        in.setByteOrder(QDataStream::LittleEndian);
-        char magic[10] = {};
-        if (f.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0) return;
-        while (!f.atEnd()) {
-            quint32 nameLen = 0;
-            in >> nameLen;
-            if (in.status() != QDataStream::Ok || nameLen > 65536) break;
-            QByteArray name = f.read(nameLen);
-            qint64 mtime = 0, size = 0; quint32 imgLen = 0;
-            in >> mtime >> size >> imgLen;
-            if (in.status() != QDataStream::Ok || imgLen > 64u * 1024 * 1024) break;
-            QString key = QString::fromUtf8(name);
-            PackRecord r; r.offset = f.pos(); r.len = imgLen; r.mtime = mtime;
-            r.size = size; r.file = path;
-            if (typed) {
-                // Records written before per-variant prefixes: dino2: was
-                // DINOv2-B, clip2: was MobileCLIP2-S2. Alias them so folders
-                // indexed then don't re-index from scratch (heat) now.
-                QString alias = prefix == "dino-b:" ? "dino2:"
-                              : prefix == "clip-s2:" ? "clip2:" : QString();
-                if (key.startsWith(prefix)) index.insert(key.mid(prefix.size()), r);
-                else if (!alias.isEmpty() && key.startsWith(alias))
-                    index.insert(key.mid(alias.size()), r);
-            } else {
-                index.insert(key, r);
+    // One parse of the unified pack builds every record-type index at
+    // once (thumb/dino/clip/ocr/face/meta + aliases); all PreviewPack
+    // views of a folder share it. Legacy fallback files are parsed first
+    // (thumbs/OCR/face/meta only -- legacy embedding packs predate model
+    // versioning and must not resurrect stale vectors), unified records
+    // then override, last record wins, exactly as the old per-type loads.
+    struct IndexSet {
+        QString stampKey; // sizes of unified + legacy files
+        QHash<QString, QHash<QString, PackRecord>> byPrefix;
+        qint64 records = 0;
+    };
+    QSharedPointer<IndexSet> m_set;
+    // Buffered sequential reader: headers are parsed from a 256 KB window
+    // and payloads skipped, instead of several small QDataStream reads
+    // plus a seek per record (brutal on gocryptfs / spinning disks).
+    struct PackReader {
+        int fd = -1; QByteArray buf; qint64 bufPos = 0; int cur = 0; qint64 fileSize = 0;
+        bool open(const QString &path) {
+            fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+            if (fd < 0) return false;
+            struct stat st{};
+            fileSize = ::fstat(fd, &st) == 0 ? qint64(st.st_size) : 0;
+            return true;
+        }
+        ~PackReader() { if (fd >= 0) ::close(fd); }
+        qint64 pos() const { return bufPos + cur; }
+        bool fill() {
+            if (cur < buf.size()) return true;
+            bufPos += buf.size(); cur = 0;
+            buf.resize(256 * 1024);
+            ssize_t n;
+            do { n = ::read(fd, buf.data(), size_t(buf.size())); } while (n < 0 && errno == EINTR);
+            if (n <= 0) { buf.clear(); return false; }
+            buf.resize(int(n));
+            return true;
+        }
+        bool readExact(char *dst, int n) {
+            while (n > 0) {
+                if (!fill()) return false;
+                int take = qMin(n, int(buf.size()) - cur);
+                memcpy(dst, buf.constData() + cur, size_t(take));
+                cur += take; dst += take; n -= take;
             }
-            f.seek(f.pos() + imgLen);
+            return true;
+        }
+        bool skip(qint64 n) {
+            qint64 avail = buf.size() - cur;
+            if (n <= avail) { cur += int(n); return true; }
+            qint64 target = pos() + n;
+            if (::lseek(fd, off_t(target), SEEK_SET) < 0) return false;
+            buf.clear(); cur = 0; bufPos = target;
+            return true;
+        }
+        template <typename T> bool readLE(T *out) {
+            char raw[sizeof(T)];
+            if (!readExact(raw, int(sizeof(T)))) return false;
+            T v; memcpy(&v, raw, sizeof(T));
+            *out = qFromLittleEndian(v);
+            return true;
+        }
+    };
+    // typed=false: legacy file, keys are bare names stored under legacyPrefix.
+    // typed=true: unified file, key prefix selects the index; dino2:/clip2:
+    // aliases also land in the dino-b:/clip-s2: index in file order, so
+    // last-record-wins interleaving with current-variant records matches
+    // the old per-type loader exactly.
+    static void parsePackFile(const QString &path, bool typed,
+                              const QString &legacyPrefix, IndexSet &set) {
+        PackReader r;
+        if (!r.open(path)) return;
+        char magic[10] = {};
+        if (!r.readExact(magic, 10) || memcmp(magic, "PHOTONPK1\n", 10) != 0) return;
+        while (r.pos() < r.fileSize) {
+            quint32 nameLen = 0;
+            if (!r.readLE(&nameLen) || nameLen > 65536) break;
+            QByteArray name(int(nameLen), Qt::Uninitialized);
+            if (!r.readExact(name.data(), int(nameLen))) break;
+            qint64 mtime = 0, size = 0; quint32 imgLen = 0;
+            if (!r.readLE(&mtime) || !r.readLE(&size) || !r.readLE(&imgLen)) break;
+            if (imgLen > 64u * 1024 * 1024) break;
+            PackRecord rec;
+            rec.offset = r.pos(); rec.len = imgLen; rec.mtime = mtime;
+            rec.size = size; rec.file = path; rec.fileSize = r.fileSize;
+            const QString key = QString::fromUtf8(name);
+            if (!typed) {
+                set.byPrefix[legacyPrefix].insert(key, rec);
+                ++set.records;
+            } else {
+                const int colon = key.indexOf(':');
+                if (colon > 0) {
+                    const QString pfx = key.left(colon + 1);
+                    const QString bare = key.mid(colon + 1);
+                    set.byPrefix[pfx].insert(bare, rec);
+                    ++set.records;
+                    if (pfx == "dino2:") { set.byPrefix["dino-b:"].insert(bare, rec); ++set.records; }
+                    else if (pfx == "clip2:") { set.byPrefix["clip-s2:"].insert(bare, rec); ++set.records; }
+                }
+            }
+            if (!r.skip(imgLen)) break;
         }
     }
-    // file = legacy pack name selecting the record type; data now lives in
-    // the single .photon.pack, legacy files are read as fallback.
-    // Exception: legacy embedding packs predate model versioning (DINOv2-S /
-    // MobileCLIP2-S0 vectors, untyped). Reading them would resurrect stale
-    // vectors as current-model records and block re-indexing, so only the
-    // typed dino2:/clip2: records in the unified pack count. Legacy thumbs
-    // and OCR are model-independent and still fall back.
+    static const QVector<QPair<QString, QString>> &legacyPacks() {
+        static const QVector<QPair<QString, QString>> v = {
+            {"thumb:", ".previews.pack"}, {"ocr:", ".ocr.pack"},
+            {"face:", ".face.pack"}, {"meta:", ".meta.pack"}};
+        return v;
+    }
     void load(const QString &d, const QString &file = ".previews.pack") {
         QMutexLocker lock(&packWriteMutex());
-        dir = d; prefix = prefixFor(file); index.clear(); loaded = true;
-        // Shared index cache: same folder in another tab / tab swap is
-        // instant instead of re-seeking thousands of pack records.
-        QFileInfo pf0(filePath());
-        qint64 packSize = pf0.exists() ? pf0.size() : 0;
-        QString cacheKey = d + "|" + prefix;
+        dir = d; prefix = prefixFor(file); loaded = true;
+        auto sizeOf = [](const QString &path) {
+            struct stat st{};
+            return ::stat(QFile::encodeName(path).constData(), &st) == 0
+                       ? qint64(st.st_size) : qint64(0);
+        };
+        const qint64 packSize = sizeOf(filePath());
+        QString stampKey = QString::number(packSize);
+        for (const auto &lp : legacyPacks())
+            stampKey += QChar(0x1f) + QString::number(sizeOf(dir + "/" + lp.second));
         {
             QMutexLocker clock(&packCacheMutex());
-            auto it = packIndexCache().find(cacheKey);
-            if (it != packIndexCache().end() && it->first == packSize) {
-                index = it->second;
+            auto it = packIndexCache().find(d);
+            if (it != packIndexCache().end() && it.value()->stampKey == stampKey) {
+                m_set = it.value();
+                packCacheOrder().removeAll(d); packCacheOrder().append(d);
+                index = m_set->byPrefix.value(prefix);
                 stamp = packSize;
                 return;
             }
         }
-        PackDirLock dirLock(d, true);
-        bool legacyEmbeddings = prefix.startsWith("dino-") || prefix.startsWith("clip-");
-        if (file != kPackName && !legacyEmbeddings)
-            loadFile(dir + "/" + file, false);
-        loadFile(filePath(), true); // unified wins over legacy
-        QFileInfo pf(filePath());
-        stamp = pf.exists() ? pf.size() : 0;
-        QMutexLocker clock(&packCacheMutex());
-        packIndexCache()[d + "|" + prefix] = {stamp, index};
+        auto set = QSharedPointer<IndexSet>::create();
+        set->stampKey = stampKey;
+        {
+            PackDirLock dirLock(d, true);
+            for (const auto &lp : legacyPacks())
+                parsePackFile(dir + "/" + lp.second, false, lp.first, *set);
+            parsePackFile(filePath(), true, QString(), *set);
+        }
+        stamp = sizeOf(filePath());
+        // If the pack grew under us (async writer), stampKey no longer
+        // describes the parse; cache only a self-consistent snapshot.
+        m_set = set;
+        index = set->byPrefix.value(prefix);
+        if (stamp == packSize) {
+            QMutexLocker clock(&packCacheMutex());
+            auto old = packIndexCache().find(d);
+            if (old != packIndexCache().end()) {
+                packCacheRecords() -= old.value()->records;
+                packCacheOrder().removeAll(d);
+            }
+            packIndexCache().insert(d, set);
+            packCacheOrder().append(d);
+            packCacheRecords() += set->records;
+            // Bound by total records (~100 B/record in RAM), LRU eviction;
+            // never evict the folder just loaded.
+            const qint64 kMaxCachedRecords = 400000;
+            while (packCacheRecords() > kMaxCachedRecords &&
+                   packCacheOrder().size() > 1) {
+                const QString victim = packCacheOrder().takeFirst();
+                auto vit = packIndexCache().find(victim);
+                if (vit != packIndexCache().end()) {
+                    packCacheRecords() -= vit.value()->records;
+                    packIndexCache().erase(vit);
+                }
+            }
+        }
     }
     static QMutex &packCacheMutex() { static QMutex m; return m; }
-    static QHash<QString, QPair<qint64, QHash<QString, PackRecord>>>
-        &packIndexCache() {
-        static QHash<QString, QPair<qint64, QHash<QString, PackRecord>>> c;
+    static QHash<QString, QSharedPointer<IndexSet>> &packIndexCache() {
+        static QHash<QString, QSharedPointer<IndexSet>> c;
         return c;
+    }
+    static QStringList &packCacheOrder() { static QStringList o; return o; }
+    static qint64 &packCacheRecords() { static qint64 n = 0; return n; }
+    static void clearPackIndexCache() {
+        QMutexLocker clock(&packCacheMutex());
+        packIndexCache().clear(); packCacheOrder().clear(); packCacheRecords() = 0;
     }
     bool fileChanged() const {
         QFileInfo pf(filePath());
@@ -622,9 +770,7 @@ struct PreviewPack {
             return pending;
         auto it = index.constFind(name);
         if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
-        QFile f(it->file);
-        if (!f.open(QIODevice::ReadOnly) || !f.seek(it->offset)) return {};
-        return f.read(it->len);
+        return packPread(it->file, it->fileSize, it->offset, it->len);
     }
     bool has(const QString &name, qint64 mtime, qint64 size) const {
         if (packOverlayHas(filePath(), (prefix + name).toUtf8(), mtime, size))
@@ -694,42 +840,46 @@ struct PreviewPack {
             return;
         }
         stamp = recOff + rec.size();
-        index.insert(name, PackRecord{recOff + header, quint32(jpeg.size()), mtime, size, path});
+        index.insert(name, PackRecord{recOff + header, quint32(jpeg.size()), mtime, size, path, stamp});
     }
 };
 static QPair<bool, QString> compactPackFile(const QString &path) {
     PackWriter::instance().flush(); // include queued async appends in compaction
     QMutexLocker lock(&packWriteMutex());
     PackDirLock dirLock(QFileInfo(path).absolutePath());
-    QFile in(path);
-    if (!in.open(QIODevice::ReadOnly)) return {false, "No pack to compact"};
     struct stat st;
     bool haveMode = ::stat(QFile::encodeName(path).constData(), &st) == 0;
-    QDataStream din(&in);
-    din.setByteOrder(QDataStream::LittleEndian);
-    char magic[10] = {};
-    if (in.read(magic, 10) != 10 || memcmp(magic, "PHOTONPK1\n", 10) != 0)
-        return {false, "Pack compact failed — bad header"};
-    struct Rec { qint64 mtime, size; QByteArray payload; };
+    // Streaming compaction: pass 1 indexes latest record offsets only
+    // (no payloads in RAM -- a multi-GB pack no longer OOMs), pass 2
+    // copies each surviving payload straight from the old file.
+    struct Rec { qint64 mtime, size, offset; quint32 len; };
     QHash<QString, Rec> latest;
     QStringList order;
-    while (!in.atEnd()) {
-        quint32 nameLen = 0;
-        din >> nameLen;
-        if (din.status() != QDataStream::Ok || nameLen > 65536) break;
-        QByteArray name = in.read(nameLen);
-        if (name.size() != int(nameLen)) break;
-        qint64 mtime = 0, size = 0; quint32 len = 0;
-        din >> mtime >> size >> len;
-        if (din.status() != QDataStream::Ok || len > 64u * 1024 * 1024) break;
-        QByteArray payload = in.read(len);
-        if (payload.size() != int(len)) break;
-        QString key = QString::fromUtf8(name);
-        if (!latest.contains(key)) order << key;
-        latest[key] = {mtime, size, payload};
+    {
+        PreviewPack::PackReader r;
+        if (!r.open(path)) return {false, "No pack to compact"};
+        char magic[10] = {};
+        if (!r.readExact(magic, 10) || memcmp(magic, "PHOTONPK1\n", 10) != 0)
+            return {false, "Pack compact failed — bad header"};
+        while (r.pos() < r.fileSize) {
+            quint32 nameLen = 0;
+            if (!r.readLE(&nameLen) || nameLen > 65536) break;
+            QByteArray name(int(nameLen), Qt::Uninitialized);
+            if (!r.readExact(name.data(), int(nameLen))) break;
+            qint64 mtime = 0, size = 0; quint32 len = 0;
+            if (!r.readLE(&mtime) || !r.readLE(&size) || !r.readLE(&len)) break;
+            if (len > 64u * 1024 * 1024) break;
+            if (r.pos() + len > r.fileSize) break; // truncated tail: drop it
+            QString key = QString::fromUtf8(name);
+            if (!latest.contains(key)) order << key;
+            latest[key] = {mtime, size, r.pos(), len};
+            if (!r.skip(len)) break;
+        }
     }
-    in.close();
     qint64 before = haveMode ? qint64(st.st_size) : QFileInfo(path).size();
+    QFile in(path);
+    if (!in.open(QIODevice::ReadOnly))
+        return {false, "Pack compaction failed — original kept"};
     QSaveFile out(path);
     if (!out.open(QIODevice::WriteOnly))
         return {false, "Pack compaction failed — original kept"};
@@ -741,15 +891,20 @@ static QPair<bool, QString> compactPackFile(const QString &path) {
     {
         QDataStream dout(&out);
         dout.setByteOrder(QDataStream::LittleEndian);
+        QByteArray payload;
         for (const QString &key : order) {
             const Rec &r = latest[key];
+            if (!in.seek(r.offset)) { ok = false; break; }
+            payload = in.read(r.len);
+            if (payload.size() != int(r.len)) { ok = false; break; }
             QByteArray name = key.toUtf8();
             dout << quint32(name.size());
             if (out.write(name) != name.size()) { ok = false; break; }
-            dout << r.mtime << r.size << quint32(r.payload.size());
-            if (out.write(r.payload) != r.payload.size()) { ok = false; break; }
+            dout << r.mtime << r.size << r.len;
+            if (out.write(payload) != payload.size()) { ok = false; break; }
         }
     }
+    in.close();
     if (!ok) {
         out.cancelWriting();
         return {false, "Pack compaction failed — original kept"};
@@ -760,10 +915,8 @@ static QPair<bool, QString> compactPackFile(const QString &path) {
     // Offsets of previously committed async records moved: drop their overlay
     // entries while still holding the pack write lock, and drop cached indexes
     // (compaction can shrink back to a previously cached size).
-    {
-        QMutexLocker clock(&PreviewPack::packCacheMutex());
-        PreviewPack::packIndexCache().clear();
-    }
+    PreviewPack::clearPackIndexCache();
+    clearPackFdCache();
     PackWriter::instance().dropCommittedOverlay(path);
     return {true, QString("Pack compacted: %1 → %2 (%3 records)")
                       .arg(humanSize(before))
@@ -7414,6 +7567,54 @@ int main(int argc, char **argv) {
                   after.readRaw("b.bin", 200, 6) == "world!" && modeKept,
                   "pack compaction keeps latest, shrinks file, preserves mode");
         }
+        // Single-pass pack index: every prefix, aliases, legacy rules.
+        {
+            QString pd = tmp.path() + "/packtypes";
+            QDir().mkpath(pd);
+            auto writePack = [](const QString &path,
+                                const QVector<QPair<QByteArray, QByteArray>> &recs) {
+                QFile f(path);
+                if (!f.open(QIODevice::WriteOnly)) return false;
+                f.write("PHOTONPK1\n", 10);
+                for (const auto &r : recs)
+                    f.write(PreviewPack::makeRecord(r.first, 100, 5, r.second));
+                return true;
+            };
+            // Legacy: thumbs + OCR fall back; legacy clip pack must NOT.
+            writePack(pd + "/.previews.pack", {{"old.jpg", "legacy-thumb"},
+                                               {"both.jpg", "legacy-both"}});
+            writePack(pd + "/.ocr.pack", {{"old.jpg", "legacy-ocr"}});
+            writePack(pd + "/.embeddings-clip.pack", {{"old.jpg", "stale-clip"}});
+            writePack(pd + "/" + kPackName, {
+                {"thumb:both.jpg", "unified-both"},     // unified wins
+                {"thumb:a:b.jpg", "colon-name"},        // colon in filename
+                {"clip2:x.jpg", "clip-alias-old"},
+                {"clip-s2:x.jpg", "clip-current"},      // later wins over alias
+                {"clip2:y.jpg", "clip-alias-only"},
+                {"dino2:x.jpg", "dino-alias"},
+                {"ocr:x.jpg", "ocr-text"},
+                {"face:x.jpg", "[]"},
+                {"meta:x.jpg", "{}"},
+                {"thumb:dup.jpg", "first"},
+                {"thumb:dup.jpg", "second"},            // last record wins
+            });
+            PreviewPack thumb, clip, dino, ocr, face;
+            thumb.load(pd); clip.load(pd, ".embeddings-clip.pack");
+            dino.load(pd, ".embeddings-dino.pack"); ocr.load(pd, ".ocr.pack");
+            face.load(pd, ".face.pack");
+            check(thumb.readRaw("old.jpg", 100, 5) == "legacy-thumb" &&
+                  thumb.readRaw("both.jpg", 100, 5) == "unified-both" &&
+                  thumb.readRaw("a:b.jpg", 100, 5) == "colon-name" &&
+                  thumb.readRaw("dup.jpg", 100, 5) == "second" &&
+                  clip.readRaw("x.jpg", 100, 5) == "clip-current" &&
+                  clip.readRaw("y.jpg", 100, 5) == "clip-alias-only" &&
+                  clip.readRaw("old.jpg", 100, 5).isEmpty() &&
+                  dino.readRaw("x.jpg", 100, 5) == "dino-alias" &&
+                  ocr.readRaw("old.jpg", 100, 5) == "legacy-ocr" &&
+                  ocr.readRaw("x.jpg", 100, 5) == "ocr-text" &&
+                  face.readRaw("x.jpg", 100, 5) == "[]",
+                  "pack single-pass index: prefixes, aliases, legacy rules");
+        }
         // Cross-process flock: loads share, appends exclude, loads wait on EX.
         {
             QString lockDir = tmp.path() + "/pack-lock";
@@ -7652,6 +7853,36 @@ int main(int argc, char **argv) {
                (long long)hits.size(), (long long)t.elapsed());
         for (int k = 0; k < qMin(10, int(hits.size())); ++k)
             printf("  %d  %s\n", hits[k].first, qPrintable(hits[k].second));
+        return 0;
+    }
+    if (args.contains("--bench-pack")) {
+        // Time loading every record type for one folder (single-pass
+        // shared index: first load parses, the rest are cache hits).
+        int i = args.indexOf("--bench-pack");
+        QString dir = args.value(i + 1);
+        QElapsedTimer t; t.start();
+        PreviewPack thumb, dino, clip, ocr, face;
+        thumb.load(dir);
+        qint64 firstMs = t.elapsed(); t.restart();
+        dino.load(dir, ".embeddings-dino.pack");
+        clip.load(dir, ".embeddings-clip.pack");
+        ocr.load(dir, ".ocr.pack");
+        face.load(dir, ".face.pack");
+        printf("pack: thumb %lld + dino %lld + clip %lld + ocr %lld + face %lld records; "
+               "first load %lld ms, other four %lld ms\n",
+               (long long)thumb.index.size(), (long long)dino.index.size(),
+               (long long)clip.index.size(), (long long)ocr.index.size(),
+               (long long)face.index.size(), (long long)firstMs,
+               (long long)t.elapsed());
+        // readRaw throughput over the clip records (pread handle cache).
+        t.restart();
+        qint64 bytes = 0; int reads = 0;
+        for (auto it = clip.index.constBegin(); it != clip.index.constEnd(); ++it) {
+            bytes += clip.readRaw(it.key(), it->mtime, it->size).size();
+            ++reads;
+        }
+        printf("pack: %d readRaw, %lld bytes in %lld ms\n", reads,
+               (long long)bytes, (long long)t.elapsed());
         return 0;
     }
     if (args.contains("--bench-filter")) {
