@@ -112,6 +112,34 @@ bool g_blurAdult = false;
 bool g_colorPopupOpen = false;
 std::atomic<long long> g_indexMsTotal{0};
 std::atomic<long long> g_indexCount{0};
+// Helper subprocesses (ffmpeg/tesseract/pdftoppm/unzip/...) run as stack
+// QProcesses on worker threads, so findChildren<QProcess*>() on the main
+// window never sees them: closing Photon orphaned them in htop. Register
+// every helper pid here so exit can kill the lot.
+static QMutex g_helperMutex;
+static QSet<qint64> g_helperPids;
+struct HelperGuard {
+    qint64 pid = 0;
+    explicit HelperGuard(QProcess &proc) {
+        if (proc.waitForStarted(3000)) {
+            pid = proc.processId();
+            if (pid > 0) { QMutexLocker l(&g_helperMutex); g_helperPids.insert(pid); }
+        }
+    }
+    ~HelperGuard() {
+        if (pid > 0) { QMutexLocker l(&g_helperMutex); g_helperPids.remove(pid); }
+    }
+};
+static void killAllHelpers() {
+    QSet<qint64> pids;
+    { QMutexLocker l(&g_helperMutex); pids = g_helperPids; }
+    for (qint64 pid : pids) ::kill(pid_t(pid), SIGKILL);
+}
+// Tree-index progress for the brain tooltip (written on a worker thread).
+static QMutex g_treeMutex;
+static QString g_treeDir;
+static int g_treeDone = 0;
+static bool g_treeActive = false;
 // Per-folder indexing opt-out (tab right-click). Default: index.
 static bool folderIndexingAllowed(const QString &dir) {
     return QSettings("photon", "photon")
@@ -122,6 +150,7 @@ static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
         .setValue("noIndex/" + QString::number(qHash(dir)), !allowed);
 }
 static QVector<QVector<float>> g_labelEmbs;
+static QMutex g_labelMutex;
 static void precomputeLabels() {
     static const char *kLabels[] = {
         "person", "face", "dog", "cat", "animal", "bird", "car", "vehicle",
@@ -133,7 +162,9 @@ static void precomputeLabels() {
     (void)QtConcurrent::run([] {
         QVector<QVector<float>> embs;
         for (const char *l : kLabels) embs.push_back(Embed::textEnsemble(l));
-        if (!embs.isEmpty() && !embs[0].isEmpty()) g_labelEmbs = embs;
+        if (!embs.isEmpty() && !embs[0].isEmpty()) {
+            QMutexLocker l(&g_labelMutex); g_labelEmbs = embs;
+        }
     });
 }
 static float adultScoreEmb(const QVector<float> &emb) {
@@ -422,6 +453,7 @@ static QImage decodeImage(const QString &path, int maxDim) {
     QString scale = QString("scale='min(%1,iw)':-2").arg(maxDim);
     proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
                           "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
+    HelperGuard guard(proc);
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage::fromData(proc.readAllStandardOutput());
 }
@@ -437,6 +469,7 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     proc.start("pdftoppm", {"-png", "-f", QString::number(page), "-l",
                             QString::number(page), "-r", QString::number(dpi),
                             "-singlefile", path, prefix});
+    HelperGuard guard(proc);
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage(prefix + ".png");
 }
@@ -489,7 +522,8 @@ static QByteArray runCapture(const QString &prog, const QStringList &args, int t
         p.setProcessEnvironment(env);
     }
     p.start(prog, args);
-    if (!p.waitForStarted(3000)) return {};
+    HelperGuard guard(p); // waitForStarted inside
+    if (p.state() == QProcess::NotRunning && guard.pid == 0) return {};
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(3000); // reap: no "destroyed while running"
@@ -533,6 +567,7 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-t", "30", "-i", path,
                           "-filter_complex", filter, "-frames:v", "1",
                           "-f", "image2pipe", "-vcodec", "png", "-"});
+    HelperGuard guard(proc);
     if (!proc.waitForFinished(8000)) { proc.kill(); return {}; }
     QImage img = QImage::fromData(proc.readAllStandardOutput());
     if (img.isNull()) return {};
@@ -902,7 +937,8 @@ public:
             "drawing", "cartoon", "landscape", "portrait", "group of people",
             "water", "fire", "weapon", "boat", "airplane", "train"};
         // Precomputed in background at startup; never compute on UI thread.
-        QVector<QVector<float>> labelEmbs = g_labelEmbs;
+        QVector<QVector<float>> labelEmbs;
+        { QMutexLocker l(&g_labelMutex); labelEmbs = g_labelEmbs; }
         if (labelEmbs.isEmpty() || labelEmbs[0].isEmpty()) return {};
         QVector<QPair<float, QString>> scored;
         for (int i = 0; i < labelEmbs.size(); ++i)
@@ -1239,6 +1275,7 @@ public:
         lay->addWidget(m_out);
         hide();
     }
+    ~TerminalPanel() override { if (m_shellPid > 0) ::kill(m_shellPid, SIGHUP); }
     void toggle(const QString &cwd) {
         if (isVisible()) { hide(); return; }
         show();
@@ -1293,6 +1330,7 @@ private:
             execl(shell ? shell : "/bin/bash", shell ? shell : "/bin/bash", "-i", nullptr);
             _exit(127);
         }
+        m_shellPid = pid;
         ::close(slave);
         auto *notifier = new QSocketNotifier(m_master, QSocketNotifier::Read, this);
         connect(notifier, &QSocketNotifier::activated, this, [this] {
@@ -1328,6 +1366,7 @@ private:
     }
     QPlainTextEdit *m_out;
     int m_master = -1;
+    pid_t m_shellPid = -1;
 };
 
 // ----------------------------------------------------------------- file view
@@ -2354,6 +2393,8 @@ public:
     }
 
     QString dir() const { return m_dir; }
+    int embDone() const { return m_embDone; }
+    int embTotal() const { return m_embTotal; }
     bool searchMode() const { return m_searchMode; }
     void setGridMode(bool g) { m_grid = g; updateScroll(); update(); requestVisibleThumbs(); }
     bool gridMode() const { return m_grid; }
@@ -4079,12 +4120,15 @@ public:
             queueEmbeddings();
         });
         watcher->setFuture(QtConcurrent::run([root] {
+            { QMutexLocker l(&g_treeMutex);
+              g_treeActive = true; g_treeDir = root; g_treeDone = 0; }
             int folders = 0, done = 0, skipped = 0;
             QVector<QString> stack{root};
             while (!stack.isEmpty()) {
                 QString dir = stack.takeLast();
                 if (!folderIndexingAllowed(dir)) { ++skipped; continue; }
                 ++folders;
+                { QMutexLocker l(&g_treeMutex); g_treeDir = dir; }
                 PreviewPack dinoPack, clipPack, ocrPack, thumbPack;
                 dinoPack.load(dir, ".embeddings-dino.pack");
                 clipPack.load(dir, ".embeddings-clip.pack");
@@ -4133,9 +4177,11 @@ public:
                         ocrPack.append(fi.fileName(), mt, fi.size(), ocr.toUtf8());
                     }
                     ++done;
+                    { QMutexLocker l(&g_treeMutex); g_treeDone = done; }
                     if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
                 }
             }
+            { QMutexLocker l(&g_treeMutex); g_treeActive = false; g_treeDir.clear(); }
             return QString("Tree indexed: %1 folders, %2 files processed, %3 already done")
                 .arg(folders).arg(done).arg(skipped);
         }));
@@ -5113,7 +5159,8 @@ public:
         statusBar()->addPermanentWidget(m_simChip, 0);
         statusBar()->addPermanentWidget(m_colorBtn, 0);
         m_embLabel = new QLabel(this);
-        m_embLabel->setToolTip("Embedding indexing progress for this folder");
+        m_embLabel->setToolTip("Embedding indexing progress");
+        m_embLabel->installEventFilter(this);
         statusBar()->addPermanentWidget(m_embLabel, 0);
         buildMenus();
         applyTheme(settings.value("theme", "System").toString());
@@ -5164,7 +5211,10 @@ public:
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
     }
     void closeEvent(QCloseEvent *ev) override {
-        // Kill helper subprocesses (ffmpeg/tesseract) so nothing lingers.
+        // Kill helper subprocesses so nothing lingers in htop: registered
+        // worker-thread helpers (ffmpeg/tesseract/...) plus any child
+        // QProcesses (model download curl).
+        killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();
         saveSession();
         QMainWindow::closeEvent(ev);
@@ -5392,8 +5442,6 @@ public:
                                      : QString(" · %1ms/file").arg(int(ms));
                 }
                 m_embLabel->setText(QString("🧠 %1/%2%3").arg(done).arg(total).arg(avg));
-                m_embLabel->setToolTip(QString("Indexing %1\n%2 of %3 done, %4 remaining")
-                    .arg(v->dir()).arg(done).arg(total).arg(total - done));
             }
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
@@ -5465,7 +5513,23 @@ private:
         for (const QString &part : parts) { acc += "/" + part; addCrumb(part, acc); }
     }
 protected:
+    void refreshEmbTooltip() {
+        QStringList lines;
+        forEachView([&](FileView *v) {
+            if (v->embTotal() > 0 && v->embDone() < v->embTotal())
+                lines << QString("%1 — %2 of %3 done, %4 remaining")
+                             .arg(v->dir()).arg(v->embDone()).arg(v->embTotal())
+                             .arg(v->embTotal() - v->embDone());
+        });
+        { QMutexLocker l(&g_treeMutex);
+          if (g_treeActive)
+              lines << QString("Tree: %1 — %2 files processed so far")
+                           .arg(g_treeDir).arg(g_treeDone); }
+        m_embLabel->setToolTip(lines.isEmpty()
+            ? QString("Nothing indexing right now") : lines.join("\n"));
+    }
     bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (obj == m_embLabel && ev->type() == QEvent::Enter) refreshEmbTooltip();
         if (handlePaneEvent(obj, ev)) return true;
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
             view() && !qobject_cast<QLineEdit *>(QApplication::focusWidget())) {
