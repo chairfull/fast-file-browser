@@ -301,7 +301,12 @@ static QString faceNameFor(const QVector<float> &emb, bool createFiller = false)
 }
 static std::atomic<int> g_indexPauseMs{250};
 static std::atomic<int> g_ocrMode{0};
-static std::atomic<bool> g_forceFaceRecheck{false}; // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
+static std::atomic<bool> g_forceFaceRecheck{false};
+static std::atomic<int> g_thumbPending{0}; // icons first-class priority
+static void yieldToThumbs() {
+    for (int i = 0; i < 200 && g_thumbPending.load() > 0; ++i)
+        QThread::msleep(50);
+} // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
 static std::atomic<int> g_indexDecodeSize{256}; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
 static QString g_dinoVariant = "b";  // s | b
@@ -4809,6 +4814,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     const QString dinoVar = dinoVariant(), clipVar = clipVariant();
                     ++m_embPending;
                     m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace, dinoVar, clipVar] {
+                        yieldToThumbs(); // icons before indexing
                         if (gen != m_embGen.load()) return;
                         QElapsedTimer indexTimer; indexTimer.start();
                         QVector<float> dino, clip;
@@ -5581,7 +5587,9 @@ protected:
                                     QChar(0x1f) + QString::number(size);
             if (!force && !searchMode && m_thumbFailed.contains(failKey)) continue;
             e.thumbRequested = true;
+            ++g_thumbPending;
             m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode, force] {
+                struct Guard { ~Guard() { --g_thumbPending; } } guard;
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
                 if (searchMode) {
