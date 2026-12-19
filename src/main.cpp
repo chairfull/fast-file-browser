@@ -8437,7 +8437,19 @@ private:
                             bool dup=false;
                             for (int pi=0;pi<c.photos.size();++pi)
                                 if(c.photos[pi].path==e.path){dup=true;c.scores[pi]=qMax(c.scores[pi],cos);}
-                            if(!dup){c.photos.push_back(e);c.scores.push_back(cos);}
+                            if(!dup){c.photos.push_back(e);c.scores.push_back(cos);
+                                // Centroid drift guard: average toward
+                                // members so one lookalike can't chain
+                                // two celebrities into one cluster.
+                                float w = 1.0f / qMin(20, int(c.photos.size()));
+                                float norm = 0;
+                                for (int k = 0; k < c.emb.size() && k < f.size(); ++k) {
+                                    c.emb[k] += (f[k] - c.emb[k]) * w;
+                                    norm += c.emb[k] * c.emb[k];
+                                }
+                                norm = qSqrt(norm);
+                                if (norm > 0) for (float &x : c.emb) x /= norm;
+                            }
                             placed = true; break;
                         }
                     }
