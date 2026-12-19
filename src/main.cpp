@@ -2214,6 +2214,33 @@ static QString pinboardDir() {
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
            "/photon/pinboards";
 }
+// Global hash cache: sha256 -> cached records, so externally moved files
+// never need re-indexing.
+static QString hashCachePath() {
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) +
+           "/photon/hash-cache.json";
+}
+static QMutex &hashCacheMutex() { static QMutex m; return m; }
+static QJsonObject hashCacheLoad() {
+    QFile f(hashCachePath());
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+static void hashCacheStore(const QString &sha, const QJsonObject &rec) {
+    QMutexLocker lock(&hashCacheMutex());
+    QJsonObject all = hashCacheLoad();
+    all[sha] = rec;
+    QDir().mkpath(QFileInfo(hashCachePath()).absolutePath());
+    QSaveFile f(hashCachePath());
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(all).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+static QJsonObject hashCacheLookup(const QString &sha) {
+    QMutexLocker lock(&hashCacheMutex());
+    return hashCacheLoad().value(sha).toObject();
+}
 static QString fileSha256(const QString &path) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
@@ -2952,20 +2979,56 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
                 if (gen != m_embGen) return;
                 QElapsedTimer indexTimer; indexTimer.start();
-                QImage img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
-                                                 : makeVideoPoster(path);
                 QVector<float> dino, clip;
+                QVector<QVector<float>> cachedFaces;
+                QString cachedOcr;
+                QString sha = fileSha256(path);
+                QJsonObject cached = sha.isEmpty() ? QJsonObject()
+                                                   : hashCacheLookup(sha);
+                bool hashHit = !cached.isEmpty();
+                if (hashHit) {
+                    dino = embFromBytes(QByteArray::fromBase64(
+                        cached["dino"].toString().toLatin1()));
+                    clip = embFromBytes(QByteArray::fromBase64(
+                        cached["clip"].toString().toLatin1()));
+                    cachedOcr = cached["ocr"].toString();
+                    for (const QJsonValue &fv : cached["faces"].toArray()) {
+                        QVector<float> v;
+                        for (const QJsonValue &x : fv.toArray())
+                            v.push_back(float(x.toDouble()));
+                        if (!v.isEmpty()) cachedFaces.push_back(v);
+                    }
+                }
+                QImage img;
+                if (!hashHit)
+                    img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
+                                              : makeVideoPoster(path);
                 if (!img.isNull()) {
                     if (needDino) dino = Embed::image(img, Embed::Model::Dino);
                     if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                 }
                 if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
-                QVector<QVector<float>> faceEmbs;
+                QVector<QVector<float>> faceEmbs = cachedFaces;
                 if (needFace && !img.isNull())
                     for (const Embed::Face &f : Embed::faces(img))
                         if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
-                QString ocr = needOcr ? ocrImage(path) : QString();
+                QString ocr = !cachedOcr.isEmpty() ? cachedOcr
+                              : needOcr ? ocrImage(path) : QString();
                 if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
+                if (!sha.isEmpty() && !hashHit) {
+                    QJsonObject rec;
+                    rec["dino"] = QString::fromLatin1(embToBytes(dino).toBase64());
+                    rec["clip"] = QString::fromLatin1(embToBytes(clip).toBase64());
+                    rec["ocr"] = ocr;
+                    QJsonArray fa;
+                    for (const auto &v : faceEmbs) {
+                        QJsonArray fv;
+                        for (float x : v) fv.append(double(x));
+                        fa.append(fv);
+                    }
+                    rec["faces"] = fa;
+                    hashCacheStore(sha, rec);
+                }
                 g_indexMsTotal += indexTimer.elapsed();
                 ++g_indexCount;
                 QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
