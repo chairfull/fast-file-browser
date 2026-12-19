@@ -237,12 +237,21 @@ static float adultScoreEmb(const QVector<float> &emb) {
     if (g_adultNsfw.isEmpty() || g_adultSafe.isEmpty()) return 0;
     return Embed::cosine(emb, g_adultNsfw) - Embed::cosine(emb, g_adultSafe);
 }
+static float textLabelScore(const QVector<float> &emb) {
+    // Max cosine to "screenshot"/"text" labels (indices 27/28); -1 unknown.
+    if (emb.isEmpty()) return -1;
+    QMutexLocker l(&g_labelMutex);
+    if (g_labelEmbs.size() <= 28) return -1;
+    return qMax(Embed::cosine(emb, g_labelEmbs[27]),
+                Embed::cosine(emb, g_labelEmbs[28]));
+}
 static bool adultLabelsReady() {
     QMutexLocker l(&g_labelMutex);
     return !g_adultNsfw.isEmpty() && !g_adultSafe.isEmpty();
 }
 
-static std::atomic<int> g_indexPauseMs{250}; // default cooldown, PC runs hot      // cooldown between indexed files
+static std::atomic<int> g_indexPauseMs{250};
+static std::atomic<int> g_ocrMode{0}; // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
 static std::atomic<int> g_indexDecodeSize{256}; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
 static QString g_dinoVariant = "b";  // s | b
@@ -4818,8 +4827,15 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         if (needFace && !img.isNull())
                             for (const Embed::Face &f : Embed::faces(img))
                                 if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
+                        bool ocrWanted = needOcr && g_ocrMode.load() != 2;
+                        if (ocrWanted && g_ocrMode.load() == 0 && !clip.isEmpty()) {
+                            float ts = textLabelScore(clip);
+                            // Unknown labels -> OCR (safe). Low threshold:
+                            // CLIP misses small meme text, err toward OCR.
+                            if (ts >= 0 && ts < 0.16f) ocrWanted = false;
+                        }
                         QString ocr = !cachedOcr.isEmpty() ? cachedOcr
-                                      : needOcr ? ocrImage(path) : QString();
+                                      : ocrWanted ? ocrImage(path) : QString();
                         if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
                         {
                             // Embeddings only globally; OCR/face stay
@@ -7393,6 +7409,7 @@ public:
         g_previewFill = settings.value("previewFill", true).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
+        g_ocrMode = settings.value("ocrMode", 0).toInt();
         g_indexDecodeSize = settings.value("indexDecodeSize", 256).toInt();
         setVariants(settings.value("clipVariant", "s2").toString(),
                     settings.value("dinoVariant", "b").toString());
@@ -8095,6 +8112,10 @@ private:
             dino->addItems({"s (fast)", "b (best)"});
             dino->setCurrentIndex(dinoVariant() == "s" ? 0 : 1);
             form->addRow("Similarity model (DINOv2):", dino);
+            auto *ocrMode = new QComboBox(&dlg);
+            ocrMode->addItems({"Smart (CLIP-gated)", "Exhaustive", "Off"});
+            ocrMode->setCurrentIndex(qBound(0, g_ocrMode.load(), 2));
+            form->addRow("OCR:", ocrMode);
             form->addRow(new QLabel(
                 "Model change needs Edit → Debug → Download Embedding Models,\n"
                 "then folders re-index (old records kept, ignored).", &dlg));
@@ -8112,6 +8133,8 @@ private:
             settings.setValue("indexDecodeSize", g_indexDecodeSize.load());
             settings.setValue("clipVariant", clipVariant());
             settings.setValue("dinoVariant", dinoVariant());
+            g_ocrMode = ocrMode->currentIndex();
+            settings.setValue("ocrMode", g_ocrMode.load());
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
         });
