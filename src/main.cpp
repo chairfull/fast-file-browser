@@ -291,7 +291,8 @@ static QString faceNameFor(const QVector<float> &emb, bool createFiller = false)
     return name;
 }
 static std::atomic<int> g_indexPauseMs{250};
-static std::atomic<int> g_ocrMode{0}; // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
+static std::atomic<int> g_ocrMode{0};
+static std::atomic<bool> g_forceFaceRecheck{false}; // 0 smart CLIP-gated, 1 exhaustive, 2 off // default cooldown, PC runs hot      // cooldown between indexed files
 static std::atomic<int> g_indexDecodeSize{256}; // decode size fed to models
 static QString g_clipVariant = "s2"; // s0 | s2 | b
 static QString g_dinoVariant = "b";  // s | b
@@ -4786,7 +4787,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     const bool needOcr = canOcr && e.ocrText.isEmpty() &&
                                          e.kind == Kind::Image;
                     const bool needFace = canFace && e.faceEmbs.isEmpty() &&
-                                          !(it.faceChecked && it.faces.isEmpty());
+                                          (g_forceFaceRecheck.load() ||
+                                           !(it.faceChecked && it.faces.isEmpty()));
                     if (!needDino && !needClip && !needOcr && !needFace) {
                         if (!e.dinoEmb.isEmpty() || !e.clipEmb.isEmpty()) ++done;
                         continue;
@@ -6502,6 +6504,7 @@ public:
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
     QVector<Entry> entriesSnapshot() const { return m_baseEntries; }
+    void forceRescan() { m_embLoadedDir.clear(); m_embScanComplete = false; m_embIndexing = false; queueEmbeddings(); }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
         m_entries = entries;
         m_baseEntries = entries;
@@ -8210,13 +8213,26 @@ private:
             auto *list = new QListWidget(&dlg);
             for (const auto &c : clusters)
                 list->addItem(QString("%1 — %2 photo(s)").arg(c.name).arg(c.photos.size()));
-            if (clusters.isEmpty())
-                list->addItem("No faces indexed in this folder yet (opt folder in, wait for pink dots)");
+            if (clusters.isEmpty()) {
+                int withFaces = 0, total = 0;
+                for (const Entry &e : view()->entriesSnapshot()) {
+                    ++total; if (!e.faceEmbs.isEmpty()) ++withFaces;
+                }
+                list->addItem(QString("No faces found. Entries %1, with face data %2, face models %3")
+                    .arg(total).arg(withFaces)
+                    .arg(Embed::faceModelsAvailable() ? "present" : "MISSING — Edit → Debug → Download Embedding Models"));
+            }
             lay->addWidget(list);
             auto *row = new QHBoxLayout;
             auto *rename = new QPushButton("Rename", &dlg);
             auto *show = new QPushButton("Show Photos", &dlg);
-            row->addWidget(rename); row->addWidget(show);
+            auto *recheck = new QPushButton("Re-check Faces", &dlg);
+            row->addWidget(rename); row->addWidget(show); row->addWidget(recheck);
+            connect(recheck, &QPushButton::clicked, &dlg, [this, &dlg] {
+                g_forceFaceRecheck = true;
+                if (view()) view()->forceRescan();
+                dlg.accept();
+            });
             lay->addLayout(row);
             connect(rename, &QPushButton::clicked, &dlg, [&] {
                 int i = list->currentRow();
