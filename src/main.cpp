@@ -33,6 +33,8 @@
 #include <QThread>
 #include <QSpinBox>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QRunnable>
 #include <QTimer>
@@ -1002,7 +1004,10 @@ static QImage decodeImage(const QString &path, int maxDim) {
     if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage::fromData(proc.readAllStandardOutput());
 }
-static QImage makeImageThumb(const QString &path) { return decodeImage(path, 168); }
+static int thumbSizeSetting();
+static QImage makeImageThumb(const QString &path) {
+    return decodeImage(path, thumbSizeSetting());
+}
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs);
 static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     // First page via pdftoppm (poppler-utils, usually present with KDE).
@@ -1263,14 +1268,18 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     }
     return out;
 }
+static int thumbSizeSetting() {
+    return QSettings("photon", "photon").value("thumbSize", 168).toInt();
+}
 static QByteArray toJpeg(const QImage &img) {
+    QSettings st("photon", "photon");
+    QString fmt = st.value("thumbFormat", "WEBP").toString();
+    int quality = st.value("thumbQuality", 75).toInt();
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
-    if (img.hasAlphaChannel()) { img.save(&buf, "PNG"); return b; }
-    // WebP ~30% smaller than JPEG at same quality.
-    if (!img.save(&buf, "WEBP", 75)) {
+    if (img.hasAlphaChannel() && fmt != "WEBP") { img.save(&buf, "PNG"); return b; }
+    if (!img.save(&buf, fmt.toLatin1().constData(), quality)) {
         b.clear(); buf.seek(0);
-        if (img.hasAlphaChannel()) img.save(&buf, "PNG");
-        else img.save(&buf, "JPEG", 75);
+        img.save(&buf, "JPEG", quality);
     }
     return b;
 }
@@ -1569,7 +1578,7 @@ public:
             };
             m_bar->label = m_name + "   " + fmt(pos) + " / " + fmt(dur) +
                            (m_mpv->muted() ? "   [muted: M]" : "   [M mute]") +
-                           "   wheel=seek space=pause";
+                           "   wheel=seek";
             m_bar->update();
         });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
@@ -1884,8 +1893,8 @@ protected:
         e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override {
-        if (e->key() == Qt::Key_Space && m_isVideo && m_mpv) m_mpv->togglePause();
-        else if (e->key() == Qt::Key_M && m_isVideo && m_mpv) m_mpv->setMuted(!m_mpv->muted());
+        // Space opens focus (handled by view), never pauses preview.
+        if (e->key() == Qt::Key_M && m_isVideo && m_mpv) m_mpv->setMuted(!m_mpv->muted());
         else if (e->key() == Qt::Key_Escape) closePreview();
         else if (e->key() == Qt::Key_Right) emit stepFile(1);
         else if (e->key() == Qt::Key_Left) emit stepFile(-1);
@@ -4840,13 +4849,16 @@ protected:
                     } else p.drawPixmap(tr, e.thumb);
                     p.restore();
                     if (e.kind == Kind::Video) {
-                        p.setBrush(QColor(0, 0, 0, 120)); p.setPen(Qt::NoPen);
-                        p.drawEllipse(box.center() + QPoint(0, -10), 15, 15);
-                        p.setBrush(Qt::white);
-                        QPolygon tri;
-                        QPoint c = box.center() + QPoint(0, -10);
-                        tri << c + QPoint(-5, -8) << c + QPoint(-5, 8) << c + QPoint(9, 0);
+                        p.save();
+                        p.setRenderHint(QPainter::Antialiasing, true);
+                        p.setBrush(QColor(0, 0, 0, 110)); p.setPen(Qt::NoPen);
+                        p.drawEllipse(box.center() + QPoint(0, -10), 19, 19);
+                        p.setBrush(QColor(255, 255, 255, 200));
+                        QPolygonF tri;
+                        QPointF c = box.center() + QPoint(0, -10);
+                        tri << c + QPointF(-6, -10) << c + QPointF(-6, 10) << c + QPointF(11, 0);
                         p.drawPolygon(tri);
+                        p.restore();
                     }
                 } else {
                     drawGeneric(p, box, e);
@@ -4892,7 +4904,7 @@ protected:
                 p.restore();
                 bool sel = m_selection.contains(i);
                 p.setPen(sel ? palette().highlight().color()
-                             : QColor(255, 255, 255, 153)); // name at 0.6 alpha
+                             : QColor(255, 255, 255, i == m_hover ? 255 : 64));
                 QString meta;
                 if (e.isDir || m_showSize) { // folder count always shown
                     if (e.isDir)
@@ -6691,6 +6703,8 @@ public:
         });
         controls->addWidget(areaBtn);
         vlay->addLayout(controls);
+        for (QWidget *w : videoPage->findChildren<QWidget *>())
+            w->setFocusPolicy(Qt::NoFocus);
         m_stack->addWidget(videoPage);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
             m_dur = dur;
@@ -7670,6 +7684,39 @@ private:
             }
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
+        edit->addAction("Preview Image Settings…", this, [this] {
+            QDialog dlg(this);
+            dlg.setWindowTitle("Preview Image Settings");
+            auto *form = new QFormLayout(&dlg);
+            QSettings st("photon", "photon");
+            auto *size = new QSpinBox(&dlg);
+            size->setRange(64, 512); size->setSuffix(" px");
+            size->setValue(st.value("thumbSize", 168).toInt());
+            form->addRow("Thumbnail size:", size);
+            auto *fmt = new QComboBox(&dlg);
+            fmt->addItems({"WEBP", "JPEG", "PNG"});
+            fmt->setCurrentText(st.value("thumbFormat", "WEBP").toString());
+            form->addRow("Format:", fmt);
+            auto *quality = new QSpinBox(&dlg);
+            quality->setRange(10, 100);
+            quality->setValue(st.value("thumbQuality", 75).toInt());
+            form->addRow("Quality:", quality);
+            auto *smooth = new QCheckBox("Bilinear filtering", &dlg);
+            smooth->setChecked(st.value("thumbSmooth", true).toBool());
+            form->addRow(smooth);
+            auto *buttons = new QDialogButtonBox(
+                QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+            form->addRow(buttons);
+            connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+            if (dlg.exec() == QDialog::Accepted) {
+                st.setValue("thumbSize", size->value());
+                st.setValue("thumbFormat", fmt->currentText());
+                st.setValue("thumbQuality", quality->value());
+                st.setValue("thumbSmooth", smooth->isChecked());
+                statusBar()->showMessage("Preview settings saved — regenerate previews to apply");
+            }
+        });
         edit->addAction("Indexing Properties…", this, [this] {
             QDialog dlg(this);
             dlg.setWindowTitle("Indexing Properties");
