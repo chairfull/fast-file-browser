@@ -2487,75 +2487,94 @@ public:
             m_sortMode = SortMode(sortVal / 2);
             m_dirsFirst = sortVal % 2;
         }
-        for (int &c : m_hiddenCounts) c = 0;
-        QElapsedTimer t; t.start();
-        QDir d(path);
-        QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
-        if (m_showHidden) filters |= QDir::Hidden;
-        QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
-        QVector<Entry> fresh;
-        fresh.reserve(infos.size());
-        for (const QFileInfo &fi : infos) {
-            if (isPackFile(fi.fileName())) continue;
-            Entry e;
-            e.name = fi.fileName(); e.path = fi.filePath(); e.isDir = fi.isDir();
-            e.size = fi.size(); e.mtime = fi.lastModified().toSecsSinceEpoch();
-            e.kind = kindOf(e.name, e.isDir);
-            if (!kindVisible(e.kind)) {
-                int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
-                        : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
-                m_hiddenCounts[cat]++;
-                continue;
+        int token = ++m_loadToken;
+        bool showHidden = m_showHidden;
+        emit status("Loading " + path + " …");
+        auto *watcher = new QFutureWatcher<QVector<Entry>>(this);
+        connect(watcher, &QFutureWatcher<QVector<Entry>>::finished,
+                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token] {
+            QVector<Entry> fresh = watcher->result();
+            watcher->deleteLater();
+            if (token != m_loadToken) return;
+            QElapsedTimer t; t.start();
+            for (int &c : m_hiddenCounts) c = 0;
+            QVector<Entry> visible;
+            for (auto &e : fresh) {
+                if (!kindVisible(e.kind)) {
+                    int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
+                            : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
+                    m_hiddenCounts[cat]++;
+                    continue;
+                }
+                visible.push_back(std::move(e));
             }
-            fresh.push_back(std::move(e));
-        }
-        sortEntries(fresh);
-        if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_entries.size()) {
-            bool same = true;
-            for (int i = 0; i < fresh.size(); ++i)
-                if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
-                    fresh[i].size != m_entries[i].size) { same = false; break; }
-            if (same) { // watcher fired on our own pack append: no-op
-                if (m_pack.fileChanged()) m_pack.load(path);
-                return;
+            fresh = std::move(visible);
+                sortEntries(fresh);
+                if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_entries.size()) {
+                    bool same = true;
+                    for (int i = 0; i < fresh.size(); ++i)
+                        if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
+                            fresh[i].size != m_entries[i].size) { same = false; break; }
+                    if (same) { // watcher fired on our own pack append: no-op
+                        if (m_pack.fileChanged()) m_pack.load(path);
+                        return;
+                    }
+                }
+                if (sameDir && !wasSearch) {
+                    auto keyOf = [](const Entry &e) {
+                        return e.name + QChar(0x1f) + QString::number(e.mtime) +
+                               QChar(0x1f) + QString::number(e.size);
+                    };
+                    QSet<QString> oldSet, newSet;
+                    for (const Entry &e : m_entries) oldSet.insert(keyOf(e));
+                    for (const Entry &e : fresh) newSet.insert(keyOf(e));
+                    if (oldSet != newSet) invalidateIndex();
+                }
+                m_searchMode = false;
+                m_searchQuery.clear();
+                m_dir = path;
+                m_preview->closePreview();
+                ++m_generation;
+                m_entries = std::move(fresh);
+                m_baseEntries = m_entries;
+                m_filterQuery.clear();
+                m_pack.load(path);
+                int cached = 0;
+                for (auto &e : m_entries)
+                    if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
+                m_selected = m_entries.isEmpty() ? -1 : 0;
+                m_anchor = m_selected;
+                m_selection.clear();
+                if (m_selected >= 0) m_selection.insert(m_selected);
+                if (resetScroll) m_offset = 0;
+                if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
+                m_watcher->addPath(path);
+                updateScroll();
+                update();
+                requestVisibleThumbs();
+                queueEmbeddings();
+                emit pathChanged(m_dir);
+                emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
+                                .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
+        });
+        watcher->setFuture(QtConcurrent::run([path, showHidden] {
+            QVector<Entry> fresh;
+            QDir d(path);
+            QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+            if (showHidden) filters |= QDir::Hidden;
+            QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
+            fresh.reserve(infos.size());
+            for (const QFileInfo &fi : infos) {
+                if (isPackFile(fi.fileName())) continue;
+                Entry e;
+                e.name = fi.fileName(); e.path = fi.filePath();
+                e.isDir = fi.isDir(); e.size = fi.size();
+                e.mtime = fi.lastModified().toSecsSinceEpoch();
+                e.kind = kindOf(e.name, e.isDir);
+                fresh.push_back(std::move(e));
             }
-        }
-        if (sameDir && !wasSearch) {
-            auto keyOf = [](const Entry &e) {
-                return e.name + QChar(0x1f) + QString::number(e.mtime) +
-                       QChar(0x1f) + QString::number(e.size);
-            };
-            QSet<QString> oldSet, newSet;
-            for (const Entry &e : m_entries) oldSet.insert(keyOf(e));
-            for (const Entry &e : fresh) newSet.insert(keyOf(e));
-            if (oldSet != newSet) invalidateIndex();
-        }
-        m_searchMode = false;
-        m_searchQuery.clear();
-        m_dir = path;
-        m_preview->closePreview();
-        ++m_generation;
-        m_entries = std::move(fresh);
-        m_baseEntries = m_entries;
-        m_filterQuery.clear();
-        m_pack.load(path);
-        int cached = 0;
-        for (auto &e : m_entries)
-            if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
-        m_selected = m_entries.isEmpty() ? -1 : 0;
-        m_anchor = m_selected;
-        m_selection.clear();
-        if (m_selected >= 0) m_selection.insert(m_selected);
-        if (resetScroll) m_offset = 0;
-        if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
-        m_watcher->addPath(path);
-        updateScroll();
-        update();
-        requestVisibleThumbs();
-        queueEmbeddings();
-        emit pathChanged(m_dir);
-        emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
-                        .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
+            return fresh;
+        }));
     }
 
     // Search: index built once per root in background, then ranked per keystroke.
@@ -2937,6 +2956,8 @@ signals:
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
     void embedProgress(int done, int total);
+    void duplicatesReady(const QHash<QString, int> &groups,
+                         const QVector<Entry> &entries);
 
 protected:
     // ---- layout helpers
@@ -4241,7 +4262,20 @@ public:
         }));
     }
     QString m_pinboardName;
+    int m_loadToken = 0;
     QString pinboardName() const { return m_pinboardName; }
+    void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
+        m_entries = entries;
+        m_baseEntries = entries;
+        m_searchMode = true;
+        m_selected = m_entries.isEmpty() ? -1 : 0;
+        m_selection.clear();
+        if (m_selected >= 0) m_selection.insert(0);
+        m_offset = 0;
+        updateScroll(); update();
+        requestVisibleThumbs();
+        emit pathChanged(label);
+    }
     void openPinboard(const QString &name = "default") {
         m_pinboardName = name;
         QJsonArray items = loadPinboard(name);
@@ -4279,7 +4313,7 @@ public:
         emit status("Finding duplicates…");
         auto *watcher = new QFutureWatcher<QHash<QString, int>>(this);
         connect(watcher, &QFutureWatcher<QHash<QString, int>>::finished,
-                this, [this, watcher] {
+                this, [this, watcher, entries] {
             m_dupGroup = watcher->result();
             watcher->deleteLater();
             QSet<int> groups;
@@ -4289,6 +4323,7 @@ public:
                 : QString("Duplicates: %1 groups, %2 files (clear filter to exit)")
                       .arg(groups.size()).arg(m_dupGroup.size()));
             applyFilters();
+            if (!m_dupGroup.isEmpty()) emit duplicatesReady(m_dupGroup, entries);
         });
         watcher->setFuture(QtConcurrent::run([entries] {
             QVector<int> idx;
@@ -5458,6 +5493,31 @@ public:
             }
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
+        connect(v, &FileView::duplicatesReady, this,
+                [this](const QHash<QString, int> &groups,
+                       const QVector<Entry> &entries) {
+            QMap<int, QVector<Entry>> byGroup;
+            for (const Entry &e : entries)
+                if (groups.contains(e.path)) byGroup[groups[e.path]].push_back(e);
+            QVector<Entry> reps, all;
+            for (auto &members : byGroup) {
+                reps.push_back(members.first());
+                for (auto &e : members) all.push_back(e);
+            }
+            auto *split = new QSplitter(Qt::Vertical, this);
+            auto *top = new FileView(split);
+            auto *bottom = new FileView(split);
+            split->addWidget(top);
+            split->addWidget(bottom);
+            int idx = m_tabs->addTab(split, "⧉ Duplicates");
+            m_tabs->setCurrentIndex(idx);
+            top->setVirtualEntries(reps, "⧉ Duplicates");
+            bottom->setVirtualEntries(all, "⧉ Duplicates");
+            statusBar()->showMessage(
+                QString("Duplicates: %1 groups — top: one per group, "
+                        "bottom: all copies. Hover to compare.")
+                    .arg(byGroup.size()));
+        });
         connect(v, &FileView::similarityChanged, this,
                 [this](const QString &p, const QPixmap &thumb) {
             if (p.isEmpty()) { m_simChip->hide(); return; }
