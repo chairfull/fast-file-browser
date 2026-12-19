@@ -1521,6 +1521,7 @@ struct Entry {
     qint64 dirCount = -1; // recursive file count for folders, -1 unknown
     bool countRequested = false;
     QVector<float> dinoEmb, clipEmb;
+    QVector<QVector<float>> faceEmbs; // SFace identity vectors
     QString ocrText; // lowercased OCR text, cached in .ocr.pack
     bool embRequested = false;
 };
@@ -2905,10 +2906,11 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
-        PreviewPack dinoPack, clipPack, ocrPack;
+        PreviewPack dinoPack, clipPack, ocrPack, facePack;
         dinoPack.load(m_dir, ".embeddings-dino.pack");
         clipPack.load(m_dir, ".embeddings-clip.pack");
         ocrPack.load(m_dir, ".ocr.pack");
+        facePack.load(m_dir, ".face.pack");
         quint64 gen = ++m_embGen;
         m_embLoadedDir = m_dir;
         QString dir = m_dir;
@@ -2919,6 +2921,18 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
             e.clipEmb = embFromBytes(clipPack.readRaw(e.name, e.mtime, e.size));
             if (e.ocrText.isEmpty())
                 e.ocrText = QString::fromUtf8(ocrPack.readRaw(e.name, e.mtime, e.size));
+            if (e.faceEmbs.isEmpty()) {
+                QByteArray raw = facePack.readRaw(e.name, e.mtime, e.size);
+                if (!raw.isEmpty() && raw != "[]") {
+                    for (const QJsonValue &fv :
+                         QJsonDocument::fromJson(raw).array()) {
+                        QVector<float> v;
+                        for (const QJsonValue &x : fv.toArray())
+                            v.push_back(float(x.toDouble()));
+                        if (!v.isEmpty()) e.faceEmbs.push_back(v);
+                    }
+                }
+            }
             ++m_embTotal;
             bool folderAllowed = folderIndexingAllowed(m_dir);
             bool needDino = g_indexingEnabled && folderAllowed && e.dinoEmb.isEmpty() &&
@@ -2929,11 +2943,13 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             Embed::modelAvailable(Embed::Model::Clip);
             bool needOcr = g_indexingEnabled && folderAllowed && e.ocrText.isEmpty() &&
                            e.kind == Kind::Image && tesseractAvailable();
-            if (!needDino && !needClip && !needOcr) { ++m_embDone; continue; }
+            bool needFace = g_indexingEnabled && folderAllowed &&
+                            e.faceEmbs.isEmpty() && Embed::faceModelsAvailable();
+            if (!needDino && !needClip && !needOcr && !needFace) { ++m_embDone; continue; }
             QString path = e.path, name = e.name;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
-            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr] {
+            m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace] {
                 if (gen != m_embGen) return;
                 QElapsedTimer indexTimer; indexTimer.start();
                 QImage img = kind == Kind::Image ? decodeImage(path, g_indexDecodeSize)
@@ -2944,11 +2960,15 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                 }
                 if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
+                QVector<QVector<float>> faceEmbs;
+                if (needFace && !img.isNull())
+                    for (const Embed::Face &f : Embed::faces(img))
+                        if (!f.emb.isEmpty()) faceEmbs.push_back(f.emb);
                 QString ocr = needOcr ? ocrImage(path) : QString();
                 if (needOcr && ocr.isEmpty()) ocr = " "; // checked, no text
                 g_indexMsTotal += indexTimer.elapsed();
                 ++g_indexCount;
-                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr] {
+                QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, dino, clip, ocr, faceEmbs, needFace] {
                     if (gen != m_embGen) return;
                     if (!dino.isEmpty()) {
                         PreviewPack p; p.load(dir, ".embeddings-dino.pack");
@@ -2961,6 +2981,17 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     if (!ocr.isEmpty()) {
                         PreviewPack p; p.load(dir, ".ocr.pack");
                         p.append(name, mtime, size, ocr.toUtf8());
+                    }
+                    if (needFace) {
+                        QJsonArray arr;
+                        for (const auto &v : faceEmbs) {
+                            QJsonArray fv;
+                            for (float x : v) fv.append(double(x));
+                            arr.append(fv);
+                        }
+                        PreviewPack p; p.load(dir, ".face.pack");
+                        p.append(name, mtime, size,
+                                 QJsonDocument(arr).toJson(QJsonDocument::Compact));
                     }
                     {   // provenance: which models/settings produced this data
                         QJsonObject meta;
@@ -2978,6 +3009,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                 if (!dino.isEmpty()) e.dinoEmb = dino;
                                 if (!clip.isEmpty()) e.clipEmb = clip;
                                 if (!ocr.isEmpty()) e.ocrText = ocr;
+                                if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
                             }
                     ++m_embDone;
                     update();
@@ -2994,6 +3026,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         for (auto &e : m_entries)
             if (const Entry *b = byPath.value(e.path, nullptr)) {
                 e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.ocrText = b->ocrText;
+                e.faceEmbs = b->faceEmbs;
             }
         if (!g_indexingEnabled) emit embedProgress(-2, -2);
         else if (!Embed::available()) emit embedProgress(-1, -1);
@@ -3817,6 +3850,19 @@ protected:
             watcher->setFuture(QtConcurrent::run([path = e.path] { return pinboardAdd(path); }));
         });
         menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+        if (!e.faceEmbs.isEmpty())
+            menu.addAction("👤 Find This Person", this, [this, e] {
+                QVector<float> ref = e.faceEmbs.first();
+                QVector<Entry> hits;
+                for (const Entry &en : m_baseEntries)
+                    for (const auto &v : en.faceEmbs)
+                        if (Embed::cosine(ref, v) > 0.36f) {
+                            hits.push_back(en);
+                            break;
+                        }
+                setVirtualEntries(hits, "👤 Person");
+                emit status(QString("Person: %1 matches in folder").arg(hits.size()));
+            });
         if (e.kind == Kind::Image || e.kind == Kind::Video)
             menu.addAction("🧠 Force Re-index (tags)", this, [this, e] {
                 // Single file only, regardless of the indexing toggle.
