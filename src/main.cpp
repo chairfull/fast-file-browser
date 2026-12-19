@@ -4274,34 +4274,47 @@ public:
         emit pathChanged("📌 " + name);
     }
     void findDuplicates() {
-        // Group by DINO embedding cosine; works for videos too (poster frame).
-        QVector<int> idx;
-        for (int i = 0; i < m_baseEntries.size(); ++i)
-            if (!m_baseEntries[i].dinoEmb.isEmpty()) idx.push_back(i);
-        QVector<int> groupOf(m_baseEntries.size(), -1);
-        int groups = 0;
-        for (int a = 0; a < idx.size(); ++a) {
-            if (groupOf[idx[a]] >= 0) continue;
-            QVector<int> members{idx[a]};
-            for (int b = a + 1; b < idx.size(); ++b) {
-                if (groupOf[idx[b]] >= 0) continue;
-                if (Embed::cosine(m_baseEntries[idx[a]].dinoEmb,
-                                  m_baseEntries[idx[b]].dinoEmb) > 0.92f)
-                    members.push_back(idx[b]);
+        // Async: O(n^2) cosine must never lock the UI.
+        QVector<Entry> entries = m_baseEntries;
+        emit status("Finding duplicates…");
+        auto *watcher = new QFutureWatcher<QHash<QString, int>>(this);
+        connect(watcher, &QFutureWatcher<QHash<QString, int>>::finished,
+                this, [this, watcher] {
+            m_dupGroup = watcher->result();
+            watcher->deleteLater();
+            QSet<int> groups;
+            for (int g : m_dupGroup) groups.insert(g);
+            emit status(groups.isEmpty()
+                ? "No duplicates found (folder must be indexed)"
+                : QString("Duplicates: %1 groups, %2 files (clear filter to exit)")
+                      .arg(groups.size()).arg(m_dupGroup.size()));
+            applyFilters();
+        });
+        watcher->setFuture(QtConcurrent::run([entries] {
+            QVector<int> idx;
+            for (int i = 0; i < entries.size(); ++i)
+                if (!entries[i].dinoEmb.isEmpty()) idx.push_back(i);
+            QVector<int> groupOf(entries.size(), -1);
+            int groups = 0;
+            for (int a = 0; a < idx.size(); ++a) {
+                if (groupOf[idx[a]] >= 0) continue;
+                QVector<int> members{idx[a]};
+                for (int b = a + 1; b < idx.size(); ++b) {
+                    if (groupOf[idx[b]] >= 0) continue;
+                    if (Embed::cosine(entries[idx[a]].dinoEmb,
+                                      entries[idx[b]].dinoEmb) > 0.92f)
+                        members.push_back(idx[b]);
+                }
+                if (members.size() > 1) {
+                    for (int m : members) groupOf[m] = groups;
+                    ++groups;
+                }
             }
-            if (members.size() > 1) {
-                for (int m : members) groupOf[m] = groups;
-                ++groups;
-            }
-        }
-        m_dupGroup.clear();
-        int dupFiles = 0;
-        for (int i = 0; i < m_baseEntries.size(); ++i)
-            if (groupOf[i] >= 0) { m_dupGroup[m_baseEntries[i].path] = groupOf[i]; ++dupFiles; }
-        emit status(groups ? QString("Duplicates: %1 groups, %2 files (clear filter to exit)")
-                                 .arg(groups).arg(dupFiles)
-                           : "No duplicates found (folder must be indexed)");
-        applyFilters();
+            QHash<QString, int> out;
+            for (int i = 0; i < entries.size(); ++i)
+                if (groupOf[i] >= 0) out[entries[i].path] = groupOf[i];
+            return out;
+        }));
     }
     void compactPack() {
         // Rewrite .photon.pack keeping only the latest record per key.
