@@ -1525,6 +1525,24 @@ protected:
     }
 };
 
+class AlphaLabel : public QLabel {
+public:
+    using QLabel::QLabel;
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(rect(), Qt::transparent);
+        p.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        if (!pixmap().isNull())
+            p.drawPixmap((width() - pixmap().width()) / 2,
+                         (height() - pixmap().height()) / 2, pixmap());
+        else if (!text().isEmpty()) {
+            p.setPen(Qt::white);
+            p.drawText(rect(), Qt::AlignCenter | Qt::TextWordWrap, text());
+        }
+    }
+};
 class HoverPreview : public QWidget {
     Q_OBJECT
 public:
@@ -1544,7 +1562,7 @@ public:
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(0, 0, 0, 0);
         lay->setSpacing(0);
-        m_image = new QLabel(this);
+        m_image = new AlphaLabel(this);
         m_image->setAutoFillBackground(false);
         setAutoFillBackground(false);
         m_image->setAlignment(Qt::AlignCenter);
@@ -1593,6 +1611,13 @@ public:
         return m_mpv;
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setCompositionMode(QPainter::CompositionMode_Source);
+        p.fillRect(rect(), Qt::transparent);
+    }
+public:
     void followCursor(const QPoint &c) { if (isVisible()) placeAt(c); }
     // Q flip horizontal, W flip vertical, E rotate 90, I invert.
     // Reset on every new preview; never preserved.
