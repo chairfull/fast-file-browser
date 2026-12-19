@@ -143,11 +143,11 @@ static bool g_treeActive = false;
 // Per-folder indexing opt-out (tab right-click). Default: index.
 static bool folderIndexingAllowed(const QString &dir) {
     return QSettings("photon", "photon")
-        .value("noIndex/" + QString::number(qHash(dir)), false).toBool() == false;
+        .value("indexOptIn/" + QString::number(qHash(dir)), false).toBool();
 }
 static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
     QSettings("photon", "photon")
-        .setValue("noIndex/" + QString::number(qHash(dir)), !allowed);
+        .setValue("indexOptIn/" + QString::number(qHash(dir)), allowed);
 }
 static QVector<QVector<float>> g_labelEmbs;
 static QMutex g_labelMutex;
@@ -2926,8 +2926,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         return QByteArray(reinterpret_cast<const char *>(v.constData()),
                           v.size() * int(sizeof(float)));
     }
-    void queueEmbeddings() {
-        if (m_searchMode || !isVisible()) return;
+    void queueEmbeddings(bool background = false) {
+        if (m_searchMode || (!background && !isVisible())) return;
         if (m_embLoadedDir == m_dir && m_embTotal > 0 &&
             m_embDone >= m_embTotal) return; // tab swap: already loaded
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
@@ -5641,6 +5641,16 @@ public:
             m_focus->openFocus(e);
         });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
+            // Idle: active folder done -> index other open folders.
+            if (total >= 0 && done >= total && g_indexingEnabled) {
+                bool started = false;
+                forEachView([&](FileView *o) {
+                    if (!started && o != v && folderIndexingAllowed(o->dir())) {
+                        o->queueEmbeddings(true);
+                        started = true;
+                    }
+                });
+            }
             if (v != view()) return;
             if (total == -2) m_embLabel->setText("🧠 indexing off");
             else if (total < 0) m_embLabel->setText("🧠 no models");
@@ -5751,7 +5761,10 @@ private:
 protected:
     void refreshEmbTooltip() {
         QStringList lines;
+        QSet<QString> seenDirs;
         forEachView([&](FileView *v) {
+            if (seenDirs.contains(v->dir())) return;
+            seenDirs.insert(v->dir());
             if (v->embTotal() > 0 && v->embDone() < v->embTotal()) {
                 int remaining = v->embTotal() - v->embDone();
                 QString eta;
