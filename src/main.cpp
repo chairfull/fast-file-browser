@@ -2764,7 +2764,13 @@ public:
             semQuery = m_filterQuery.trimmed(); // plain words search meaning too
         if (!semQuery.isEmpty()) semEmb = Embed::textEnsemble(semQuery);
         for (Entry e : m_baseEntries) {
-            if (indexedOnly && e.dinoEmb.isEmpty() && e.clipEmb.isEmpty())
+            // Default: semantic/tag/similarity filtering skips unindexed
+            // media (name-only matches for other kinds still show).
+            bool semanticFilter = indexedOnly || !semEmb.isEmpty() ||
+                                  !tagTokens.isEmpty() || m_simActive;
+            if (semanticFilter &&
+                (e.kind == Kind::Image || e.kind == Kind::Video) &&
+                e.dinoEmb.isEmpty() && e.clipEmb.isEmpty())
                 continue;
             float score = 1.0f;
             if (!tokens.isEmpty()) {
