@@ -3569,6 +3569,31 @@ public:
                 ++m_filterGen; ++m_searchGen;
                 m_filterPending = false;
                 m_pack = std::move(loadedPack);
+                {
+                    QString pdir = path;
+                    int ptoken = token;
+                    auto *pw = new QFutureWatcher<PreviewPack>(this);
+                    connect(pw, &QFutureWatcher<PreviewPack>::finished, this,
+                            [this, pw, ptoken] {
+                        PreviewPack pk = pw->result();
+                        pw->deleteLater();
+                        if (ptoken != m_loadToken) return;
+                        m_pack = std::move(pk);
+                        requestVisibleThumbs();
+                        queueEmbeddings();
+                        update();
+                    });
+                    static QThreadPool *packPool = [] {
+                        auto *p = new QThreadPool;
+                        p->setMaxThreadCount(2);
+                        return p;
+                    }();
+                    pw->setFuture(QtConcurrent::run(packPool, [pdir] {
+                        PreviewPack pk;
+                        pk.load(pdir);
+                        return pk;
+                    }));
+                }
                 int cached = 0;
                 for (auto &e : m_entries)
                     if ((e.kind == Kind::Image || e.kind == Kind::Video) && m_pack.has(e.name, e.mtime, e.size)) ++cached;
@@ -3659,7 +3684,12 @@ public:
             }
             sortEntries(visible, sortMode, dirsFirst);
             res.entries = std::move(visible);
-            res.pack.load(path); // pack index parse stays off the UI thread
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                qWarning() << "[load] listed" << path << visible.size();
+            // Pack parse NOT in listing path: huge packs must not delay
+            // showing files. Loaded async after listing lands.
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                qWarning() << "[load] pack deferred" << path;
             return res;
         }));
     }
