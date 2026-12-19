@@ -1521,7 +1521,33 @@ struct IndexEntry {
     Kind kind = Kind::Other;
     QVector<float> clipEmb; QString ocrText;
 };
+static float halfToFloat(quint16 h) {
+    quint32 sign = quint32(h & 0x8000) << 16;
+    quint32 exp = (h >> 10) & 0x1f;
+    quint32 frac = h & 0x3ff;
+    quint32 bits;
+    if (exp == 0) bits = sign; // flush subnormal to zero: embeddings ~0 there
+    else if (exp == 31) bits = sign | 0x7f800000 | (frac << 13);
+    else bits = sign | ((exp + 112) << 23) | (frac << 13);
+    float f; memcpy(&f, &bits, 4); return f;
+}
+static quint16 floatToHalf(float f) {
+    quint32 bits; memcpy(&bits, &f, 4);
+    quint32 sign = (bits >> 16) & 0x8000;
+    int exp = int((bits >> 23) & 0xff) - 112;
+    quint32 frac = bits & 0x7fffff;
+    if (exp <= 0) return quint16(sign);
+    if (exp >= 31) return quint16(sign | 0x7c00);
+    return quint16(sign | (quint32(exp) << 10) | (frac >> 13));
+}
 static QVector<float> embFromBytesFwd(const QByteArray &b) {
+    if (b.startsWith("H1")) { // fp16 records (half the pack size)
+        int n = (b.size() - 2) / 2;
+        QVector<float> v(n);
+        const quint16 *p = reinterpret_cast<const quint16 *>(b.constData() + 2);
+        for (int i = 0; i < n; ++i) v[i] = halfToFloat(p[i]);
+        return v;
+    }
     QVector<float> v(int(b.size() / sizeof(float)));
     memcpy(v.data(), b.constData(), v.size() * sizeof(float));
     return v;
@@ -4517,8 +4543,11 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         return v;
     }
     static QByteArray embToBytes(const QVector<float> &v) {
-        return QByteArray(reinterpret_cast<const char *>(v.constData()),
-                          v.size() * int(sizeof(float)));
+        QByteArray b("H1", 2);
+        b.resize(2 + v.size() * 2);
+        quint16 *p = reinterpret_cast<quint16 *>(b.data() + 2);
+        for (int i = 0; i < v.size(); ++i) p[i] = floatToHalf(v[i]);
+        return b;
     }
     struct EmbScanItem {
         int index = -1;
@@ -4535,7 +4564,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         if (m_embLoadedDir == m_dir && m_embScanComplete &&
             m_embDone >= m_embTotal) return; // tab swap: already loaded
                                                // (incl. zero-media folders)
-        if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
+        if (m_embIndexing) return; // jobs actually queued
         if (m_embScanDir == m_dir) return; // cache scan already running
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
@@ -4610,7 +4639,10 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                          e.kind == Kind::Image;
                     const bool needFace = canFace && e.faceEmbs.isEmpty() &&
                                           !(it.faceChecked && it.faces.isEmpty());
-                    if (!needDino && !needClip && !needOcr && !needFace) { ++done; continue; }
+                    if (!needDino && !needClip && !needOcr && !needFace) {
+                        if (!e.dinoEmb.isEmpty() || !e.clipEmb.isEmpty()) ++done;
+                        continue;
+                    }
                     const QString path = e.path, name = e.name;
                     const qint64 mtime = e.mtime, size = e.size;
                     const Kind kind = e.kind;
@@ -4730,7 +4762,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                     break;
                                 }
                             ++m_embDone;
-                            if (m_embDone >= m_embTotal) hashCacheFlushAsync();
+                            if (m_embDone >= m_embTotal) { m_embIndexing = false; hashCacheFlushAsync(); }
                             if (!dirty.isEmpty()) update(dirty);
                             emit embedProgress(m_embDone, m_embTotal);
                             if ((m_simActive || m_filterQuery.contains("sem:")) &&
@@ -4740,6 +4772,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     });
                 }
                 m_embDone = done; m_embTotal = total;
+                m_embIndexing = done < total && (canDino || canClip || canOcr || canFace);
                 m_embScanComplete = true; // even when total == 0: don't rescan
                 // Mirror loaded embeddings into visible entries.
                 QHash<QString, const Entry *> byPath;
@@ -4752,6 +4785,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     }
                 if (!indexOn) emit embedProgress(-2, -2);
                 else if (!haveModels) emit embedProgress(-1, -1);
+                else if (!canDino && !canClip && done < total)
+                    emit embedProgress(-3, -3); // gated: folder opt-in / variant
                 else emit embedProgress(m_embDone, m_embTotal);
                 update();
             }, Qt::QueuedConnection);
@@ -6431,6 +6466,7 @@ private:
     QThreadPool m_countPool;
     QThreadPool m_embPool;
     int m_embDone = 0, m_embTotal = 0;
+    bool m_embIndexing = false;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
     std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<quint64> m_generation{0};
@@ -7666,7 +7702,8 @@ public:
                 });
             }
             if (v != view()) return;
-            if (total == -2) m_embLabel->setText("🧠 indexing off");
+            if (total == -3) m_embLabel->setText("🧠 folder not opted in (right-click tab)");
+            else if (total == -2) m_embLabel->setText("🧠 indexing off");
             else if (total < 0) m_embLabel->setText("🧠 no models");
             else if (total == 0) m_embLabel->clear();
             else {
