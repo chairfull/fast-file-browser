@@ -3773,12 +3773,13 @@ public:
                m_textPool.activeThreadCount() == 0 &&
                m_pool.activeThreadCount() == 0 &&
                m_queryPool.activeThreadCount() == 0 &&
+               m_facePool.activeThreadCount() == 0 &&
                m_countPool.activeThreadCount() == 0;
     }
     void prepareClose() {
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
-        m_embPool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
+        m_embPool.clear(); m_facePool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
         m_preview->closePreview();
     }
     ~FileView() override {
@@ -3787,6 +3788,7 @@ public:
         ++m_embGen;
         ++m_generation;
         m_embPool.clear();
+        m_facePool.clear();
         m_textPool.clear();
         m_pool.clear();
         m_countPool.clear();
@@ -4717,6 +4719,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         }
         const QString dir = m_dir;
         const quint64 gen = ++m_embGen;
+        m_embPending = 0;
         m_embLoadedDir = dir;
         m_embScanDir = dir;
         m_embScanComplete = false;
@@ -4795,6 +4798,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     const qint64 mtime = e.mtime, size = e.size;
                     const Kind kind = e.kind;
                     const QString dinoVar = dinoVariant(), clipVar = clipVariant();
+                    ++m_embPending;
                     m_embPool.start([this, gen, dir, path, name, mtime, size, kind, needDino, needClip, needOcr, needFace, dinoVar, clipVar] {
                         if (gen != m_embGen.load()) return;
                         QElapsedTimer indexTimer; indexTimer.start();
@@ -4909,6 +4913,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                         ++g_indexCount;
                         QMetaObject::invokeMethod(this, [this, gen, dir, path, name, mtime, size, kind, dino, clip, ocr, faceEmbs, needFace] {
                             if (gen != m_embGen.load()) return;
+                            decPending(m_embPending);
                             if (!dino.isEmpty())
                                 PreviewPack::appendAsyncTo(dir, ".embeddings-dino.pack",
                                                             name, mtime, size, embToBytes(dino));
@@ -4919,8 +4924,17 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                 PreviewPack::appendAsyncTo(dir, ".ocr.pack",
                                                             name, mtime, size, ocr.toUtf8());
                             if (needFace && faceEmbs.isEmpty()) {
-                                // Deferred low-priority face pass.
+                                // Deferred low-priority face pass. A
+                                // separate pool alone still runs faces
+                                // concurrently with CLIP (both ONNX,
+                                // up to 2x inference threads on an old
+                                // CPU), so wait until this view's
+                                // embedding queue has fully drained:
+                                // tags first, faces afterwards.
                                 m_facePool.start([this, gen, dir, path, name, mtime, size, kind] {
+                                    while (gen == m_embGen.load() &&
+                                           m_embPending.load() > 0)
+                                        QThread::msleep(50);
                                     if (gen != m_embGen.load()) return;
                                     QImage fimg = kind == Kind::Image
                                         ? decodeImage(path, 768) : makeVideoPoster(path);
@@ -6437,6 +6451,8 @@ public:
     void stopIndexing() {
         ++m_embGen;
         m_embPool.clear();
+        m_facePool.clear();
+        m_embPending = 0;
         m_embScanDir.clear();
         m_embScanComplete = false;
         m_embDone = m_embTotal = 0;
@@ -6802,6 +6818,11 @@ private:
     bool m_menuOpen = false;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
     std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
+    std::atomic<int> m_embPending{0};  // queued+running embedding jobs (this view)
+    static void decPending(std::atomic<int> &c) {
+        int v = c.load();
+        while (v > 0 && !c.compare_exchange_weak(v, v - 1)) {}
+    }
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
@@ -7793,7 +7814,9 @@ public:
         auto dirsOf = [](QTabWidget *tw) {
             QStringList out;
             for (int i = 0; i < tw->count(); ++i)
-                if (auto *v = static_cast<FileView *>(tw->widget(i))) out << v->dir();
+                if (auto *v = qobject_cast<FileView *>(tw->widget(i));
+                    v && !v->dir().isEmpty())
+                    out << v->dir();
             return out;
         };
         settings.setValue("session/left", dirsOf(m_tabs));
