@@ -350,12 +350,17 @@ struct PackDirLock {
         QByteArray p = QFile::encodeName(dir);
         fd = ::open(p.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (fd < 0) return;
-        while (::flock(fd, shared ? LOCK_SH : LOCK_EX) != 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            fd = -1;
-            break;
+        // Bounded wait: a wedged holder (crashed/old Photon, stuck writer)
+        // must never hang folder opening forever.
+        for (int i = 0; i < 100; ++i) {
+            if (::flock(fd, (shared ? LOCK_SH : LOCK_EX) | LOCK_NB) == 0)
+                return;
+            if (errno != EWOULDBLOCK && errno != EINTR) break;
+            struct timespec ts {0, 10 * 1000 * 1000};
+            nanosleep(&ts, nullptr);
         }
+        ::close(fd);
+        fd = -1;
     }
     ~PackDirLock() {
         if (fd >= 0) {
