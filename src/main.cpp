@@ -3980,6 +3980,11 @@ public:
                 m_countPool.clear(); // previous folder's queued counts
                 m_entries = std::move(fresh);
                 m_baseEntries = m_entries;
+                // Fresh entries have no embeddings/dots: force rescan
+                // of cached records even when revisiting same folder.
+                m_embLoadedDir.clear();
+                m_embScanComplete = false;
+                m_embDone = m_embTotal = 0;
                 m_filterQuery.clear();
                 // Any search/filter worker still scoring the previous
                 // folder must never land over this listing.
