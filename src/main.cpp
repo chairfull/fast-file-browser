@@ -3744,7 +3744,7 @@ public:
             }
             requestVisibleThumbs();
         });
-        m_pool.setMaxThreadCount(2);
+        m_pool.setMaxThreadCount(4); // icons first-class
         m_countPool.setMaxThreadCount(1); // visible-only work, capped: heat budget
         m_embPool.setMaxThreadCount(1);
         m_facePool.setMaxThreadCount(1); // low priority, after CLIP/DINO
@@ -4021,9 +4021,14 @@ public:
                                 doCompact = true;
                             }
                         }
-                        if (doCompact) compactPackFile(packPath, true);
                         PreviewPack pk;
-                        pk.load(pdir);
+                        pk.load(pdir); // icons first: compact after load
+                        if (doCompact)
+                            QTimer::singleShot(5000, qApp, [packPath] {
+                                (void)QtConcurrent::run([packPath] {
+                                    compactPackFile(packPath, true);
+                                });
+                            });
                         return pk;
                     }));
                 }
