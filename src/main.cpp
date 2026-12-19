@@ -168,7 +168,7 @@ static bool folderIndexingAllowed(const QString &dir) {
         settings.remove(oldKey);
         return allowed;
     }
-    return true;
+    return false; // opt-in per folder (user decision Dec 18)
 }
 static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
     QSettings settings("photon", "photon");
