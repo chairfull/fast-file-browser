@@ -331,9 +331,13 @@ float cosine(const QVector<float> &a, const QVector<float> &b) {
     return float(s); // both L2-normalized
 }
 // ---- YuNet face detection + SFace recognition ---------------------------
-// YuNet (OpenCV zoo): input [1,3,320,320] BGR 0..255 (stretch resize, as
-// FaceDetectorYN does); outputs cls/obj/bbox/kps per stride 8/16/32.
-// SFace: 112x112 landmark-aligned crop, RGB (x-127.5)/128, 128-d output.
+// YuNet (OpenCV zoo 2023mar): input [1,3,640,640] BGR 0..255 (stretch
+// resize) -- the exported model has FIXED 640
+// dims; feeding 320 made every Run fail and detection silently return
+// no faces. Outputs cls/obj/bbox/kps per stride 8/16/32.
+// SFace: 112x112 landmark-aligned crop, RGB raw 0..255 (normalisation is
+// baked into the model; (x-127.5)/128 made every identity vector nearly
+// identical, cosine ~0.96 between different people), 128-d output.
 bool faceModelsAvailable() {
     return QFile::exists(modelPath("yunet.onnx")) &&
            QFile::exists(modelPath("sface.onnx"));
@@ -445,7 +449,7 @@ static QVector<float> alignFace(const QImage &rgb, const QPointF kps[5]) {
             for (int c = 0; c < 3; ++c) {
                 double v = (r0[x0 * 3 + c] * (1 - fx) + r0[x1 * 3 + c] * fx) * (1 - fy) +
                            (r1[x0 * 3 + c] * (1 - fx) + r1[x1 * 3 + c] * fx) * fy;
-                out[c * 112 * 112 + y * 112 + x] = float((v - 127.5) / 128.0);
+                out[c * 112 * 112 + y * 112 + x] = float(v); // SFace: raw RGB 0..255
             }
         }
     }
@@ -457,10 +461,22 @@ QVector<Face> faces(const QImage &img) {
     QMutexLocker lock(&g_mutex);
     OrtSession *det = session(g_yunet, "yunet.onnx");
     if (!det) return result;
-    const int S = 320;
+    const int S = 640; // fixed input size of face_detection_yunet_2023mar
     QImage rgb = img.convertToFormat(QImage::Format_RGB888);
-    QImage small = rgb.scaled(S, S, Qt::IgnoreAspectRatio,
-                              Qt::SmoothTransformation);
+    // Letterbox (preserve aspect) instead of stretch: wide group photos
+    // otherwise squash faces until YuNet misses them.
+    double lbScale = qMin(double(S) / rgb.width(), double(S) / rgb.height());
+    int lbW = qMax(1, qRound(rgb.width() * lbScale));
+    int lbH = qMax(1, qRound(rgb.height() * lbScale));
+    int lbX = (S - lbW) / 2, lbY = (S - lbH) / 2;
+    QImage small(S, S, QImage::Format_RGB888);
+    small.fill(Qt::black);
+    {
+        QImage scaled = rgb.scaled(lbW, lbH, Qt::IgnoreAspectRatio,
+                                   Qt::SmoothTransformation);
+        for (int y = 0; y < lbH; ++y)
+            memcpy(small.scanLine(lbY + y) + lbX * 3, scaled.constScanLine(y), lbW * 3);
+    }
     QVector<float> input(3 * S * S);
     for (int y = 0; y < S; ++y) {
         const uchar *line = small.constScanLine(y);
@@ -470,7 +486,7 @@ QVector<Face> faces(const QImage &img) {
     }
     auto outs = runMulti(det, input, S, S);
     if (outs.isEmpty()) return result;
-    double sx = double(rgb.width()) / S, sy = double(rgb.height()) / S;
+    double sx = 1.0 / lbScale, sy = 1.0 / lbScale;
     QVector<RawFace> raw;
     for (int stride : {8, 16, 32}) {
         const QVector<float> &cls = outs.value(QString("cls_%1").arg(stride));
@@ -492,10 +508,11 @@ QVector<Face> faces(const QImage &img) {
             float h = std::exp(bbox[i * 4 + 3]) * stride;
             RawFace f;
             f.score = score;
-            f.box = QRectF((cx - w / 2) * sx, (cy - h / 2) * sy, w * sx, h * sy);
+            f.box = QRectF((cx - w / 2 - lbX) * sx, (cy - h / 2 - lbY) * sy,
+                           w * sx, h * sy);
             for (int k = 0; k < 5; ++k)
-                f.kps[k] = QPointF((col + kps[i * 10 + k * 2]) * stride * sx,
-                                   (row + kps[i * 10 + k * 2 + 1]) * stride * sy);
+                f.kps[k] = QPointF(((col + kps[i * 10 + k * 2]) * stride - lbX) * sx,
+                                   ((row + kps[i * 10 + k * 2 + 1]) * stride - lbY) * sy);
             raw.push_back(f);
         }
     }

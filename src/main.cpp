@@ -4746,26 +4746,21 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                 if (it.clip.size() < 16) it.clip.clear();
                 it.ocr = QString::fromUtf8(ocrPack.readRaw(it.name, it.mtime, it.size));
                 QByteArray raw = facePack.readRaw(it.name, it.mtime, it.size);
-                if (!raw.isEmpty()) {
+                // Only F2 records count: F1/JSON records predate the YuNet
+                // input-size fix, when detection always returned no faces,
+                // so their "checked, none" (and any vectors) are stale and
+                // must re-detect once instead of blocking forever.
+                if (raw.startsWith("F2") && raw.size() >= 3) {
                     it.faceChecked = true; // checked marker, maybe no faces
-                    if (raw.startsWith("F1") && raw.size() >= 3) {
-                        int count = quint8(raw[2]); int off = 3;
-                        for (int fi = 0; fi < count && off + 2 <= raw.size(); ++fi) {
-                            quint16 dim; memcpy(&dim, raw.constData() + off, 2); off += 2;
-                            QVector<float> v;
-                            for (int k = 0; k < dim && off + 2 <= raw.size(); ++k) {
-                                quint16 h; memcpy(&h, raw.constData() + off, 2); off += 2;
-                                v.push_back(halfToFloat(h));
-                            }
-                            if (!v.isEmpty()) it.faces.push_back(v);
+                    int count = quint8(raw[2]); int off = 3;
+                    for (int fi = 0; fi < count && off + 2 <= raw.size(); ++fi) {
+                        quint16 dim; memcpy(&dim, raw.constData() + off, 2); off += 2;
+                        QVector<float> v;
+                        for (int k = 0; k < dim && off + 2 <= raw.size(); ++k) {
+                            quint16 h; memcpy(&h, raw.constData() + off, 2); off += 2;
+                            v.push_back(halfToFloat(h));
                         }
-                    } else if (raw != "[]") {
-                        for (const QJsonValue &fv : QJsonDocument::fromJson(raw).array()) {
-                            QVector<float> v;
-                            for (const QJsonValue &x : fv.toArray())
-                                v.push_back(float(x.toDouble()));
-                            if (!v.isEmpty()) it.faces.push_back(v);
-                        }
+                        if (!v.isEmpty()) it.faces.push_back(v);
                     }
                 }
             }
@@ -4925,7 +4920,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                                             name, mtime, size, ocr.toUtf8());
                             if (needFace) {
                                 // Binary face vectors (was JSON, ~10x bigger).
-                                QByteArray fb("F1", 2);
+                                // F2 = written by the fixed detector.
+                                QByteArray fb("F2", 2);
                                 fb.append(char(faceEmbs.size()));
                                 for (const auto &v : faceEmbs) {
                                     quint16 dim = quint16(v.size());
@@ -5994,7 +5990,7 @@ protected:
                     QVector<QVector<float>> embs;
                     for (auto &f : faces) if (!f.emb.isEmpty()) embs.push_back(f.emb);
                     QMetaObject::invokeMethod(this, [this, dir, path, name, mtime, size, embs] {
-                        QByteArray fb("F1", 2);
+                        QByteArray fb("F2", 2);
                         fb.append(char(embs.size()));
                         for (const auto &v : embs) {
                             quint16 dim = quint16(v.size());
