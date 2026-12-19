@@ -3579,7 +3579,13 @@ public:
                     emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
                                     .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
         });
-        watcher->setFuture(QtConcurrent::run(
+        // Dedicated pool: listing must never queue behind indexing/thumbs.
+        static QThreadPool *listPool = [] {
+            auto *p = new QThreadPool;
+            p->setMaxThreadCount(2);
+            return p;
+        }();
+        watcher->setFuture(QtConcurrent::run(listPool,
             [path, showHidden, catMask, sortMode, dirsFirst] {
             ListedFolder res;
             QVector<Entry> fresh;
