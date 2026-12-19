@@ -5263,6 +5263,8 @@ public:
             if (view()) view()->queueEmbeddings();
         });
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
+        for (QPushButton *b : findChildren<QPushButton *>())
+            b->setFocusPolicy(Qt::NoFocus);
         statusBar()->showMessage("Photon ready");
     }
     bool restoreSession() {
@@ -5631,9 +5633,18 @@ protected:
         QStringList lines;
         forEachView([&](FileView *v) {
             if (v->embTotal() > 0 && v->embDone() < v->embTotal())
-                lines << QString("%1 — %2 of %3 done, %4 remaining")
+                int remaining = v->embTotal() - v->embDone();
+                QString eta;
+                if (g_indexCount > 0) {
+                    double secs = remaining * double(g_indexMsTotal) /
+                                  double(g_indexCount) / 1000.0;
+                    eta = secs >= 3600 ? QString(" (~%1h left)").arg(secs / 3600, 0, 'f', 1)
+                        : secs >= 60 ? QString(" (~%1m left)").arg(int(secs / 60))
+                                     : QString(" (~%1s left)").arg(int(secs));
+                }
+                lines << QString("%1 — %2 of %3 done, %4 remaining%5")
                              .arg(v->dir()).arg(v->embDone()).arg(v->embTotal())
-                             .arg(v->embTotal() - v->embDone());
+                             .arg(remaining).arg(eta);
         });
         { QMutexLocker l(&g_treeMutex);
           if (g_treeActive)

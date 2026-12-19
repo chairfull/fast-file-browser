@@ -98,7 +98,10 @@ void MpvWidget::paintEvent(QPaintEvent *) {
     // Frame is rendered at widget size; when rotated 90/270 the widget was
     // resized swapped, so draw into the swapped rect.
     QSize ds = (m_rot % 2) ? QSize(height(), width()) : size();
-    p.drawImage(QRect(-ds.width() / 2, -ds.height() / 2, ds.width(), ds.height()), img);
+    // Cover-fill: no black bars (crop overflow instead).
+    QSize cover = img.size().scaled(ds, Qt::KeepAspectRatioByExpanding);
+    p.drawImage(QRect(-cover.width() / 2, -cover.height() / 2,
+                      cover.width(), cover.height()), img);
 }
 
 void MpvWidget::handleEvents() {
