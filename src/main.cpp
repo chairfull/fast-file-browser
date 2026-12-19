@@ -1230,8 +1230,13 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
             if (pass == 1 && k != Kind::Video) continue;
             QImage img;
             if (k == Kind::Image) {
-                int cellDim = qMax(size.width(), size.height()) / cells;
-                img = decodeImage(fp, qMax(168, cellDim));
+                if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
+                QFileInfo fi(fp);
+                img = subPack.readThumb(name, fi.lastModified().toSecsSinceEpoch(), fi.size());
+                if (img.isNull()) {
+                    int cellDim = qMax(size.width(), size.height()) / cells;
+                    img = decodeImage(fp, qMax(168, cellDim));
+                }
             } else {
                 if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
                 QFileInfo fi(fp);
@@ -4713,6 +4718,7 @@ protected:
 
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
         p.fillRect(rect(), palette().base());
         int first = 0, last = 0;
