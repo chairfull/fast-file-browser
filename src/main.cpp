@@ -6549,6 +6549,70 @@ public:
     QString pinboardName() const { return m_pinboardName; }
     QVector<Entry> entriesSnapshot() const { return m_baseEntries; }
     void forceRescan() { m_embLoadedDir.clear(); m_embScanComplete = false; m_embIndexing = false; queueEmbeddings(); }
+    // Stage 2 (idle/deep): sample video frames every ~5s for faces.
+    // Stage 1 is the poster frame during normal indexing.
+    void deepFaceScanVideos() {
+        QVector<Entry> videos;
+        for (const Entry &e : m_baseEntries)
+            if (e.kind == Kind::Video) videos.push_back(e);
+        if (videos.isEmpty()) { emit status("No videos in folder"); return; }
+        emit status(QString("Deep face scan: %1 video(s), frame every 5s…").arg(videos.size()));
+        QString dir = m_dir;
+        (void)QtConcurrent::run([this, dir, videos] {
+            int done = 0;
+            for (const Entry &e : videos) {
+                QByteArray jpg = runCapture("ffmpeg",
+                    {"-v","quiet","-threads","1","-i",e.path,
+                     "-vf","fps=1/5,scale=640:-2","-f","image2pipe",
+                     "-vcodec","mjpeg","-q:v","5","-"},
+                    600000, 256 * 1024 * 1024);
+                QVector<QVector<float>> embs = e.faceEmbs;
+                int frames = 0;
+                for (int i = 0; i + 1 < jpg.size();) {
+                    int soi = jpg.indexOf("\xff\xd8", i);
+                    if (soi < 0) break;
+                    int eoi = jpg.indexOf("\xff\xd9", soi + 2);
+                    if (eoi < 0) break;
+                    QImage img = QImage::fromData(
+                        jpg.mid(soi, eoi + 2 - soi), "JPEG");
+                    i = eoi + 2;
+                    if (img.isNull()) continue;
+                    ++frames;
+                    for (const auto &f : Embed::faces(img)) {
+                        if (f.emb.isEmpty()) continue;
+                        bool known = false;
+                        for (const auto &v : embs)
+                            if (Embed::cosine(f.emb, v) > 0.36f) known = true;
+                        if (!known) embs.push_back(f.emb);
+                    }
+                    QThread::msleep(50); // idle-friendly
+                }
+                QByteArray fb("F2", 2);
+                fb.append(char(qMin(255, int(embs.size()))));
+                for (const auto &v : embs) {
+                    quint16 dim = quint16(v.size());
+                    fb.append(reinterpret_cast<const char *>(&dim), 2);
+                    for (float x : v) {
+                        quint16 h = floatToHalf(x);
+                        fb.append(reinterpret_cast<const char *>(&h), 2);
+                    }
+                }
+                PreviewPack::appendAsyncTo(dir, ".face.pack", e.name,
+                                           e.mtime, e.size, fb);
+                ++done;
+                QMetaObject::invokeMethod(this, [this, e, embs, frames, done, total = videos.size()] {
+                    for (auto *list : {&m_entries, &m_baseEntries})
+                        for (auto &en : *list)
+                            if (en.path == e.path) {
+                                en.faceEmbs = embs; en.faceChecked = true;
+                            }
+                    update();
+                    emit status(QString("Deep face scan %1/%2: %3 — %4 frame(s), %5 person(s)")
+                        .arg(done).arg(total).arg(e.name).arg(frames).arg(embs.size()));
+                }, Qt::QueuedConnection);
+            }
+        });
+    }
     void setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
         m_entries = entries;
         m_baseEntries = entries;
@@ -8237,6 +8301,9 @@ private:
             settings.setValue("ocrMode", g_ocrMode.load());
             statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
+        });
+        edit->addAction("👤 Deep Face Scan Videos (idle)", this, [this] {
+            if (view()) view()->deepFaceScanVideos();
         });
         edit->addAction("👤 Faces in Folder…", this, [this] {
             if (!view()) return;
