@@ -2490,6 +2490,7 @@ struct Entry {
     bool countRequested = false;
     QVector<float> dinoEmb, clipEmb;
     QVector<QVector<float>> faceEmbs; // SFace identity vectors
+    bool faceChecked = false;
     QString ocrText; // lowercased OCR text, cached in .ocr.pack
     bool embRequested = false;
     // Paint-only caches (avoid per-frame QFileInfo/QImage work).
@@ -4781,6 +4782,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     if (e.clipEmb.isEmpty() && !it.clip.isEmpty()) e.clipEmb = it.clip;
                     if (e.ocrText.isEmpty() && !it.ocr.isEmpty()) e.ocrText = it.ocr;
                     if (e.faceEmbs.isEmpty() && !it.faces.isEmpty()) e.faceEmbs = it.faces;
+                    if (it.faceChecked) e.faceChecked = true;
                     ++total;
                     const bool needDino = canDino && e.dinoEmb.isEmpty();
                     const bool needClip = canClip && e.clipEmb.isEmpty();
@@ -4943,6 +4945,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                 if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                 if (!ocr.isEmpty()) e.ocrText = ocr;
                                 if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
+                                if (needFace) e.faceChecked = true;
                                 dirty = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
                             }
                             for (auto &e : m_baseEntries)
@@ -4951,6 +4954,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                     if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                     if (!ocr.isEmpty()) e.ocrText = ocr;
                                     if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
+                                if (needFace) e.faceChecked = true;
                                     break;
                                 }
                             ++m_embDone;
@@ -4973,7 +4977,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     if (const Entry *b = byPath.value(e.path, nullptr)) {
                         e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.adultCache = b->adultCache;
                         e.ocrText = b->ocrText;
-                        e.faceEmbs = b->faceEmbs;
+                        e.faceEmbs = b->faceEmbs; e.faceChecked = b->faceChecked;
                     }
                 if (!indexOn) emit embedProgress(-2, -2);
                 else if (!haveModels) emit embedProgress(-1, -1);
@@ -5230,6 +5234,11 @@ protected:
                     }
                 } else {
                     drawGeneric(p, box, e);
+                }
+                if (e.faceChecked) { // cyan halo: face-checked (sanity)
+                    p.setPen(Qt::NoPen);
+                    p.setBrush(QColor(0, 220, 255, e.faceEmbs.isEmpty() ? 140 : 255));
+                    p.drawEllipse(QPoint(r.right() - 9, r.top() + 9), 8, 8);
                 }
                 if (!e.dinoEmb.isEmpty() || !e.clipEmb.isEmpty()) {
                     bool both = !e.dinoEmb.isEmpty() && !e.clipEmb.isEmpty();
@@ -5971,6 +5980,40 @@ protected:
                 emit status(QString("Person: %1 matches in folder").arg(hits.size()));
             });
         if (e.kind == Kind::Image || e.kind == Kind::Video)
+            menu.addAction("👤 Force Face Test", this, [this, e] {
+                QString dir = m_dir, path = e.path, name = e.name;
+                qint64 mtime = e.mtime, size = e.size; Kind kind = e.kind;
+                emit status("Face test " + name + " … models " +
+                            (Embed::faceModelsAvailable() ? "present" : "MISSING"));
+                (void)QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
+                    QImage img = kind == Kind::Image
+                        ? decodeImage(path, 768) : makeVideoPoster(path);
+                    auto faces = img.isNull() ? QVector<Embed::Face>()
+                                              : Embed::faces(img);
+                    QVector<QVector<float>> embs;
+                    for (auto &f : faces) if (!f.emb.isEmpty()) embs.push_back(f.emb);
+                    QMetaObject::invokeMethod(this, [this, dir, path, name, mtime, size, embs] {
+                        QByteArray fb("F1", 2);
+                        fb.append(char(embs.size()));
+                        for (const auto &v : embs) {
+                            quint16 dim = quint16(v.size());
+                            fb.append(reinterpret_cast<const char *>(&dim), 2);
+                            for (float x : v) {
+                                quint16 h = floatToHalf(x);
+                                fb.append(reinterpret_cast<const char *>(&h), 2);
+                            }
+                        }
+                        PreviewPack::appendAsyncTo(dir, ".face.pack", name, mtime, size, fb);
+                        for (auto *list : {&m_entries, &m_baseEntries})
+                            for (auto &en : *list)
+                                if (en.path == path) {
+                                    en.faceEmbs = embs; en.faceChecked = true;
+                                }
+                        update();
+                        emit status(QString("Face test %1: %2 face(s)").arg(name).arg(embs.size()));
+                    }, Qt::QueuedConnection);
+                });
+            });
             menu.addAction("🧠 Force Re-index (tags)", this, [this, e] {
                 // Single file only, regardless of the indexing toggle.
                 QString dir = m_dir, path = e.path, name = e.name;
