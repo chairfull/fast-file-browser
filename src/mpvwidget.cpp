@@ -27,6 +27,7 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     mpv_set_option_string(m_mpv, "loop-file", "inf");
     mpv_set_option_string(m_mpv, "keep-open", "yes");
     mpv_set_option_string(m_mpv, "osd-level", "0");
+    mpv_set_option_string(m_mpv, "panscan", "1.0"); // cover-fill, no bars
     mpv_set_option_string(m_mpv, "input-default-bindings", "no");
     mpv_set_option_string(m_mpv, "config", "no");
     if (mpv_initialize(m_mpv) < 0) { mpv_destroy(m_mpv); m_mpv = nullptr; return; }
