@@ -3959,8 +3959,7 @@ public:
                         if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
                             fresh[i].size != m_entries[i].size) { same = false; break; }
                     if (same) { // watcher fired on our own pack append: no-op
-                        if (m_pack.fileChanged()) m_pack = std::move(loadedPack);
-                        return;
+                        return; // keep loaded pack; loadedPack is empty (files-first)
                     }
                 }
                 if (sameDir && !wasSearch) {
@@ -3986,7 +3985,11 @@ public:
                 // folder must never land over this listing.
                 ++m_filterGen; ++m_searchGen;
                 m_filterPending = false;
-                m_pack = std::move(loadedPack);
+                {
+                    QMutexLocker lock(&m_packMutex);
+                    m_pack = std::move(loadedPack);
+                }
+                m_packReady = false; // until async pack load lands below
                 {
                     QString pdir = path;
                     int ptoken = token;
@@ -3996,7 +3999,11 @@ public:
                         PreviewPack pk = pw->result();
                         pw->deleteLater();
                         if (ptoken != m_loadToken) return;
-                        m_pack = std::move(pk);
+                        {
+                            QMutexLocker lock(&m_packMutex);
+                            m_pack = std::move(pk);
+                        }
+                        m_packReady = true;
                         requestVisibleThumbs();
                         queueEmbeddings();
                         update();
@@ -4006,7 +4013,7 @@ public:
                         p->setMaxThreadCount(2);
                         return p;
                     }();
-                    pw->setFuture(QtConcurrent::run(packPool, [pdir] {
+                    pw->setFuture(QtConcurrent::run(packPool, [pdir, view = QPointer<FileView>(this)] {
                         // Idle compaction: big pack, once per dir per session.
                         static QSet<QString> compacted;
                         static QMutex cm;
@@ -4023,12 +4030,36 @@ public:
                         }
                         PreviewPack pk;
                         pk.load(pdir); // icons first: compact after load
-                        if (doCompact)
-                            QTimer::singleShot(5000, qApp, [packPath] {
-                                (void)QtConcurrent::run([packPath] {
-                                    compactPackFile(packPath, true);
+                        if (doCompact) {
+                            // Compaction rewrites the pack, invalidating
+                            // every offset in the loaded index: reload and
+                            // hand the fresh index back, or later icon
+                            // reads pread garbage and regenerate. Hop to
+                            // the GUI thread first: QTimer needs its
+                            // event loop, this runs on a pool thread.
+                            QMetaObject::invokeMethod(qApp, [packPath, pdir, view] {
+                                QTimer::singleShot(5000, qApp, [packPath, pdir, view] {
+                                    (void)QtConcurrent::run([packPath, pdir, view] {
+                                        compactPackFile(packPath, true);
+                                        if (!view) return;
+                                        PreviewPack fresh;
+                                        fresh.load(pdir);
+                                        QMetaObject::invokeMethod(view.data(),
+                                            [view, pdir, fresh] {
+                                                if (!view || view->m_dir != pdir) return;
+                                                {
+                                                    QMutexLocker lock(&view->m_packMutex);
+                                                    view->m_pack = fresh;
+                                                }
+                                                view->m_packReady = true;
+                                                for (auto &e : view->m_entries)
+                                                    if (e.thumb.isNull()) e.thumbRequested = false;
+                                                view->requestVisibleThumbs();
+                                            }, Qt::QueuedConnection);
+                                    });
                                 });
-                            });
+                            }, Qt::QueuedConnection);
+                        }
                         return pk;
                     }));
                 }
@@ -5077,8 +5108,9 @@ protected:
     // ---- layout helpers
     int cols() const { return qMax(1, (width() - 4) / 152); }
     int contentHeight() const {
-        if (m_grid) return int((m_entries.size() + cols() - 1) / cols()) * 120 + 4;
-        return int(m_entries.size()) * 25 + 4;
+        int rows = m_grid ? int((m_entries.size() + cols() - 1) / cols()) * 120
+                          : int(m_entries.size()) * 25;
+        return rows + barHeight() + 20; // bottom names fully visible
     }
     void visibleRange(int margin, int *first, int *last) const {
         const int n = m_entries.size();
@@ -5526,7 +5558,12 @@ protected:
     void requestVisibleThumbs() {
         evictOffscreenThumbs();
         quint64 gen = m_generation;
-        PreviewPack packCopy = m_pack; // index snapshot for workers
+        PreviewPack packCopy;
+        {
+            QMutexLocker lock(&m_packMutex);
+            packCopy = m_pack; // index snapshot for workers
+        }
+        const bool packWasReady = m_packReady.load();
         QVector<int> order;
         int vFirst = 0, vLast = 0;
         visibleRange(400, &vFirst, &vLast);
@@ -5606,7 +5643,7 @@ protected:
             if (!force && !searchMode && m_thumbFailed.contains(failKey)) continue;
             e.thumbRequested = true;
             ++g_thumbPending;
-            m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode, force] {
+            m_pool.start([this, gen, packCopy, packWasReady, name, path, mtime, size, kind, searchMode, force] {
                 struct Guard { ~Guard() { --g_thumbPending; } } guard;
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
@@ -5620,6 +5657,26 @@ protected:
                     if (img.isNull()) return;
                 } else if (!force) {
                     img = packCopy.readThumb(name, mtime, size);
+                    if (img.isNull() && !packWasReady && kind != Kind::Dir) {
+                        // Files-first listing queues icons before the pack
+                        // index lands; packCopy is empty, so a miss here
+                        // means "not loaded yet", not "not cached".
+                        // Regenerating from the original (full decode /
+                        // ffmpeg poster) is the slow startup path -- wait
+                        // briefly for the index and recheck it instead.
+                        for (int i = 0; i < 120 && !m_packReady.load(); ++i) {
+                            if (gen != m_generation) return; // scrolled away
+                            QThread::msleep(25);
+                        }
+                        if (m_packReady.load()) {
+                            PreviewPack live;
+                            {
+                                QMutexLocker lock(&m_packMutex);
+                                live = m_pack;
+                            }
+                            img = live.readThumb(name, mtime, size);
+                        }
+                    }
                 }
                 bool generated = false;
                 QByteArray jpeg;
@@ -6781,7 +6838,10 @@ public:
                     auto result = watcher->result();
                     watcher->deleteLater();
                     m_compacting = false;
-                    if (result.first && dir == m_dir) m_pack.load(dir);
+                    if (result.first && dir == m_dir) {
+                        QMutexLocker lock(&m_packMutex);
+                        m_pack.load(dir);
+                    }
                     emit status(result.second);
                 });
         watcher->setFuture(QtConcurrent::run(
@@ -6846,6 +6906,8 @@ private:
     SortMode m_sortMode = SortMode::Name;
     bool m_dirsFirst = true;
     PreviewPack m_pack;
+    QMutex m_packMutex; // guards m_pack snapshot reads from thumb workers
+    std::atomic<bool> m_packReady{false}; // pack index loaded for m_dir
     QThreadPool m_pool;
     QThreadPool m_countPool;
     QThreadPool m_embPool;
