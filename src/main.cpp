@@ -848,7 +848,7 @@ struct PreviewPack {
         index.insert(name, PackRecord{recOff + header, quint32(jpeg.size()), mtime, size, path, stamp});
     }
 };
-static QPair<bool, QString> compactPackFile(const QString &path) {
+static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode = false) {
     PackWriter::instance().flush(); // include queued async appends in compaction
     QMutexLocker lock(&packWriteMutex());
     PackDirLock dirLock(QFileInfo(path).absolutePath());
@@ -882,6 +882,61 @@ static QPair<bool, QString> compactPackFile(const QString &path) {
         }
     }
     qint64 before = haveMode ? qint64(st.st_size) : QFileInfo(path).size();
+    // Prune records compaction used to keep forever: files deleted or
+    // renamed away, records whose mtime/size no longer match the file
+    // (already unusable -- every lookup checks both), and legacy alias
+    // records superseded by a current-variant record for the same file.
+    // This is why a manual compact could leave the size unchanged: the
+    // pack was mostly live-looking orphans, not superseded appends.
+    // One directory listing, not a stat per record. If the folder cannot
+    // be listed (unmounted vault, permissions) prune nothing.
+    int pruned = 0;
+    {
+        const QString dir = QFileInfo(path).absolutePath();
+        QDir d(dir);
+        if (d.exists() && d.isReadable()) {
+            QHash<QString, QPair<qint64, qint64>> present;
+            for (const QFileInfo &fi : d.entryInfoList(
+                     QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden))
+                present.insert(fi.fileName(),
+                               {fi.lastModified().toSecsSinceEpoch(), fi.size()});
+            QStringList keep;
+            for (const QString &key : order) {
+                const int colon = key.indexOf(':');
+                bool drop = false;
+                if (colon > 0) {
+                    const QString pfx = key.left(colon + 1);
+                    const QString bare = key.mid(colon + 1);
+                    if ((pfx == "dino2:" && latest.contains("dino-b:" + bare)) ||
+                        (pfx == "clip2:" && latest.contains("clip-s2:" + bare)))
+                        drop = true;
+                    else {
+                        auto it = present.constFind(bare);
+                        if (it == present.constEnd())
+                            drop = true; // file gone: record is dead weight
+                        else if (it->first != latest[key].mtime ||
+                                 it->second != latest[key].size)
+                            drop = true; // stale version of the file
+                    }
+                }
+                if (drop) { latest.remove(key); ++pruned; }
+                else keep << key;
+            }
+            order = keep;
+        }
+    }
+    // Waste check: rewriting a mostly-live pack on every launch is pure
+    // HDD churn/heat for no gain. Projected size from surviving records;
+    // auto-compaction only rewrites when the saving is real, and a manual
+    // compact that would save ~nothing says so instead of rewriting.
+    qint64 projected = 10;
+    for (const QString &key : order)
+        projected += 4 + key.toUtf8().size() + 20 + latest[key].len;
+    const qint64 saving = before - projected;
+    if (autoMode ? (saving < qMax<qint64>(8 * 1024 * 1024, before / 10))
+                 : (saving <= before / 100))
+        return {true, QString("Pack already trim: %1 (%2 records, %3 dead)")
+                          .arg(humanSize(before)).arg(latest.size()).arg(pruned)};
     QFile in(path);
     if (!in.open(QIODevice::ReadOnly))
         return {false, "Pack compaction failed — original kept"};
@@ -923,10 +978,10 @@ static QPair<bool, QString> compactPackFile(const QString &path) {
     PreviewPack::clearPackIndexCache();
     clearPackFdCache();
     PackWriter::instance().dropCommittedOverlay(path);
-    return {true, QString("Pack compacted: %1 → %2 (%3 records)")
+    return {true, QString("Pack compacted: %1 → %2 (%3 records, %4 dead pruned)")
                       .arg(humanSize(before))
                       .arg(humanSize(QFileInfo(path).size()))
-                      .arg(latest.size())};
+                      .arg(latest.size()).arg(pruned)};
 }
 
 // ------------------------------------------------------------- thumb worker
@@ -3607,7 +3662,7 @@ public:
                                 doCompact = true;
                             }
                         }
-                        if (doCompact) compactPackFile(packPath);
+                        if (doCompact) compactPackFile(packPath, true);
                         PreviewPack pk;
                         pk.load(pdir);
                         return pk;
@@ -8141,8 +8196,18 @@ int main(int argc, char **argv) {
             check(quiet && p.fileChanged(), "pack fileChanged detects external writes only");
         }
         // Compaction keeps only latest records, preserves mode, and is atomic.
+        // a.bin/b.bin exist with matching mtime+size; c.bin/d.bin records
+        // are orphans (no such files) and must be pruned, not kept forever.
         {
             QString pack = c + "/" + kPackName;
+            write(c + "/a.bin", "12345");
+            write(c + "/b.bin", "123456");
+            for (auto [name, mt] : {qMakePair("a.bin", 111), qMakePair("b.bin", 200)}) {
+                struct timespec ts[2];
+                ts[0].tv_sec = mt; ts[0].tv_nsec = 0;
+                ts[1].tv_sec = mt; ts[1].tv_nsec = 0;
+                ::utimensat(AT_FDCWD, QFile::encodeName(c + "/" + name).constData(), ts, 0);
+            }
             PreviewPack p; p.load(c);
             p.append("a.bin", 111, 5, QByteArray("fresh"));
             ::chmod(QFile::encodeName(pack).constData(), 0600);
@@ -8154,8 +8219,15 @@ int main(int argc, char **argv) {
                             (pst.st_mode & 0777) == 0600;
             check(compacted.first && QFileInfo(pack).size() < beforeCompact &&
                   after.readRaw("a.bin", 111, 5) == "fresh" &&
-                  after.readRaw("b.bin", 200, 6) == "world!" && modeKept,
-                  "pack compaction keeps latest, shrinks file, preserves mode");
+                  after.readRaw("b.bin", 200, 6) == "world!" && modeKept &&
+                  after.readRaw("c.bin", 300, 4).isEmpty() &&
+                  after.readRaw("d.bin", 301, 4).isEmpty(),
+                  "pack compaction keeps latest, prunes orphans, shrinks, preserves mode");
+            // Second run: mostly live, auto mode must not rewrite.
+            qint64 trimSize = QFileInfo(pack).size();
+            auto again = compactPackFile(pack, true);
+            check(again.first && QFileInfo(pack).size() == trimSize,
+                  "auto-compaction skips a mostly-live pack");
         }
         // Single-pass pack index: every prefix, aliases, legacy rules.
         {
