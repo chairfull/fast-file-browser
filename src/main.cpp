@@ -7952,7 +7952,7 @@ public:
         });
         timer->start(100);
     }
-    void addTab(const QString &dir, QTabWidget *tw = nullptr) {
+    FileView *addTab(const QString &dir, QTabWidget *tw = nullptr) {
         if (!tw) tw = m_activeTabs;
         auto *v = new FileView(this);
         v->setGridMode(m_grid);
@@ -8055,8 +8055,13 @@ public:
         });
         tw->setCurrentIndex(i);
         m_activeTabs = tw;
-        v->navigate(dir, false);
+        if (!dir.isEmpty()) v->navigate(dir, false);
         v->setFocus();
+        return v;
+    }
+    void addVirtualTab(const QVector<Entry> &entries, const QString &label) {
+        FileView *v = addTab(QString());
+        v->setVirtualEntries(entries, label);
     }
 private:
     void applyTheme(const QString &name) {
@@ -8368,9 +8373,7 @@ private:
             connect(show, &QPushButton::clicked, &dlg, [&] {
                 int i = list->currentRow();
                 if (i < 0 || i >= clusters.size()) return;
-                addTab(QDir::homePath());
-                if (view()) view()->setVirtualEntries(clusters[i].photos,
-                                                      "👤 " + clusters[i].name);
+                addVirtualTab(clusters[i].photos, "👤 " + clusters[i].name);
                 dlg.accept();
             });
             dlg.resize(420, 480);
