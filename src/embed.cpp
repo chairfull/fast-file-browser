@@ -58,9 +58,48 @@ bool available() {
     QMutexLocker lock(&g_mutex);
     return loadOrt() && (modelAvailable(Model::Dino) || modelAvailable(Model::Clip));
 }
+// Per-session input/output names + the CPU memory info, queried once
+// instead of on every inference. All callers hold g_mutex, so no extra
+// locking; resetSessions() drops the cache with the sessions.
+struct SessionIo {
+    OrtSession *sess = nullptr;
+    QByteArray inName;
+    QVector<QByteArray> outNames;
+};
+static QVector<SessionIo> g_sessionIo;
+static OrtMemoryInfo *g_cpuMem = nullptr;
+static OrtMemoryInfo *cpuMemInfo() {
+    if (!g_cpuMem)
+        ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator,
+                                                OrtMemTypeDefault, &g_cpuMem));
+    return g_cpuMem;
+}
+static const SessionIo &sessionIo(OrtSession *sess) {
+    for (const SessionIo &io : g_sessionIo)
+        if (io.sess == sess) return io;
+    SessionIo io;
+    io.sess = sess;
+    OrtAllocator *alloc = nullptr;
+    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
+    char *name = nullptr;
+    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &name));
+    if (name) { io.inName = name; alloc->Free(alloc, name); }
+    size_t outCount = 0;
+    ignoreStatus(g_api->SessionGetOutputCount(sess, &outCount));
+    for (size_t i = 0; i < outCount; ++i) {
+        name = nullptr;
+        ignoreStatus(g_api->SessionGetOutputName(sess, i, alloc, &name));
+        io.outNames.push_back(name ? QByteArray(name) : QByteArray());
+        if (name) alloc->Free(alloc, name);
+    }
+    g_sessionIo.push_back(io);
+    return g_sessionIo.last();
+}
 void resetSessions() {
     QMutexLocker lock(&g_mutex);
     if (!g_api) return;
+    g_sessionIo.clear();
+    if (g_cpuMem) { g_api->ReleaseMemoryInfo(g_cpuMem); g_cpuMem = nullptr; }
     for (OrtSession **slot : {&g_dino, &g_clipVision, &g_clipText, &g_yunet, &g_sface}) {
         if (*slot) g_api->ReleaseSession(*slot);
         *slot = nullptr;
@@ -103,24 +142,17 @@ static QVector<float> preprocess(const QImage &src, int shortEdge, int crop,
 static QVector<float> runImage(OrtSession *sess, QVector<float> &input, int crop,
                                int takeFirst /*CLS token dim or 0=all*/) {
     if (!sess) return {};
-    OrtMemoryInfo *mem = nullptr;
-    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
     int64_t dims[4] = {1, 3, crop, crop};
     OrtValue *inVal = nullptr;
-    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(mem, input.data(),
+    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(cpuMemInfo(), input.data(),
                                           input.size() * sizeof(float), dims, 4,
                                           ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVal));
-    OrtAllocator *alloc = nullptr;
-    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
-    char *inName = nullptr, *outName = nullptr;
-    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
-    ignoreStatus(g_api->SessionGetOutputName(sess, 0, alloc, &outName));
-    const char *inNames[] = {inName};
-    const char *outNames[] = {outName};
+    const SessionIo &io = sessionIo(sess);
+    const char *inNames[] = {io.inName.constData()};
+    const char *outNames[] = {io.outNames.isEmpty() ? nullptr
+                                                    : io.outNames[0].constData()};
     OrtValue *outVal = nullptr;
     OrtStatus *st = g_api->Run(sess, nullptr, inNames, &inVal, 1, outNames, 1, &outVal);
-    if (inName) alloc->Free(alloc, inName);
-    if (outName) alloc->Free(alloc, outName);
     QVector<float> result;
     if (!st && outVal) {
         float *data = nullptr;
@@ -136,7 +168,6 @@ static QVector<float> runImage(OrtSession *sess, QVector<float> &input, int crop
     if (st) { qWarning("photon embed run: %s", g_api->GetErrorMessage(st)); g_api->ReleaseStatus(st); }
     if (outVal) g_api->ReleaseValue(outVal);
     g_api->ReleaseValue(inVal);
-    g_api->ReleaseMemoryInfo(mem);
     double norm = 0;
     for (float v : result) norm += double(v) * v;
     norm = std::sqrt(norm);
@@ -245,24 +276,18 @@ QVector<float> text(const QString &query) {
     if (!sess) return {};
     QVector<int64_t> ids = tokenize(query);
     if (ids.isEmpty()) return {};
-    OrtMemoryInfo *mem = nullptr;
-    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
     int64_t dims[2] = {1, 77};
     OrtValue *inVal = nullptr;
-    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(mem, ids.data(),
+    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(cpuMemInfo(), ids.data(),
                                           ids.size() * sizeof(int64_t), dims, 2,
                                           ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, &inVal));
-    // Input name varies by export; ask the session.
-    OrtAllocator *alloc = nullptr;
-    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
-    char *inName = nullptr, *outName = nullptr;
-    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
-    ignoreStatus(g_api->SessionGetOutputName(sess, 0, alloc, &outName));
-    const char *inNames[] = {inName};
-    const char *outNames[] = {outName};
+    // Input name varies by export; cached from the session (sessionIo).
+    const SessionIo &io = sessionIo(sess);
+    const char *inNames[] = {io.inName.constData()};
+    const char *outNames[] = {io.outNames.isEmpty() ? nullptr
+                                                    : io.outNames[0].constData()};
     OrtValue *outVal = nullptr;
     OrtStatus *st = g_api->Run(sess, nullptr, inNames, &inVal, 1, outNames, 1, &outVal);
-    if (outName) alloc->Free(alloc, outName);
     QVector<float> result;
     if (!st && outVal) {
         float *data = nullptr;
@@ -275,10 +300,8 @@ QVector<float> text(const QString &query) {
         g_api->ReleaseTensorTypeAndShapeInfo(info);
     }
     if (st) g_api->ReleaseStatus(st);
-    if (inName) alloc->Free(alloc, inName);
     if (outVal) g_api->ReleaseValue(outVal);
     g_api->ReleaseValue(inVal);
-    g_api->ReleaseMemoryInfo(mem);
     double norm = 0;
     for (float v : result) norm += double(v) * v;
     norm = std::sqrt(norm);
@@ -321,28 +344,16 @@ static QHash<QString, QVector<float>> runMulti(OrtSession *sess,
                                                int w, int h) {
     QHash<QString, QVector<float>> results;
     if (!sess) return results;
-    OrtMemoryInfo *mem = nullptr;
-    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
     int64_t dims[4] = {1, 3, h, w};
     OrtValue *inVal = nullptr;
     ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(
-        mem, input.data(), input.size() * sizeof(float), dims, 4,
+        cpuMemInfo(), input.data(), input.size() * sizeof(float), dims, 4,
         ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVal));
-    OrtAllocator *alloc = nullptr;
-    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
-    char *inName = nullptr;
-    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
-    size_t outCount = 0;
-    ignoreStatus(g_api->SessionGetOutputCount(sess, &outCount));
-    QVector<char *> outNamePtrs;
+    const SessionIo &io = sessionIo(sess);
+    const size_t outCount = size_t(io.outNames.size());
     QVector<const char *> outNames;
-    for (size_t i = 0; i < outCount; ++i) {
-        char *n = nullptr;
-        ignoreStatus(g_api->SessionGetOutputName(sess, i, alloc, &n));
-        outNamePtrs.push_back(n);
-        outNames.push_back(n);
-    }
-    const char *inNames[] = {inName};
+    for (const QByteArray &n : io.outNames) outNames.push_back(n.constData());
+    const char *inNames[] = {io.inName.constData()};
     QVector<OrtValue *> outVals(int(outCount), nullptr);
     OrtStatus *st = g_api->Run(sess, nullptr, inNames, &inVal, 1,
                                outNames.data(), outCount, outVals.data());
@@ -356,8 +367,8 @@ static QHash<QString, QVector<float>> runMulti(OrtSession *sess,
             ignoreStatus(g_api->GetTensorTypeAndShape(outVals[i], &info));
             size_t count = 0;
             ignoreStatus(g_api->GetTensorShapeElementCount(info, &count));
-            if (data && outNamePtrs[i])
-                results[QString::fromUtf8(outNamePtrs[i])] =
+            if (data && !io.outNames[int(i)].isEmpty())
+                results[QString::fromUtf8(io.outNames[int(i)])] =
                     QVector<float>(data, data + int(count));
             g_api->ReleaseTensorTypeAndShapeInfo(info);
         }
@@ -366,10 +377,7 @@ static QHash<QString, QVector<float>> runMulti(OrtSession *sess,
         g_api->ReleaseStatus(st);
     }
     for (OrtValue *v : outVals) if (v) g_api->ReleaseValue(v);
-    if (inName) alloc->Free(alloc, inName);
-    for (char *n : outNamePtrs) if (n) alloc->Free(alloc, n);
     g_api->ReleaseValue(inVal);
-    g_api->ReleaseMemoryInfo(mem);
     return results;
 }
 struct RawFace {

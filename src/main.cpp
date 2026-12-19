@@ -181,6 +181,10 @@ static float adultScoreEmb(const QVector<float> &emb) {
     if (g_adultNsfw.isEmpty() || g_adultSafe.isEmpty()) return 0;
     return Embed::cosine(emb, g_adultNsfw) - Embed::cosine(emb, g_adultSafe);
 }
+static bool adultLabelsReady() {
+    QMutexLocker l(&g_labelMutex);
+    return !g_adultNsfw.isEmpty() && !g_adultSafe.isEmpty();
+}
 
 static int g_indexPauseMs = 250; // default cooldown, PC runs hot      // cooldown between indexed files
 static int g_indexDecodeSize = 256; // decode size fed to models
@@ -1111,6 +1115,9 @@ static int filterScore(const QString &name, const QString &path, bool isDir,
 }
 struct IndexEntry {
     QString rel; QString nameLower; QString pathLower; bool isDir = false;
+    // Captured at index time so search results need no per-hit stat.
+    qint64 size = 0, mtime = 0;
+    Kind kind = Kind::Other;
     QVector<float> clipEmb; QString ocrText;
 };
 static QVector<float> embFromBytesFwd(const QByteArray &b) {
@@ -1143,9 +1150,11 @@ static QVector<IndexEntry> buildIndex(
             if (cancel && cancel->load()) return {};
             if (isPackFile(fi.fileName())) continue;
             QString rel = rootDir.relativeFilePath(fi.filePath());
-            IndexEntry ie{rel, fi.fileName().toLower(), rel.toLower(), fi.isDir(), {}, {}};
+            IndexEntry ie{rel, fi.fileName().toLower(), rel.toLower(), fi.isDir(),
+                          fi.size(), fi.lastModified().toSecsSinceEpoch(),
+                          kindOf(fi.fileName(), fi.isDir()), {}, {}};
             if (!fi.isDir()) {
-                qint64 mt = fi.lastModified().toSecsSinceEpoch();
+                qint64 mt = ie.mtime;
                 ie.clipEmb = embFromBytesFwd(clipPack.readRaw(fi.fileName(), mt, fi.size()));
                 ie.ocrText = QString::fromUtf8(ocrPack.readRaw(fi.fileName(), mt, fi.size()));
             }
@@ -1841,10 +1850,31 @@ struct Entry {
     mutable int displayCacheMode = -1;
     mutable QColor tintCache;
     mutable bool tintCached = false;
+    // Formatted size/date (size/mtime never change in place) and the
+    // adult-blur verdict (-1 unknown; only cached once clipEmb and the
+    // label embeddings both exist, so it can't stick at a false 0).
+    // QStrings are implicitly shared, so Entry copies stay cheap.
+    mutable QString sizeCache, dateCache;
+    mutable int adultCache = -1;
     // Filter metadata, computed once per entry.
     QString filterNameLower, filterPathLower, filterExtLower;
     bool filterMetaReady = false;
 };
+static QString entrySizeText(const Entry &e) {
+    if (e.sizeCache.isEmpty()) e.sizeCache = humanSize(e.size);
+    return e.sizeCache;
+}
+static QString entryDateText(const Entry &e) {
+    if (e.dateCache.isEmpty())
+        e.dateCache = QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd");
+    return e.dateCache;
+}
+static bool entryAdultBlur(const Entry &e) {
+    if (e.adultCache >= 0) return e.adultCache > 0;
+    if (e.clipEmb.isEmpty() || !adultLabelsReady()) return false;
+    e.adultCache = adultScoreEmb(e.clipEmb) > 0.04f ? 1 : 0;
+    return e.adultCache > 0;
+}
 static void ensureFilterMeta(Entry &e) {
     if (e.filterMetaReady) return;
     QFileInfo fi(e.path);
@@ -2734,7 +2764,10 @@ private:
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
-    struct ListedFolder { QVector<Entry> entries; PreviewPack pack; };
+    struct ListedFolder {
+        QVector<Entry> entries; PreviewPack pack;
+        int hiddenCounts[5] = {0, 0, 0, 0, 0};
+    };
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
         setMouseTracking(true);
@@ -2785,9 +2818,13 @@ public:
         m_pulseTimer.setInterval(60);
         connect(&m_pulseTimer, &QTimer::timeout, this, [this] {
             if (!isVisible() || !m_grid || m_selection.isEmpty()) return;
+            // Walk the viewport, not the selection: Ctrl+A in a huge
+            // folder must not make every pulse O(selection).
             QRegion region;
-            for (int i : m_selection) {
-                if (i < 0 || i >= m_entries.size()) continue;
+            int first = 0, last = 0;
+            visibleRange(0, &first, &last);
+            for (int i = first; i < last; ++i) {
+                if (!m_selection.contains(i)) continue;
                 QRect r = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
                 if (!r.isEmpty()) region += r;
             }
@@ -2934,6 +2971,13 @@ public:
         }
         int token = ++m_loadToken;
         bool showHidden = m_showHidden;
+        // Snapshot view state so filtering + sorting can run in the
+        // listing worker; changing either triggers a fresh loadDir.
+        int catMask = 0;
+        for (int i = 0; i < 5; ++i) if (m_cats[i]) catMask |= (1 << i);
+        SortMode sortMode = m_sortMode;
+        bool dirsFirst = m_dirsFirst;
+        if (!sameDir) m_thumbFailed.clear();
         emit status("Loading " + path + " …");
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
@@ -2944,19 +2988,7 @@ public:
             QVector<Entry> fresh = std::move(lr.entries);
             PreviewPack loadedPack = std::move(lr.pack);
             QElapsedTimer t; t.start();
-            for (int &c : m_hiddenCounts) c = 0;
-            QVector<Entry> visible;
-            for (auto &e : fresh) {
-                if (!kindVisible(e.kind)) {
-                    int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
-                            : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
-                    m_hiddenCounts[cat]++;
-                    continue;
-                }
-                visible.push_back(std::move(e));
-            }
-            fresh = std::move(visible);
-                sortEntries(fresh);
+            for (int i = 0; i < 5; ++i) m_hiddenCounts[i] = lr.hiddenCounts[i];
                 if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_entries.size()) {
                     bool same = true;
                     for (int i = 0; i < fresh.size(); ++i)
@@ -3004,44 +3036,55 @@ public:
                 emit status(QString("%1 items \u00b7 %2 icons \u00b7 drawn in %3 ms")
                                 .arg(m_entries.size()).arg(cached).arg(t.elapsed()));
         });
-        watcher->setFuture(QtConcurrent::run([path, showHidden] {
+        watcher->setFuture(QtConcurrent::run(
+            [path, showHidden, catMask, sortMode, dirsFirst] {
             ListedFolder res;
+            QVector<Entry> fresh;
+            bool fromCache = false;
             {
                 QMutexLocker lock(&g_listingMutex);
                 auto it = g_listingCache.find(path + (showHidden ? "|h" : ""));
                 if (it != g_listingCache.end() &&
                     QDateTime::currentMSecsSinceEpoch() - it->first < 30000) {
-                    res.entries = it->second;
-                    res.pack.load(path);
-                    return res;
+                    fresh = it->second;
+                    fromCache = true;
                 }
             }
-            QVector<Entry> fresh;
-            QDir d(path);
-            QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
-            if (showHidden) filters |= QDir::Hidden;
-            QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
-            fresh.reserve(infos.size());
-            for (const QFileInfo &fi : infos) {
-                if (isPackFile(fi.fileName())) continue;
-                Entry e;
-                e.name = fi.fileName(); e.path = fi.filePath();
-                e.isDir = fi.isDir(); e.size = fi.size();
-                e.mtime = fi.lastModified().toSecsSinceEpoch();
-                e.kind = kindOf(e.name, e.isDir);
-                e.filterNameLower = e.name.toLower();
-                e.filterPathLower = e.name.toLower();
-                e.filterExtLower = fi.suffix().toLower();
-                e.filterMetaReady = true;
-                fresh.push_back(std::move(e));
-            }
-            {
+            if (!fromCache) {
+                QDir d(path);
+                QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot;
+                if (showHidden) filters |= QDir::Hidden;
+                QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
+                fresh.reserve(infos.size());
+                for (const QFileInfo &fi : infos) {
+                    if (isPackFile(fi.fileName())) continue;
+                    Entry e;
+                    e.name = fi.fileName(); e.path = fi.filePath();
+                    e.isDir = fi.isDir(); e.size = fi.size();
+                    e.mtime = fi.lastModified().toSecsSinceEpoch();
+                    e.kind = kindOf(e.name, e.isDir);
+                    e.filterNameLower = e.name.toLower();
+                    e.filterPathLower = e.name.toLower();
+                    e.filterExtLower = fi.suffix().toLower();
+                    e.filterMetaReady = true;
+                    fresh.push_back(std::move(e));
+                }
                 QMutexLocker lock(&g_listingMutex);
                 g_listingCache[path + (showHidden ? "|h" : "")] =
                     {QDateTime::currentMSecsSinceEpoch(), fresh};
                 pruneListingCacheLocked();
             }
-            res.entries = std::move(fresh);
+            // Category filtering + sort here, not on the UI thread.
+            QVector<Entry> visible;
+            visible.reserve(fresh.size());
+            for (auto &e : fresh) {
+                int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
+                        : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
+                if (!(catMask & (1 << cat))) { res.hiddenCounts[cat]++; continue; }
+                visible.push_back(std::move(e));
+            }
+            sortEntries(visible, sortMode, dirsFirst);
+            res.entries = std::move(visible);
             res.pack.load(path); // pack index parse stays off the UI thread
             return res;
         }));
@@ -3229,8 +3272,15 @@ public:
             }
             if (s > 0) hits.push_back({s + (e.isDir ? 5 : 0), &e});
         }
-        std::sort(hits.begin(), hits.end(), [](const Scored &a, const Scored &b) { return a.score > b.score; });
-        if (hits.size() > 500) hits.resize(500);
+        // Top 500 only: nth_element + sorting the survivors. Which
+        // equal-score hits land inside the boundary is arbitrary, as it
+        // already was with the unstable full sort.
+        auto byScore = [](const Scored &a, const Scored &b) { return a.score > b.score; };
+        if (hits.size() > 500) {
+            std::nth_element(hits.begin(), hits.begin() + 500, hits.end(), byScore);
+            hits.resize(500);
+        }
+        std::sort(hits.begin(), hits.end(), byScore);
         m_searchMode = true;
         ++m_generation;
         QVector<Entry> entries;
@@ -3238,14 +3288,14 @@ public:
         for (auto &h : hits) {
             Entry e;
             e.path = QDir(m_dir).filePath(h.e->rel);
-            QFileInfo fi(e.path);
             e.name = h.e->rel; // show relative path in search results
-            e.isDir = h.e->isDir; e.size = fi.size();
-            e.mtime = fi.lastModified().toSecsSinceEpoch();
-            e.kind = kindOf(fi.fileName(), e.isDir);
-            e.filterNameLower = fi.fileName().toLower();
+            e.isDir = h.e->isDir; e.size = h.e->size;
+            e.mtime = h.e->mtime;
+            e.kind = h.e->kind;
+            e.filterNameLower = h.e->nameLower;
             e.filterPathLower = e.name.toLower();
-            e.filterExtLower = fi.suffix().toLower();
+            // Lexical only (no stat): suffix of the bare filename.
+            e.filterExtLower = QFileInfo(h.e->nameLower).suffix();
             e.filterMetaReady = true;
             entries.push_back(std::move(e));
         }
@@ -3316,6 +3366,15 @@ public:
             if (e.clipEmb.isEmpty()) e.clipEmb = src.clipEmb;
             if (e.ocrText.isEmpty()) e.ocrText = src.ocrText;
         }
+        if (m_filterQuery.isEmpty() && m_colorBucket < 0 && !m_simActive &&
+            m_dupGroup.isEmpty()) {
+            // Nothing to score (tag/sem/indexed tokens only come from the
+            // query; hidden/type filtering happened at load time), so the
+            // base listing is the result, in order. Selection/scroll tail
+            // below is shared with the scored path.
+            m_filterSemWant.clear();
+            m_entries = m_baseEntries;
+        } else {
         struct Scored { float score; int index; };
         QVector<Scored> hits;
         FilterSpec spec = parseFilterQuery();
@@ -3423,12 +3482,14 @@ public:
                             .arg(what).arg(m_entries.size()).arg(m_baseEntries.size())
                             .arg(semPending ? " · semantic ranking…" : ""));
         }
+        } // scored path
         m_selected = m_entries.isEmpty() ? -1 : 0;
         m_anchor = m_selected;
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(m_selected);
+        // tag: tokens only exist inside a non-empty query, covered above.
         bool active = !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
-                      m_simActive || !tagTokens.isEmpty();
+                      m_simActive;
         if (active && !m_filterWasActive) m_savedScroll = m_offset;
         m_filterWasActive = active;
         m_offset = 0;
@@ -3493,8 +3554,9 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
     };
     void queueEmbeddings(bool background = false) {
         if (m_searchMode || (!background && !isVisible())) return;
-        if (m_embLoadedDir == m_dir && m_embTotal > 0 &&
+        if (m_embLoadedDir == m_dir && m_embScanComplete &&
             m_embDone >= m_embTotal) return; // tab swap: already loaded
+                                               // (incl. zero-media folders)
         if (m_embTotal > 0 && m_embDone < m_embTotal) return; // already indexing
         if (m_embScanDir == m_dir) return; // cache scan already running
         // Cached embeddings always load (sem:/labels/similarity work with
@@ -3512,6 +3574,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         const quint64 gen = ++m_embGen;
         m_embLoadedDir = dir;
         m_embScanDir = dir;
+        m_embScanComplete = false;
         m_embDone = 0; m_embTotal = 0; // done/total over ALL indexable files
         // Hoist settings/stat checks out of the per-file loop.
         const bool folderAllowed = folderIndexingAllowed(dir);
@@ -3603,7 +3666,14 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             if (needDino) dino = Embed::image(img, Embed::Model::Dino);
                             if (needClip) clip = Embed::image(img, Embed::Model::Clip);
                         }
-                        if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
+                        // Thermal pause only when inference/OCR actually
+                        // ran (or is about to): a pure hash-cache hit did
+                        // no model work to cool down from.
+                        const bool didModelWork =
+                            (!img.isNull() && (needDino || needClip || needFace)) ||
+                            (needOcr && cachedOcr.isEmpty());
+                        if (didModelWork && g_indexPauseMs > 0)
+                            QThread::msleep(g_indexPauseMs);
                         QVector<QVector<float>> faceEmbs = cachedFaces;
                         if (needFace && !img.isNull())
                             for (const Embed::Face &f : Embed::faces(img))
@@ -3662,7 +3732,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                 Entry &e = m_entries[i];
                                 if (e.path != path) continue;
                                 if (!dino.isEmpty()) e.dinoEmb = dino;
-                                if (!clip.isEmpty()) e.clipEmb = clip;
+                                if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                 if (!ocr.isEmpty()) e.ocrText = ocr;
                                 if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
                                 dirty = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
@@ -3670,7 +3740,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                             for (auto &e : m_baseEntries)
                                 if (e.path == path) {
                                     if (!dino.isEmpty()) e.dinoEmb = dino;
-                                    if (!clip.isEmpty()) e.clipEmb = clip;
+                                    if (!clip.isEmpty()) { e.clipEmb = clip; e.adultCache = -1; }
                                     if (!ocr.isEmpty()) e.ocrText = ocr;
                                     if (!faceEmbs.isEmpty()) e.faceEmbs = faceEmbs;
                                     break;
@@ -3686,12 +3756,14 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                     });
                 }
                 m_embDone = done; m_embTotal = total;
+                m_embScanComplete = true; // even when total == 0: don't rescan
                 // Mirror loaded embeddings into visible entries.
                 QHash<QString, const Entry *> byPath;
                 for (const auto &b : m_baseEntries) byPath[b.path] = &b;
                 for (auto &e : m_entries)
                     if (const Entry *b = byPath.value(e.path, nullptr)) {
-                        e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.ocrText = b->ocrText;
+                        e.dinoEmb = b->dinoEmb; e.clipEmb = b->clipEmb; e.adultCache = b->adultCache;
+                        e.ocrText = b->ocrText;
                         e.faceEmbs = b->faceEmbs;
                     }
                 if (!indexOn) emit embedProgress(-2, -2);
@@ -3772,31 +3844,49 @@ protected:
     }
     SortMode sortMode() const { return m_sortMode; }
     bool dirsFirst() const { return m_dirsFirst; }
-    void sortEntries(QVector<Entry> &entries) {
+    // Static so the listing worker can sort off the UI thread. Collator
+    // sort keys are precomputed once per entry instead of running a
+    // locale-aware compare inside every comparator call.
+    static void sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirst) {
+        if (entries.size() < 2) return;
         QCollator coll;
         coll.setNumericMode(true);
         coll.setCaseSensitivity(Qt::CaseInsensitive);
-        std::sort(entries.begin(), entries.end(), [&](const Entry &a, const Entry &b) {
-            if (m_dirsFirst && a.isDir != b.isDir) return a.isDir;
-            switch (m_sortMode) {
-            case SortMode::Name: return coll.compare(a.name, b.name) < 0;
-            case SortMode::NameDesc: return coll.compare(a.name, b.name) > 0;
+        QVector<QCollatorSortKey> keys;
+        keys.reserve(entries.size());
+        for (const Entry &e : entries) keys.push_back(coll.sortKey(e.name));
+        QVector<QString> exts;
+        if (mode == SortMode::Type) {
+            exts.reserve(entries.size());
+            for (const Entry &e : entries)
+                exts.push_back(QFileInfo(e.name).suffix().toLower());
+        }
+        QVector<int> order(entries.size());
+        for (int i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](int ia, int ib) {
+            const Entry &a = entries[ia], &b = entries[ib];
+            if (dirsFirst && a.isDir != b.isDir) return a.isDir;
+            switch (mode) {
+            case SortMode::Name: return keys[ia].compare(keys[ib]) < 0;
+            case SortMode::NameDesc: return keys[ia].compare(keys[ib]) > 0;
             case SortMode::ModifiedNew: return a.mtime != b.mtime ? a.mtime > b.mtime
-                                                                   : coll.compare(a.name, b.name) < 0;
+                                                                   : keys[ia].compare(keys[ib]) < 0;
             case SortMode::ModifiedOld: return a.mtime != b.mtime ? a.mtime < b.mtime
-                                                                   : coll.compare(a.name, b.name) < 0;
+                                                                   : keys[ia].compare(keys[ib]) < 0;
             case SortMode::SizeBig: return a.size != b.size ? a.size > b.size
-                                                             : coll.compare(a.name, b.name) < 0;
+                                                             : keys[ia].compare(keys[ib]) < 0;
             case SortMode::SizeSmall: return a.size != b.size ? a.size < b.size
-                                                               : coll.compare(a.name, b.name) < 0;
-            case SortMode::Type: {
-                QString ea = QFileInfo(a.name).suffix().toLower();
-                QString eb = QFileInfo(b.name).suffix().toLower();
-                return ea != eb ? ea < eb : coll.compare(a.name, b.name) < 0;
-            }
+                                                               : keys[ia].compare(keys[ib]) < 0;
+            case SortMode::Type:
+                return exts[ia] != exts[ib] ? exts[ia] < exts[ib]
+                                             : keys[ia].compare(keys[ib]) < 0;
             }
             return false;
         });
+        QVector<Entry> sorted;
+        sorted.reserve(entries.size());
+        for (int i : order) sorted.push_back(std::move(entries[i]));
+        entries = std::move(sorted);
     }
 
     void paintEvent(QPaintEvent *) override {
@@ -3805,6 +3895,9 @@ protected:
         p.fillRect(rect(), palette().base());
         int first = 0, last = 0;
         visibleRange(0, &first, &last);
+        if (m_grid) { // name/meta font, once instead of per cell
+            QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
+        }
         for (int i = first; i < last; ++i) {
             QRect r = cellRect(i);
             if (r.bottom() < 0) continue;
@@ -3884,15 +3977,22 @@ protected:
                     clip.addRoundedRect(box2, 8, 8);
                     p.setClipPath(clip);
                     if (e.thumb.hasAlphaChannel()) {
-                        // checkerboard sells transparency
-                        for (int cy = box2.top(); cy < box2.bottom(); cy += 10)
-                            for (int cx = box2.left(); cx < box2.right(); cx += 10) {
-                                bool dark = ((cx - box2.left()) / 10 + (cy - box2.top()) / 10) % 2;
-                                p.fillRect(cx, cy, 10, 10,
-                                           dark ? QColor(170, 170, 170) : QColor(235, 235, 235));
-                            }
+                        // Checkerboard sells transparency: one tiled-brush
+                        // fill (anchored to the cell, as the old loops were)
+                        // instead of ~180 fillRects per alpha cell.
+                        static const QBrush checker = [] {
+                            QPixmap tile(20, 20);
+                            tile.fill(QColor(235, 235, 235));
+                            QPainter tp(&tile);
+                            tp.fillRect(10, 0, 10, 10, QColor(170, 170, 170));
+                            tp.fillRect(0, 10, 10, 10, QColor(170, 170, 170));
+                            return QBrush(tile);
+                        }();
+                        p.setBrushOrigin(box2.topLeft());
+                        p.fillRect(box2, checker);
+                        p.setBrushOrigin(0, 0);
                     }
-                    if (g_blurAdult && adultScoreEmb(e.clipEmb) > 0.04f) {
+                    if (g_blurAdult && entryAdultBlur(e)) {
                         QPixmap step = e.thumb.scaled(48, 36, Qt::IgnoreAspectRatio,
                                                       Qt::SmoothTransformation);
                         step = step.scaled(16, 12, Qt::IgnoreAspectRatio,
@@ -3952,7 +4052,6 @@ protected:
                 p.setClipPath(stripClip);
                 p.fillRect(strip, grad);
                 p.restore();
-                QFont nf = p.font(); nf.setPointSize(9); p.setFont(nf);
                 bool sel = m_selection.contains(i);
                 p.setPen(sel ? palette().highlight().color()
                              : QColor(255, 255, 255, 153)); // name at 0.6 alpha
@@ -3962,7 +4061,7 @@ protected:
                         meta = e.dirCount < 0 ? "…"
                              : e.dirCount >= 100000 ? "100k+ files"
                              : QString("%1 file%2").arg(e.dirCount).arg(e.dirCount == 1 ? "" : "s");
-                    else meta = humanSize(e.size);
+                    else meta = entrySizeText(e);
                 }
                 int metaW = meta.isEmpty() ? 0 : p.fontMetrics().horizontalAdvance(meta) + 8;
                 p.drawText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
@@ -4013,10 +4112,10 @@ protected:
                            Qt::AlignVCenter | Qt::AlignRight,
                            e.isDir
                                ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(e.dirCount))
-                               : m_showSize ? humanSize(e.size) : "");
+                               : m_showSize ? entrySizeText(e) : "");
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
-                           QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd"));
+                           entryDateText(e));
             }
         }
         if (m_entries.isEmpty()) {
@@ -4082,8 +4181,10 @@ protected:
             p.drawRoundedRect(b, 4, 4);
             QString ext = QFileInfo(e.name).suffix().toUpper().left(5);
             p.setPen(e.kind == Kind::Pdf ? Qt::white : palette().text().color());
-            QFont f = p.font(); f.setPointSize(8); p.setFont(f);
+            QFont old = p.font();
+            QFont f = old; f.setPointSize(8); p.setFont(f);
             p.drawText(b, Qt::AlignCenter, ext);
+            p.setFont(old);
         }
     }
 
@@ -4157,12 +4258,19 @@ protected:
             }
             if (e.thumbRequested || !e.thumb.isNull()) continue;
             if (e.kind == Kind::Other) continue;
-            e.thumbRequested = true;
             QString name = e.name, path = e.path;
             qint64 mtime = e.mtime, size = e.size;
             Kind kind = e.kind;
             bool searchMode = m_searchMode;
             bool force = m_forceRegen.contains(path);
+            // Negative cache: generation already failed for this exact
+            // path+mtime+size, so scroll pauses don't retry broken files
+            // forever. A changed file (new mtime/size) or an explicit
+            // regenerate (force) retries; cleared on folder change.
+            const QString failKey = path + QChar(0x1f) + QString::number(mtime) +
+                                    QChar(0x1f) + QString::number(size);
+            if (!force && !searchMode && m_thumbFailed.contains(failKey)) continue;
+            e.thumbRequested = true;
             m_pool.start([this, gen, packCopy, name, path, mtime, size, kind, searchMode, force] {
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
@@ -4190,10 +4298,22 @@ protected:
                     generated = !img.isNull();
                     if (generated) jpeg = toJpeg(img);
                 }
-                if (img.isNull()) return;
-                QMetaObject::invokeMethod(this, [this, gen, name, mtime, size, img, jpeg, generated] {
+                if (img.isNull()) {
+                    if (!searchMode) { // generation failure, not a pack miss
+                        const QString failKey = path + QChar(0x1f) +
+                            QString::number(mtime) + QChar(0x1f) +
+                            QString::number(size);
+                        QMetaObject::invokeMethod(this, [this, failKey] {
+                            if (m_thumbFailed.size() >= 4096) m_thumbFailed.clear();
+                            m_thumbFailed.insert(failKey);
+                        }, Qt::QueuedConnection);
+                    }
+                    return;
+                }
+                QMetaObject::invokeMethod(this, [this, gen, name, path, mtime, size, img, jpeg, generated, force] {
                     if (gen != m_generation) return; // stale folder: drop, don't write
                     if (generated) m_pack.appendAsync(name, mtime, size, jpeg);
+                    if (force && generated) m_forceRegen.remove(path);
                     for (int i = 0; i < m_entries.size(); ++i) {
                         Entry &e = m_entries[i];
                         if (e.name == name && e.mtime == mtime) {
@@ -4617,7 +4737,7 @@ protected:
                             for (auto &en : *list)
                                 if (en.path == path) {
                                     if (!dino.isEmpty()) en.dinoEmb = dino;
-                                    if (!clip.isEmpty()) en.clipEmb = clip;
+                                    if (!clip.isEmpty()) { en.clipEmb = clip; en.adultCache = -1; }
                                 }
                         update();
                         emit status(QString("Re-indexed %1: dino %2d, clip %3d%4")
@@ -4950,6 +5070,7 @@ public:
         ++m_embGen;
         m_embPool.clear();
         m_embScanDir.clear();
+        m_embScanComplete = false;
         m_embDone = m_embTotal = 0;
         emit embedProgress(-2, -2);
     }
@@ -5025,7 +5146,8 @@ public:
                     }
                     ++done;
                     { QMutexLocker l(&g_treeMutex); g_treeDone = done; }
-                    if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
+                    if ((!img.isNull() && (needDino || needClip)) || needOcr)
+                        if (g_indexPauseMs > 0) QThread::msleep(g_indexPauseMs);
                 }
             }
             { QMutexLocker l(&g_treeMutex); g_treeActive = false; g_treeDir.clear(); }
@@ -5266,6 +5388,7 @@ private:
     QThreadPool m_countPool;
     QThreadPool m_embPool;
     int m_embDone = 0, m_embTotal = 0;
+    bool m_embScanComplete = false; // cache scan finished (total may be 0)
     quint64 m_embGen = 0; // separate from thumb generation: scrolling must not kill indexing
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
@@ -5297,6 +5420,7 @@ private:
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
     QTimer m_scrollAnim, m_dragScroll;
     QSet<QString> m_forceRegen;
+    QSet<QString> m_thumbFailed; // bounded negative cache, see requestVisibleThumbs
     QHash<QString, int> m_dupGroup;
     double m_scrollTarget = 0, m_scrollVel = 0;
     QElapsedTimer m_pulseClock;
