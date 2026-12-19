@@ -268,6 +268,7 @@ struct PreviewPack {
         if (legacyFile.contains("clip")) return "clip-" + g_clipVariant + ":";
         if (legacyFile.contains("ocr")) return "ocr:";
         if (legacyFile.contains("meta")) return "meta:";
+        if (legacyFile.contains("face")) return "face:";
         return "thumb:";
     }
     void loadFile(const QString &path, bool typed) {
@@ -5841,6 +5842,8 @@ private:
                 "curl -sL https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-linux-x64-1.23.2.tgz | tar xz --strip-components=2 onnxruntime-linux-x64-1.23.2/lib/libonnxruntime.so.1.23.2 && "
                 "mv libonnxruntime.so.1.23.2 libonnxruntime.so.1 && "
                 "echo " + g_clipVariant + " > clip-variant.txt && " +
+                "curl -sL -C - -o yunet.onnx https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx && "
+                "curl -sL -C - -o sface.onnx https://github.com/opencv/opencv_zoo/raw/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx && "
                 "echo " + g_dinoVariant + " > dino-variant.txt";
             auto *proc = new QProcess(this);
             auto *dlg = new QProgressDialog(

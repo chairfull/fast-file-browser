@@ -20,6 +20,7 @@ static QMutex g_mutex;
 static const OrtApi *g_api = nullptr;
 static OrtEnv *g_env = nullptr;
 static OrtSession *g_dino = nullptr, *g_clipVision = nullptr, *g_clipText = nullptr;
+static OrtSession *g_yunet = nullptr, *g_sface = nullptr;
 static bool g_triedLoad = false;
 static int g_clipSize = -1;
 
@@ -60,7 +61,7 @@ bool available() {
 void resetSessions() {
     QMutexLocker lock(&g_mutex);
     if (!g_api) return;
-    for (OrtSession **slot : {&g_dino, &g_clipVision, &g_clipText}) {
+    for (OrtSession **slot : {&g_dino, &g_clipVision, &g_clipText, &g_yunet, &g_sface}) {
         if (*slot) g_api->ReleaseSession(*slot);
         *slot = nullptr;
     }
@@ -305,6 +306,215 @@ float cosine(const QVector<float> &a, const QVector<float> &b) {
     double s = 0;
     for (int i = 0; i < a.size(); ++i) s += double(a[i]) * b[i];
     return float(s); // both L2-normalized
+}
+// ---- YuNet face detection + SFace recognition ---------------------------
+// YuNet (OpenCV zoo): input [1,3,320,320] BGR 0..255 (stretch resize, as
+// FaceDetectorYN does); outputs cls/obj/bbox/kps per stride 8/16/32.
+// SFace: 112x112 landmark-aligned crop, RGB (x-127.5)/128, 128-d output.
+bool faceModelsAvailable() {
+    return QFile::exists(modelPath("yunet.onnx")) &&
+           QFile::exists(modelPath("sface.onnx"));
+}
+// Multi-output variant of runImage: returns output name -> flat floats.
+static QHash<QString, QVector<float>> runMulti(OrtSession *sess,
+                                               QVector<float> &input,
+                                               int w, int h) {
+    QHash<QString, QVector<float>> results;
+    if (!sess) return results;
+    OrtMemoryInfo *mem = nullptr;
+    ignoreStatus(g_api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &mem));
+    int64_t dims[4] = {1, 3, h, w};
+    OrtValue *inVal = nullptr;
+    ignoreStatus(g_api->CreateTensorWithDataAsOrtValue(
+        mem, input.data(), input.size() * sizeof(float), dims, 4,
+        ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &inVal));
+    OrtAllocator *alloc = nullptr;
+    ignoreStatus(g_api->GetAllocatorWithDefaultOptions(&alloc));
+    char *inName = nullptr;
+    ignoreStatus(g_api->SessionGetInputName(sess, 0, alloc, &inName));
+    size_t outCount = 0;
+    ignoreStatus(g_api->SessionGetOutputCount(sess, &outCount));
+    QVector<char *> outNamePtrs;
+    QVector<const char *> outNames;
+    for (size_t i = 0; i < outCount; ++i) {
+        char *n = nullptr;
+        ignoreStatus(g_api->SessionGetOutputName(sess, i, alloc, &n));
+        outNamePtrs.push_back(n);
+        outNames.push_back(n);
+    }
+    const char *inNames[] = {inName};
+    QVector<OrtValue *> outVals(int(outCount), nullptr);
+    OrtStatus *st = g_api->Run(sess, nullptr, inNames, &inVal, 1,
+                               outNames.data(), outCount, outVals.data());
+    if (!st) {
+        for (size_t i = 0; i < outCount; ++i) {
+            if (!outVals[i]) continue;
+            float *data = nullptr;
+            ignoreStatus(g_api->GetTensorMutableData(
+                outVals[i], reinterpret_cast<void **>(&data)));
+            OrtTensorTypeAndShapeInfo *info = nullptr;
+            ignoreStatus(g_api->GetTensorTypeAndShape(outVals[i], &info));
+            size_t count = 0;
+            ignoreStatus(g_api->GetTensorShapeElementCount(info, &count));
+            if (data && outNamePtrs[i])
+                results[QString::fromUtf8(outNamePtrs[i])] =
+                    QVector<float>(data, data + int(count));
+            g_api->ReleaseTensorTypeAndShapeInfo(info);
+        }
+    } else {
+        qWarning("photon yunet run: %s", g_api->GetErrorMessage(st));
+        g_api->ReleaseStatus(st);
+    }
+    for (OrtValue *v : outVals) if (v) g_api->ReleaseValue(v);
+    if (inName) alloc->Free(alloc, inName);
+    for (char *n : outNamePtrs) if (n) alloc->Free(alloc, n);
+    g_api->ReleaseValue(inVal);
+    g_api->ReleaseMemoryInfo(mem);
+    return results;
+}
+struct RawFace {
+    QRectF box;          // pixels in original image
+    QPointF kps[5];      // landmarks, original image pixels
+    float score = 0;
+};
+static float iou(const QRectF &a, const QRectF &b) {
+    QRectF inter = a.intersected(b);
+    if (inter.isEmpty()) return 0;
+    double u = a.width() * a.height() + b.width() * b.height() -
+               inter.width() * inter.height();
+    return u > 0 ? float(inter.width() * inter.height() / u) : 0;
+}
+// Similarity transform (scale+rotation+translation) src -> dst, least
+// squares via complex arithmetic. Returns [a,b,tx,ty]: dst = (a*x-b*y+tx,
+// b*x+a*y+ty). Identity-ish fallback on degenerate input.
+static void similarityTransform(const QPointF src[5], const QPointF dst[5],
+                                double out[4]) {
+    double msx = 0, msy = 0, mdx = 0, mdy = 0;
+    for (int i = 0; i < 5; ++i) {
+        msx += src[i].x(); msy += src[i].y();
+        mdx += dst[i].x(); mdy += dst[i].y();
+    }
+    msx /= 5; msy /= 5; mdx /= 5; mdy /= 5;
+    double numRe = 0, numIm = 0, den = 0;
+    for (int i = 0; i < 5; ++i) {
+        double sx = src[i].x() - msx, sy = src[i].y() - msy;
+        double dx = dst[i].x() - mdx, dy = dst[i].y() - mdy;
+        // (dx + i dy) * conj(sx + i sy)
+        numRe += dx * sx + dy * sy;
+        numIm += dy * sx - dx * sy;
+        den += sx * sx + sy * sy;
+    }
+    if (den < 1e-9) { out[0] = 1; out[1] = 0; out[2] = 0; out[3] = 0; return; }
+    double a = numRe / den, b = numIm / den;
+    out[0] = a; out[1] = b;
+    out[2] = mdx - (a * msx - b * msy);
+    out[3] = mdy - (b * msx + a * msy);
+}
+// Warp original RGB image into the 112x112 SFace template using landmarks.
+static QVector<float> alignFace(const QImage &rgb, const QPointF kps[5]) {
+    static const QPointF tmpl[5] = {
+        {38.2946, 51.6963}, {73.5318, 51.5014}, {56.0252, 71.7366},
+        {41.5493, 92.3655}, {70.7299, 92.2041}};
+    double m[4];
+    similarityTransform(kps, tmpl, m);
+    double det = m[0] * m[0] + m[1] * m[1];
+    if (det < 1e-12) return {};
+    // Inverse: src = R^-1 (dst - t), R = [[a,-b],[b,a]]
+    QVector<float> out(3 * 112 * 112);
+    for (int y = 0; y < 112; ++y) {
+        for (int x = 0; x < 112; ++x) {
+            double dx = x - m[2], dy = y - m[3];
+            double sx = (m[0] * dx + m[1] * dy) / det;
+            double sy = (-m[1] * dx + m[0] * dy) / det;
+            int x0 = qBound(0, int(std::floor(sx)), rgb.width() - 1);
+            int y0 = qBound(0, int(std::floor(sy)), rgb.height() - 1);
+            int x1 = qMin(x0 + 1, rgb.width() - 1);
+            int y1 = qMin(y0 + 1, rgb.height() - 1);
+            double fx = qBound(0.0, sx - x0, 1.0);
+            double fy = qBound(0.0, sy - y0, 1.0);
+            const uchar *r0 = rgb.constScanLine(y0);
+            const uchar *r1 = rgb.constScanLine(y1);
+            for (int c = 0; c < 3; ++c) {
+                double v = (r0[x0 * 3 + c] * (1 - fx) + r0[x1 * 3 + c] * fx) * (1 - fy) +
+                           (r1[x0 * 3 + c] * (1 - fx) + r1[x1 * 3 + c] * fx) * fy;
+                out[c * 112 * 112 + y * 112 + x] = float((v - 127.5) / 128.0);
+            }
+        }
+    }
+    return out;
+}
+QVector<Face> faces(const QImage &img) {
+    QVector<Face> result;
+    if (img.isNull()) return result;
+    QMutexLocker lock(&g_mutex);
+    OrtSession *det = session(g_yunet, "yunet.onnx");
+    if (!det) return result;
+    const int S = 320;
+    QImage rgb = img.convertToFormat(QImage::Format_RGB888);
+    QImage small = rgb.scaled(S, S, Qt::IgnoreAspectRatio,
+                              Qt::SmoothTransformation);
+    QVector<float> input(3 * S * S);
+    for (int y = 0; y < S; ++y) {
+        const uchar *line = small.constScanLine(y);
+        for (int x = 0; x < S; ++x)
+            for (int c = 0; c < 3; ++c) // BGR order, raw 0..255
+                input[c * S * S + y * S + x] = line[x * 3 + (2 - c)];
+    }
+    auto outs = runMulti(det, input, S, S);
+    if (outs.isEmpty()) return result;
+    double sx = double(rgb.width()) / S, sy = double(rgb.height()) / S;
+    QVector<RawFace> raw;
+    for (int stride : {8, 16, 32}) {
+        const QVector<float> &cls = outs.value(QString("cls_%1").arg(stride));
+        const QVector<float> &obj = outs.value(QString("obj_%1").arg(stride));
+        const QVector<float> &bbox = outs.value(QString("bbox_%1").arg(stride));
+        const QVector<float> &kps = outs.value(QString("kps_%1").arg(stride));
+        int grid = S / stride;
+        int n = grid * grid;
+        if (cls.size() < n || obj.size() < n || bbox.size() < n * 4 ||
+            kps.size() < n * 10)
+            continue;
+        for (int i = 0; i < n; ++i) {
+            float score = std::sqrt(qMax(0.0f, cls[i]) * qMax(0.0f, obj[i]));
+            if (score < 0.6f) continue;
+            int col = i % grid, row = i / grid;
+            float cx = (col + bbox[i * 4 + 0]) * stride;
+            float cy = (row + bbox[i * 4 + 1]) * stride;
+            float w = std::exp(bbox[i * 4 + 2]) * stride;
+            float h = std::exp(bbox[i * 4 + 3]) * stride;
+            RawFace f;
+            f.score = score;
+            f.box = QRectF((cx - w / 2) * sx, (cy - h / 2) * sy, w * sx, h * sy);
+            for (int k = 0; k < 5; ++k)
+                f.kps[k] = QPointF((col + kps[i * 10 + k * 2]) * stride * sx,
+                                   (row + kps[i * 10 + k * 2 + 1]) * stride * sy);
+            raw.push_back(f);
+        }
+    }
+    std::sort(raw.begin(), raw.end(),
+              [](const RawFace &a, const RawFace &b) { return a.score > b.score; });
+    QVector<RawFace> kept;
+    for (const RawFace &f : raw) {
+        bool suppressed = false;
+        for (const RawFace &k : kept)
+            if (iou(f.box, k.box) > 0.3f) { suppressed = true; break; }
+        if (!suppressed) kept.push_back(f);
+    }
+    OrtSession *rec = session(g_sface, "sface.onnx");
+    for (const RawFace &f : kept) {
+        Face face;
+        face.score = f.score;
+        face.box = QRectF(f.box.x() / rgb.width(), f.box.y() / rgb.height(),
+                          f.box.width() / rgb.width(),
+                          f.box.height() / rgb.height());
+        if (rec) {
+            QVector<float> aligned = alignFace(rgb, f.kps);
+            if (!aligned.isEmpty())
+                face.emb = runImage(rec, aligned, 112, 0); // L2-normalized
+        }
+        result.push_back(face);
+    }
+    return result;
 }
 void warmup() {
     // Session creation (hundreds of MB) must never block the UI thread.
