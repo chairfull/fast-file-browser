@@ -7216,11 +7216,12 @@ public:
         // worker-thread helpers (ffmpeg/tesseract/...) plus any child
         // QProcesses (model download curl).
         hashCacheFlushAsync(); // appends are durable; close must not block
-        PackWriter::instance().flush();
         killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();
         saveSession();
         QMainWindow::closeEvent(ev);
+        // Pools may be wedged in decodes; exit now, helpers already killed.
+        QTimer::singleShot(300, qApp, [] { std::_Exit(0); });
     }
     FileView *view() {
         auto *v = static_cast<FileView *>(m_activeTabs->currentWidget());
