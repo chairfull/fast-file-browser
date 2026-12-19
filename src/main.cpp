@@ -5632,7 +5632,7 @@ protected:
     void refreshEmbTooltip() {
         QStringList lines;
         forEachView([&](FileView *v) {
-            if (v->embTotal() > 0 && v->embDone() < v->embTotal())
+            if (v->embTotal() > 0 && v->embDone() < v->embTotal()) {
                 int remaining = v->embTotal() - v->embDone();
                 QString eta;
                 if (g_indexCount > 0) {
@@ -5645,6 +5645,7 @@ protected:
                 lines << QString("%1 — %2 of %3 done, %4 remaining%5")
                              .arg(v->dir()).arg(v->embDone()).arg(v->embTotal())
                              .arg(remaining).arg(eta);
+            }
         });
         { QMutexLocker l(&g_treeMutex);
           if (g_treeActive)
