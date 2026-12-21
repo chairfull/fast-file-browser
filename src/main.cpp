@@ -291,8 +291,14 @@ static bool g_faceRegistryDirty = true;
 static QString faceNameFor(const QVector<float> &emb, bool createFiller = false) {
     static QVector<FacePerson> cache;
     if (g_faceRegistryDirty) { cache = loadFaceRegistry(); g_faceRegistryDirty = false; }
-    for (const auto &p : cache)
-        if (Embed::cosine(emb, p.emb) > 0.45f) return p.name;
+    // Best match, not first match: a lookalike earlier in the registry
+    // must not steal a face that matches someone else far better.
+    QString best; float bestCos = 0.45f;
+    for (const auto &p : cache) {
+        float cos = Embed::cosine(emb, p.emb);
+        if (cos > bestCos) { bestCos = cos; best = p.name; }
+    }
+    if (!best.isEmpty()) return best;
     if (!createFiller) return QString();
     QString name = QString("Person %1").arg(cache.size() + 1);
     cache.push_back({name, emb});
@@ -1963,7 +1969,8 @@ public:
             if (!m_faceEmbs.isEmpty()) {
                 QStringList names;
                 for (const auto &f : m_faceEmbs) {
-                    QString n = faceNameFor(f, true);
+                    QString n = faceNameFor(f); // viewing must not create people
+                    if (n.isEmpty()) n = "unnamed";
                     if (!names.contains(n)) names << n;
                 }
                 lines << "👤 " + names.join(", ");
@@ -7981,11 +7988,15 @@ public:
                         "Name:", QLineEdit::Normal, cur, &ok);
                     if (!ok || name.trimmed().isEmpty()) return;
                     auto people = loadFaceRegistry();
-                    bool found = false;
-                    for (auto &p : people)
-                        if (Embed::cosine(v->personEmb(), p.emb) > 0.45f) {
-                            p.name = name.trimmed(); found = true; break;
-                        }
+                    // Rename the best-matching person, not the first
+                    // over threshold, and refresh their embedding.
+                    int bi = -1; float bc = 0.45f;
+                    for (int pi = 0; pi < people.size(); ++pi) {
+                        float cos = Embed::cosine(v->personEmb(), people[pi].emb);
+                        if (cos > bc) { bc = cos; bi = pi; }
+                    }
+                    bool found = bi >= 0;
+                    if (found) { people[bi].name = name.trimmed(); people[bi].emb = v->personEmb(); }
                     if (!found) people.push_back({name.trimmed(), v->personEmb()});
                     saveFaceRegistry(people); g_faceRegistryDirty = true;
                     tw->setTabText(idx, "👤 " + name.trimmed());
@@ -8520,35 +8531,58 @@ private:
         });
         edit->addAction("👤 Faces in Folder…", this, [this] {
             if (!view()) return;
-            struct Cluster { QVector<float> emb; QVector<Entry> photos; QVector<float> scores; QString name; };
+            struct Cluster { QVector<float> emb; QVector<Entry> photos;
+                             QVector<QVector<float>> faceEmbs;
+                             QVector<float> scores; QString name; };
             QVector<Cluster> clusters;
             for (const Entry &e : view()->entriesSnapshot())
                 for (const auto &f : e.faceEmbs) {
-                    bool placed = false;
-                    for (auto &c : clusters) {
-                        float cos = Embed::cosine(f, c.emb);
-                        if (cos > 0.45f) {
-                            bool dup=false;
-                            for (int pi=0;pi<c.photos.size();++pi)
-                                if(c.photos[pi].path==e.path){dup=true;c.scores[pi]=qMax(c.scores[pi],cos);}
-                            if(!dup){c.photos.push_back(e);c.scores.push_back(cos);
-                                // Centroid drift guard: average toward
-                                // members so one lookalike can't chain
-                                // two celebrities into one cluster.
-                                float w = 1.0f / qMin(20, int(c.photos.size()));
-                                float norm = 0;
-                                for (int k = 0; k < c.emb.size() && k < f.size(); ++k) {
-                                    c.emb[k] += (f[k] - c.emb[k]) * w;
-                                    norm += c.emb[k] * c.emb[k];
-                                }
-                                norm = qSqrt(norm);
-                                if (norm > 0) for (float &x : c.emb) x /= norm;
-                            }
-                            placed = true; break;
-                        }
+                    // Best-matching cluster, not first over threshold:
+                    // first-match let an earlier lookalike cluster steal
+                    // faces that matched their own person far better.
+                    int bestIdx = -1; float bestCos = 0.45f;
+                    for (int ci = 0; ci < clusters.size(); ++ci) {
+                        float cos = Embed::cosine(f, clusters[ci].emb);
+                        if (cos > bestCos) { bestCos = cos; bestIdx = ci; }
                     }
-                    if (!placed) clusters.push_back({f, {e}, {1.0f}, faceNameFor(f, true)});
+                    if (bestIdx < 0) {
+                        clusters.push_back({f, {e}, {f}, {1.0f}, QString()});
+                        continue;
+                    }
+                    Cluster &c = clusters[bestIdx];
+                    bool dup = false;
+                    for (int pi = 0; pi < c.photos.size(); ++pi)
+                        if (c.photos[pi].path == e.path) {
+                            dup = true;
+                            if (bestCos > c.scores[pi]) c.faceEmbs[pi] = f;
+                        }
+                    if (!dup) {
+                        c.photos.push_back(e); c.faceEmbs.push_back(f);
+                        c.scores.push_back(bestCos);
+                        // True running mean (w = 1/n): the old 1/20 cap
+                        // kept the centroid drifting at constant step
+                        // forever, so large clusters could walk across
+                        // identities one lookalike at a time.
+                        float w = 1.0f / int(c.photos.size());
+                        float norm = 0;
+                        for (int k = 0; k < c.emb.size() && k < f.size(); ++k) {
+                            c.emb[k] += (f[k] - c.emb[k]) * w;
+                            norm += c.emb[k] * c.emb[k];
+                        }
+                        norm = qSqrt(norm);
+                        if (norm > 0) for (float &x : c.emb) x /= norm;
+                    }
                 }
+            // Rescore against the final centroid: join-time scores are
+            // stale, and the seed's hard-coded 1.0 made the first photo
+            // encountered always the representative and "Best match"
+            // always 100%. Name from the centroid, not the seed face.
+            for (auto &c : clusters) {
+                if (c.photos.size() > 1)
+                    for (int k = 0; k < c.photos.size(); ++k)
+                        c.scores[k] = Embed::cosine(c.faceEmbs[k], c.emb);
+                c.name = faceNameFor(c.emb, true);
+            }
             QDialog dlg(this);
             dlg.setWindowTitle("👤 Faces");
             auto *lay = new QVBoxLayout(&dlg);
@@ -8682,11 +8716,15 @@ private:
                     "Name:", QLineEdit::Normal, clusters[i].name, &ok);
                 if (!ok || name.trimmed().isEmpty()) return;
                 auto people = loadFaceRegistry();
-                bool found = false;
-                for (auto &p : people)
-                    if (Embed::cosine(clusters[i].emb, p.emb) > 0.45f) {
-                        p.name = name.trimmed(); found = true; break;
-                    }
+                // Rename the best-matching person, not the first
+                // over threshold, and refresh their embedding.
+                int bi = -1; float bc = 0.45f;
+                for (int pi = 0; pi < people.size(); ++pi) {
+                    float cos = Embed::cosine(clusters[i].emb, people[pi].emb);
+                    if (cos > bc) { bc = cos; bi = pi; }
+                }
+                bool found = bi >= 0;
+                if (found) { people[bi].name = name.trimmed(); people[bi].emb = clusters[i].emb; }
                 if (!found) people.push_back({name.trimmed(), clusters[i].emb});
                 saveFaceRegistry(people); g_faceRegistryDirty = true;
                 clusters[i].name = name.trimmed();
