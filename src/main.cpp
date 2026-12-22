@@ -5256,7 +5256,7 @@ protected:
             QColor fg = (m_selection.contains(i)) ? palette().highlightedText().color() : palette().text().color();
             if (m_related.contains(i)) {
                 p.setPen(QPen(QColor(255, 170, 0), 3));
-                p.setBrush(Qt::NoBrush);
+                p.setBrush(QColor(255, 140, 0, 70));
                 p.drawRoundedRect(r.adjusted(1,1,-1,-1), 8, 8);
             }
             if (m_grid) {
@@ -5988,6 +5988,8 @@ protected:
 
     QSet<int> m_related;
     bool m_relatedHeld = false;
+    bool m_rHeld = false, m_tHeld = false;
+    QElapsedTimer m_rtTimer; int m_rtPending = 0;
     void computeRelated() {
         m_related.clear();
         int src = m_hover >= 0 ? m_hover : m_selected;
@@ -6004,23 +6006,41 @@ protected:
             const Entry &b = m_entries[i];
             qint64 dt = qAbs(b.mtime - a.mtime);
             bool nameRel = !sa.isEmpty() && stem(b.name) == sa;
-            if ((nameRel && dt <= 600) || dt <= 120) m_related.insert(i);
+            bool timeRel = dt <= 120;
+            bool hit = (m_rHeld && m_tHeld) ? (nameRel && timeRel)
+                     : m_rHeld ? nameRel : timeRel;
+            if (hit) m_related.insert(i);
         }
-        emit status(QString("Related: %1 file(s) (name stem + modified within 2m, stem within 10m)")
-                    .arg(m_related.size()));
+        emit status(QString("Related: %1 file(s) (%2)")
+                    .arg(m_related.size())
+                    .arg(m_rHeld && m_tHeld ? "name+time" : m_rHeld ? "name" : "time"));
         update();
     }
     void keyReleaseEvent(QKeyEvent *ev) override {
-        if (ev->key() == Qt::Key_R && !ev->isAutoRepeat()) {
-            m_relatedHeld = false; m_related.clear(); update();
+        if ((ev->key() == Qt::Key_R || ev->key() == Qt::Key_T) && !ev->isAutoRepeat()) {
+            if (m_rtPending == ev->key() && m_rtTimer.elapsed() <= 250 &&
+                !m_rHeld && !m_tHeld)
+                typeAhead(ev->key() == Qt::Key_R ? "r" : "t");
+            m_rtPending = 0;
+            if (ev->key() == Qt::Key_R) m_rHeld = false; else m_tHeld = false;
+            m_relatedHeld = m_rHeld || m_tHeld;
+            if (m_relatedHeld) computeRelated();
+            else { m_related.clear(); update(); }
         }
         QWidget::keyReleaseEvent(ev);
     }
     void keyPressEvent(QKeyEvent *ev) override {
-        if (ev->key() == Qt::Key_R && !ev->isAutoRepeat() &&
+        if ((ev->key() == Qt::Key_R || ev->key() == Qt::Key_T) && !ev->isAutoRepeat() &&
             !(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) &&
             !(m_typeTimer.isValid() && m_typeTimer.elapsed() <= 900 && !m_typeBuffer.isEmpty())) {
-            m_relatedHeld = true; computeRelated(); return;
+            // Tap = type-ahead, hold (>250ms) = related.
+            m_rtPending = ev->key(); m_rtTimer.restart();
+            QTimer::singleShot(250, this, [this] {
+                if (!m_rtPending) return;
+                if (m_rtPending == Qt::Key_R) m_rHeld = true; else m_tHeld = true;
+                m_relatedHeld = true; computeRelated();
+            });
+            return;
         }
         if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
             m_hoverTimer.stop();
