@@ -3910,7 +3910,12 @@ public:
     void setPaneColorState(bool on, const QString &name, const QString &css) {
         if (!m_paneColorBtn) return;
         m_paneColorBtn->setChecked(on);
-        m_paneColorBtn->setText(on ? "🎨 " + name : "🎨");
+        m_paneColorBtn->setText("🎨");
+        m_paneColorBtn->setFixedWidth(44);
+        // Swatch via background; red strikeout when none (border trick).
+        m_paneColorBtn->setStyleSheet(on
+            ? QString("background:%1;border:2px solid palette(mid);").arg(name.toLower())
+            : "background:transparent;border:2px solid red;");
         m_paneColorBtn->setStyleSheet(css);
     }
     QPushButton *paneColorBtn() const { return m_paneColorBtn; }
