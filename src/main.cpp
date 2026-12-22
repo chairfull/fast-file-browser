@@ -5564,8 +5564,9 @@ protected:
                     p.setClipPath(clip);
                     if (e.thumb.hasAlphaChannel()) {
                         // Checkerboard sells transparency: one tiled-brush
-                        // fill (anchored to the cell, as the old loops were)
-                        // instead of ~180 fillRects per alpha cell.
+                        // fill anchored to the VIEWPORT (brush origin 0,0
+                        // in widget coords; cells already carry -m_offset),
+                        // so pattern stays still while icons scroll over it.
                         static const QBrush checker = [] {
                             QPixmap tile(20, 20);
                             tile.fill(QColor(235, 235, 235));
@@ -5574,9 +5575,8 @@ protected:
                             tp.fillRect(0, 10, 10, 10, QColor(170, 170, 170));
                             return QBrush(tile);
                         }();
-                        p.setBrushOrigin(box2.topLeft());
-                        p.fillRect(box2, checker);
                         p.setBrushOrigin(0, 0);
+                        p.fillRect(box2, checker);
                     }
                     if (g_blurAdult && entryAdultBlur(e)) {
                         QPixmap step = e.thumb.scaled(48, 36, Qt::IgnoreAspectRatio,
@@ -6431,6 +6431,22 @@ protected:
             break;
         case Qt::Key_Backspace: goUp(); break;
         case Qt::Key_Space: {
+            // Folder-inner preview: focus the inner file being previewed,
+            // not the folder entry (which has no image to show).
+            if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
+                !m_folderFiles.isEmpty()) {
+                int fi2 = (m_folderIdx % m_folderFiles.size() +
+                           m_folderFiles.size()) % m_folderFiles.size();
+                QString p = m_folderFiles[fi2];
+                QFileInfo qfi(p);
+                Entry inner;
+                inner.name = qfi.fileName(); inner.path = p;
+                inner.isDir = false; inner.size = qfi.size();
+                inner.mtime = qfi.lastModified().toSecsSinceEpoch();
+                inner.kind = kindOf(inner.name, false);
+                emit focusRequested(inner);
+                break;
+            }
             int idx = m_hover >= 0 ? m_hover : m_selected;
             if (idx >= 0) { m_selected = idx; m_selection = {idx}; update();
                             emit focusRequested(m_entries[idx]); }
