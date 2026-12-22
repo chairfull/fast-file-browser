@@ -5917,6 +5917,31 @@ protected:
 
     // ---- hover / Imagus
     static FileView *&previewOwner() { static FileView *o = nullptr; return o; }
+    QStringList m_folderFiles;
+    int m_folderIdx = 0;
+    QString m_folderPreviewDir;
+    void showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
+        if (kind == Kind::Image) m_preview->showImage(path, thumb, QCursor::pos());
+        else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos());
+        else if (kind == Kind::Text) m_preview->showGenerated(path, QCursor::pos(), 0);
+        else if (kind == Kind::Audio) m_preview->showAudio(path, thumb, QCursor::pos());
+        else if (kind == Kind::Pdf) m_preview->showGenerated(path, QCursor::pos(), 2);
+        else if (kind == Kind::Archive) m_preview->showGenerated(path, QCursor::pos(), 3);
+        else m_preview->showImage(path, thumb, QCursor::pos());
+    }
+    void showFolderFile() {
+        if (m_folderFiles.isEmpty()) {
+            m_preview->showGenerated(m_folderPreviewDir, QCursor::pos(), 1);
+            return;
+        }
+        m_folderIdx = (m_folderIdx % m_folderFiles.size() + m_folderFiles.size())
+                      % m_folderFiles.size();
+        QString p = m_folderFiles[m_folderIdx];
+        emit status(QString("%1  [%2/%3 ←→]")
+            .arg(QFileInfo(p).fileName()).arg(m_folderIdx + 1)
+            .arg(m_folderFiles.size()));
+        showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), QPixmap());
+    }
     void showHover() {
         if (m_menuOpen) return;
         if (!window()->isActiveWindow()) return;
@@ -5932,15 +5957,29 @@ protected:
         m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
         m_preview->setClipEmb(e.clipEmb);
         m_preview->setFaceEmbs(e.faceEmbs);
-        if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
+        if (e.kind == Kind::Dir) {
+            if (m_folderPreviewDir != e.path) {
+                m_folderPreviewDir = e.path;
+                m_folderFiles.clear(); m_folderIdx = 0;
+                QDir d(e.path);
+                for (const QFileInfo &fi : d.entryInfoList(
+                         QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
+                    if (kindOf(fi.fileName(), false) != Kind::Other)
+                        m_folderFiles << fi.absoluteFilePath();
+                    if (m_folderFiles.size() >= 5000) break;
+                }
+            }
+            showFolderFile();
+        }
+        else if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
-        else if (e.kind == Kind::Dir) m_preview->showGenerated(e.path, QCursor::pos(), 1);
         else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0);
         else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
         else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
     }
     void closePreviewNow() {
+        m_folderPreviewDir.clear(); m_folderFiles.clear();
         m_hoverTimer.stop();
         m_preview->closePreview();
         if (previewOwner() == this) previewOwner() = nullptr;
@@ -5982,6 +6021,16 @@ protected:
         // Left/Right while previewing: cycle previews (wrapping), never
         // move the grid selection/focus.
         m_stepClock.restart();
+        if (!m_folderPreviewDir.isEmpty() && m_hover >= 0 &&
+            m_hover < m_entries.size() &&
+            m_entries[m_hover].path == m_folderPreviewDir &&
+            !m_folderFiles.isEmpty()) {
+            m_folderIdx += delta;
+            m_preview->attachTo(window());
+            m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0,0)), window()->size()));
+            showFolderFile();
+            return;
+        }
         if (m_entries.isEmpty()) return;
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
