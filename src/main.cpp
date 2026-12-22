@@ -5542,19 +5542,6 @@ protected:
                     }
                     tint = e.tintCache;
                 }
-                QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
-                QColor t0 = tint; t0.setAlpha(0);
-                QColor t1 = tint; t1.setAlpha(e.isDir ? 190 : 110);
-                QColor t2 = tint; t2.setAlpha(e.isDir ? 235 : 160);
-                grad.setColorAt(0, t0);
-                grad.setColorAt(0.45, t1);
-                grad.setColorAt(1, t2);
-                p.save();
-                QPainterPath stripClip;
-                stripClip.addRoundedRect(r, 8, 8);
-                p.setClipPath(stripClip);
-                p.fillRect(strip, grad);
-                p.restore();
                 bool sel = m_selection.contains(i);
                 p.setPen(sel ? palette().highlight().color()
                              : QColor(255, 255, 255,
@@ -5568,14 +5555,24 @@ protected:
                     else meta = entrySizeText(e);
                 }
                 int metaW = meta.isEmpty() ? 0 : p.fontMetrics().horizontalAdvance(meta) + 8;
-                p.drawText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
+                auto shadowText = [&](QRect rect, int align, const QString &txt, QColor fg) {
+                    QColor sh(0, 0, 0, qMin(200, fg.alpha()));
+                    p.setPen(sh);
+                    p.drawText(rect.translated(1, 1), align, txt);
+                    p.setPen(fg);
+                    p.drawText(rect, align, txt);
+                };
+                QColor nameFg = sel ? palette().highlight().color()
+                    : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
+                shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
                            Qt::AlignLeft | Qt::AlignVCenter,
-                           p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6));
+                           p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6),
+                           nameFg);
                 if (!meta.isEmpty()) {
-                    p.setPen(sel ? palette().highlight().color()
-                                 : QColor(255, 255, 255, e.isDir ? 230 : 115));
-                    p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
-                               Qt::AlignRight | Qt::AlignVCenter, meta);
+                    QColor metaFg = sel ? palette().highlight().color()
+                        : QColor(255, 255, 255, e.isDir ? 230 : 180);
+                    shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
+                               Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
                 }
                 if (m_selection.contains(i) || i == m_selected) {
                     // Loud selection: saturation-boost overlay (cheap painter
