@@ -6279,7 +6279,7 @@ protected:
             const Entry &b = m_entries[i];
             qint64 dt = qAbs(b.mtime - a.mtime);
             bool nameRel = !sa.isEmpty() && stem(b.name) == sa;
-            bool timeRel = dt <= 120;
+            bool timeRel = dt <= 600;
             bool hit = (m_rHeld && m_tHeld) ? (nameRel && timeRel)
                      : m_rHeld ? nameRel : timeRel;
             if (hit) m_related.insert(i);
@@ -6442,9 +6442,20 @@ protected:
             m_rHeld = true; m_tHeld = false; computeRelated();
             m_selection = m_related; update();
         });
-        menu.addAction("Select Matching Time (2m)", this, [this] {
+        menu.addAction("Select Matching Time (10m)", this, [this] {
             m_rHeld = false; m_tHeld = true; computeRelated();
             m_selection = m_related; update();
+        });
+        menu.addAction("Select Similar (CLIP)", this, [this, e] {
+            m_selection.clear(); m_related.clear();
+            if (!e.clipEmb.isEmpty())
+                for (int i = 0; i < m_entries.size(); ++i)
+                    if (!m_entries[i].clipEmb.isEmpty() &&
+                        Embed::cosine(e.clipEmb, m_entries[i].clipEmb) >= 0.85f) {
+                        m_selection.insert(i); m_related.insert(i);
+                    }
+            emit status(QString("Similar (CLIP ≥0.85): %1").arg(m_selection.size()));
+            update();
         });
         menu.addAction("Select Matching Name + Time", this, [this] {
             m_rHeld = true; m_tHeld = true; computeRelated();
