@@ -2159,7 +2159,7 @@ public:
         });
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode] {
             if (m_previewGen.load() != gen) return QImage();
-            return mode == 1 ? makeFolderThumb(p, 4, QSize(cap.width() / 2, cap.height() / 2),
+            return mode == 1 ? makeFolderThumb(p, 4, QSize(qMin(cap.width(), cap.height()) / 2, qMin(cap.width(), cap.height()) / 2),
                                                &m_previewGen, gen)
                  : mode == 2 ? makePdfThumb(p, cap.width())
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
