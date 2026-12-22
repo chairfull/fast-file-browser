@@ -8524,9 +8524,10 @@ public:
             m_stack->setCurrentIndex(2);
             m_pdfPage = 1; m_pdfTotal = 0;
             m_pdfZoom = 1.0; m_pdfPan = QPoint();
-            m_pdfCache.clear(); m_pdfInFlight.clear();
+            m_pdfCache.clear(); m_pdfCacheLo.clear(); m_pdfInFlight.clear();
+            m_pdfImgPage = 0;
             m_pdfImg = e.thumb.isNull() ? QImage() : e.thumb.toImage(); // instant placeholder
-            m_hint->setText("PgUp/PgDn · wheel scroll · Ctrl+wheel zoom · drag pan · Space/Esc close");
+            m_hint->setText("PgUp/PgDn · wheel zoom · drag pan · Space/Esc close");
             pdfUpdateCount();
             QTimer::singleShot(0, this, [this] { pdfRender(); });
             pdfRequest(1, true);
@@ -8564,18 +8565,15 @@ public:
         if (o == m_pdfLabel) {
             if (e->type() == QEvent::Wheel) {
                 auto *we = static_cast<QWheelEvent *>(e);
-                int dy = we->angleDelta().y(), dx = we->angleDelta().x();
-                if (we->modifiers() & Qt::ControlModifier) {
-                    double old = m_pdfZoom;
-                    m_pdfZoom = qBound(0.2, m_pdfZoom * (dy > 0 ? 1.15 : 0.87), 8.0);
-                    // Zoom centred on cursor: point under it stays put.
-                    QPointF c(m_pdfLabel->width() / 2.0, m_pdfLabel->height() / 2.0);
-                    QPointF cur = we->position();
-                    m_pdfPan = (cur - c - (cur - c - QPointF(m_pdfPan)) *
-                                (m_pdfZoom / old)).toPoint();
-                } else {
-                    m_pdfPan += QPoint(dx / 2, dy / 2); // wheel scrolls page
-                }
+                int dy = we->angleDelta().y();
+                if (dy == 0) return true;
+                double old = m_pdfZoom;
+                m_pdfZoom = qBound(0.2, m_pdfZoom * (dy > 0 ? 1.15 : 0.87), 8.0);
+                // Zoom centred on cursor: point under it stays put.
+                QPointF c(m_pdfLabel->width() / 2.0, m_pdfLabel->height() / 2.0);
+                QPointF cur = we->position();
+                m_pdfPan = (cur - c - (cur - c - QPointF(m_pdfPan)) *
+                            (m_pdfZoom / old)).toPoint();
                 pdfRender();
                 return true;
             }
@@ -8724,9 +8722,12 @@ private:
     void pdfGo(int page) {
         if (page < 1 || (m_pdfTotal > 0 && page > m_pdfTotal) || page == m_pdfPage) return;
         m_pdfPage = page;
-        m_pdfPan = QPoint();
+        // Zoom + pan carry across pages.
         auto it = m_pdfCache.find(page);
-        if (it != m_pdfCache.end()) m_pdfImg = it.value(); // else hold previous as placeholder
+        auto itLo = m_pdfCacheLo.find(page);
+        if (it != m_pdfCache.end()) { m_pdfImg = it.value(); m_pdfImgPage = page; }
+        else if (itLo != m_pdfCacheLo.end()) { m_pdfImg = itLo.value(); m_pdfImgPage = page; }
+        // else hold previous, dimmed + page number (pdfRender)
         pdfUpdateCount();
         pdfRender();
         pdfRequest(page, true);
@@ -8735,47 +8736,66 @@ private:
         if (m_pdfPage > 1) pdfRequest(m_pdfPage - 1, false);
         if (m_pdfTotal == 0 || m_pdfPage < m_pdfTotal) pdfRequest(m_pdfPage + 1, false);
     }
+    static QThreadPool *pdfPool() {
+        static QThreadPool *pool = [] {
+            auto *p = new QThreadPool; p->setMaxThreadCount(2); return p;
+        }();
+        return pool;
+    }
     void pdfRequest(int page, bool current) {
-        if (page < 1 || m_pdfCache.contains(page) || m_pdfInFlight.contains(page)) {
-            if (current) pdfPrefetch();
+        if (page < 1) return;
+        if (m_pdfCache.contains(page)) { if (current) pdfPrefetch(); return; }
+        // Fast low-res first (prefetch too), hi-res only for current page:
+        // one 1400px render queued behind thumbs looked like a no-op.
+        const bool hi = current && m_pdfCacheLo.contains(page);
+        const int key = page * 2 + (hi ? 1 : 0);
+        if (m_pdfInFlight.contains(key)) return;
+        if (!hi && m_pdfCacheLo.contains(page)) {
+            if (current) pdfRequest(page, true);
             return;
         }
-        m_pdfInFlight.insert(page);
+        m_pdfInFlight.insert(key);
         const quint64 gen = m_loadGen;
         const QString path = m_path;
+        const int width = hi ? 1100 : 520;
         auto *w = new QFutureWatcher<QImage>(this);
-        connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, gen, page] {
+        connect(w, &QFutureWatcher<QImage>::finished, this,
+                [this, w, gen, page, hi, key] {
             QImage img = w->result(); w->deleteLater();
             if (gen != m_loadGen) return;
-            m_pdfInFlight.remove(page);
+            m_pdfInFlight.remove(key);
             if (img.isNull()) {
-                if (page > 1 && m_pdfTotal == 0) { // past end, count unknown
+                if (page > 1 && m_pdfTotal == 0 && !hi) {
                     m_pdfTotal = page - 1;
                     if (m_pdfPage > m_pdfTotal) pdfGo(m_pdfTotal);
                     pdfUpdateCount();
-                } else if (page == m_pdfPage) {
-                    m_hint->setText("No preview · Space/Esc close");
+                } else if (page == m_pdfPage && m_pdfImgPage != page) {
+                    m_hint->setText("No preview \u00b7 Space/Esc close");
                 }
                 return;
             }
             if (img.height() > 6000)
                 img = img.scaledToHeight(6000, Qt::SmoothTransformation);
-            m_pdfCache.insert(page, img);
-            while (m_pdfCache.size() > 5) { // keep current +- neighbours
-                int far = -1, dist = -1;
-                for (int k : m_pdfCache.keys())
-                    if (k != m_pdfPage && qAbs(k - m_pdfPage) > dist) { dist = qAbs(k - m_pdfPage); far = k; }
-                if (far < 0) break;
-                m_pdfCache.remove(far);
-            }
+            (hi ? m_pdfCache : m_pdfCacheLo).insert(page, img);
+            for (auto *cache : {&m_pdfCache, &m_pdfCacheLo})
+                while (cache->size() > 5) {
+                    int far = -1, dist = -1;
+                    for (int k : cache->keys())
+                        if (k != m_pdfPage && qAbs(k - m_pdfPage) > dist) {
+                            dist = qAbs(k - m_pdfPage); far = k;
+                        }
+                    if (far < 0) break;
+                    cache->remove(far);
+                }
             if (page == m_pdfPage) {
-                m_pdfImg = img;
+                m_pdfImg = img; m_pdfImgPage = page;
                 pdfRender();
+                if (!hi) pdfRequest(page, true); // upgrade to hi-res
                 pdfPrefetch();
             }
         });
-        w->setFuture(QtConcurrent::run([path, page] {
-            return makePdfThumb(path, 1400, page);
+        w->setFuture(QtConcurrent::run(pdfPool(), [path, page, width] {
+            return makePdfThumb(path, width, page);
         }));
     }
     void pdfRender() {
@@ -8794,9 +8814,17 @@ private:
         QPixmap canvas(avail);
         canvas.fill(Qt::transparent);
         QPainter p(&canvas);
+        const bool stale = m_pdfImgPage != m_pdfPage;
+        if (stale) p.setOpacity(0.35);
         p.drawPixmap(QPoint((avail.width() - shown.width()) / 2 + m_pdfPan.x(),
                             (avail.height() - shown.height()) / 2 + m_pdfPan.y()),
                      m_pdfPixmap);
+        if (stale) { // instant feedback: page change registered
+            p.setOpacity(1.0);
+            p.setPen(Qt::white);
+            QFont f = p.font(); f.setPixelSize(64); f.setBold(true); p.setFont(f);
+            p.drawText(canvas.rect(), Qt::AlignCenter, QString::number(m_pdfPage));
+        }
         m_pdfLabel->setPixmap(canvas);
     }
     void renderImage() {
@@ -8856,8 +8884,10 @@ private:
     QPoint m_pdfPan, m_pdfPanStart, m_pdfDrag;
     bool m_pdfDragging = false;
     QImage m_pdfImg;
-    QMap<int, QImage> m_pdfCache;
-    QSet<int> m_pdfInFlight;
+    int m_pdfImgPage = 0; // page m_pdfImg actually shows (0 = thumb)
+    QMap<int, QImage> m_pdfCache;    // hi-res
+    QMap<int, QImage> m_pdfCacheLo;  // fast first pass
+    QSet<int> m_pdfInFlight;         // page*2 + (hi?1:0)
     qint64 m_pdfRenderKey = -1;
     QSize m_pdfRenderShown;
     QPixmap m_pdfPixmap;
