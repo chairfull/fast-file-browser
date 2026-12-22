@@ -2,6 +2,7 @@
 #include <QWidget>
 #include <QImage>
 #include <QString>
+#include <atomic>
 struct mpv_handle;
 struct mpv_render_context;
 
@@ -53,4 +54,5 @@ private:
     int m_rot = 0;
     double m_zoom = 1.0;
     QPoint m_pan;
+    std::atomic<bool> m_renderQueued{false};
 };

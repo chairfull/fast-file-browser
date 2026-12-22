@@ -2225,6 +2225,7 @@ public:
         if (!target.isEmpty()) setFixedSize(target); // never inherit prev size
         bool cached = m_hoverCache.contains(path);
         if (cached) {
+            m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
             m_basePixmap = m_hoverCache[path];
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
@@ -2250,8 +2251,7 @@ public:
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
-            if (m_hoverCache.size() > 24) m_hoverCache.erase(m_hoverCache.begin());
-            m_hoverCache[p] = m_basePixmap;
+            cacheInsert(p, m_basePixmap);
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(img.size(), cap) : target,
                 Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -2267,17 +2267,27 @@ public:
             return decodeImage(p, qMax(cap.width(), cap.height()));
         }));
     }
+    void cacheInsert(const QString &path, const QPixmap &pm) {
+        m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
+        m_hoverCache[path] = pm;
+        while (m_hoverCache.size() > 24 && !m_cacheOrder.isEmpty())
+            m_hoverCache.remove(m_cacheOrder.takeFirst());
+    }
     void prefetchImage(const QString &path) {
-        if (path.isEmpty() || m_hoverCache.contains(path)) return;
+        // Separate pool: prefetches must never queue ahead of the decode
+        // the user is waiting on. Dedup in-flight (every step re-asks
+        // for overlapping neighbours).
+        if (path.isEmpty() || m_hoverCache.contains(path) ||
+            m_prefetching.contains(path)) return;
+        m_prefetching.insert(path);
         QSize cap = capSize();
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, path] {
             QImage img = watcher->result(); watcher->deleteLater();
-            if (img.isNull() || m_hoverCache.contains(path)) return;
-            if (m_hoverCache.size() > 24) m_hoverCache.erase(m_hoverCache.begin());
-            m_hoverCache[path] = QPixmap::fromImage(img);
+            m_prefetching.remove(path);
+            if (!img.isNull()) cacheInsert(path, QPixmap::fromImage(img));
         });
-        watcher->setFuture(QtConcurrent::run(previewPool(), [path, cap] {
+        watcher->setFuture(QtConcurrent::run(prefetchPool(), [path, cap] {
             return decodeImage(path, qMax(cap.width(), cap.height()));
         }));
     }
@@ -2454,6 +2464,15 @@ protected:
         else QWidget::keyPressEvent(e);
     }
 private:
+    static QThreadPool *prefetchPool() {
+        static QThreadPool *pool = [] {
+            auto *pl = new QThreadPool;
+            pl->setMaxThreadCount(2);
+            pl->setExpiryTimeout(30000);
+            return pl;
+        }();
+        return pool;
+    }
     static QThreadPool *previewPool() {
         static QThreadPool *pool = [] {
             auto *pl = new QThreadPool;
@@ -2499,6 +2518,8 @@ private:
     QVector<float> m_clipEmb;
     QVector<QVector<float>> m_faceEmbs;
     QHash<QString, QPixmap> m_hoverCache;
+    QStringList m_cacheOrder;
+    QSet<QString> m_prefetching;
     MpvWidget *m_mpv = nullptr;
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
@@ -6461,6 +6482,8 @@ protected:
     QStringList m_folderFiles;
     int m_folderIdx = 0;
     QString m_folderPreviewDir;
+    PreviewPack m_folderPack; // loaded once per folder, not per step
+    QHash<QString, QPixmap> m_folderThumbs;
     void showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
         if (kind == Kind::Image) m_preview->showImage(path, thumb, QCursor::pos());
         else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos(), thumb);
@@ -6486,18 +6509,31 @@ protected:
         emit status(QString("%1  %2/%3")
             .arg(QFileInfo(p).fileName()).arg(m_folderIdx + 1)
             .arg(m_folderFiles.size()));
-        QPixmap ph;
-        {
-            PreviewPack pack; pack.load(m_folderPreviewDir);
+        // Placeholder from RAM like inside-folder e.thumb. Previously
+        // every step did pack.load() (5 stats + full index hash copy)
+        // + stat + pread + thumb decode on the GUI thread.
+        QElapsedTimer dbg; if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) dbg.start();
+        QPixmap ph = m_folderThumbs.value(p);
+        if (ph.isNull()) {
+            if (m_folderPack.dir != m_folderPreviewDir)
+                m_folderPack.load(m_folderPreviewDir);
             QFileInfo fi(p);
-            QImage t = pack.readThumb(fi.fileName(),
+            QImage t = m_folderPack.readThumb(fi.fileName(),
                 fi.lastModified().toSecsSinceEpoch(), fi.size());
-            if (!t.isNull()) ph = QPixmap::fromImage(t);
+            if (!t.isNull()) {
+                ph = QPixmap::fromImage(t);
+                if (m_folderThumbs.size() > 128) m_folderThumbs.clear();
+                m_folderThumbs[p] = ph;
+            }
         }
+        if (dbg.isValid())
+            fprintf(stderr, "[folder-cycle] %d/%d placeholder %lld ms\n",
+                    m_folderIdx + 1, int(m_folderFiles.size()),
+                    (long long)dbg.elapsed());
         m_preview->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
         showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
         int n = m_folderFiles.size();
-        for (int d : {-1, 1, 2}) {
+        for (int d : {-2, -1, 1, 2}) {
             QString np = m_folderFiles[(m_folderIdx + d + n) % n];
             if (kindOf(QFileInfo(np).fileName(), false) == Kind::Image)
                 m_preview->prefetchImage(np);
@@ -6527,7 +6563,8 @@ protected:
             if (!m_preview->isVisible() || m_folderPreviewDir != e.path) {
                 saveFolderIdx();
                 m_folderPreviewDir = e.path;
-                m_folderFiles.clear();
+                m_folderFiles.clear(); m_folderThumbs.clear();
+                m_folderPack = PreviewPack();
                 m_folderIdx = QSettings().value(
                     "folderPreviewIdx/" + folderKey(e.path), 0).toInt();
                 // Bounded, name-only scan on the GUI thread: entryInfoList
@@ -6556,6 +6593,12 @@ protected:
                 m_folderPreviewDir.clear(); m_folderFiles.clear();
             }
             m_preview->setIndex(m_hover + 1, int(m_entries.size()));
+            for (int d : {-2, -1, 1, 2}) {
+                int j = m_hover + d;
+                if (j >= 0 && j < m_entries.size() &&
+                    m_entries[j].kind == Kind::Image)
+                    m_preview->prefetchImage(m_entries[j].path);
+            }
             if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
             else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos(), e.thumb);
             else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0, e.thumb);

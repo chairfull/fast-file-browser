@@ -28,6 +28,14 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     mpv_set_option_string(m_mpv, "loop-file", "inf");
     mpv_set_option_string(m_mpv, "keep-open", "yes");
     mpv_set_option_string(m_mpv, "osd-level", "0");
+    // Choppy on 2GHz CPU: drop frames rather than queue them, cheap
+    // bilinear scaling (SW render scales on GUI thread), no dither.
+    mpv_set_option_string(m_mpv, "framedrop", "vo");
+    mpv_set_option_string(m_mpv, "scale", "bilinear");
+    mpv_set_option_string(m_mpv, "cscale", "bilinear");
+    mpv_set_option_string(m_mpv, "dscale", "bilinear");
+    mpv_set_option_string(m_mpv, "dither", "no");
+    mpv_set_option_string(m_mpv, "correct-downscaling", "no");
     mpv_set_option_string(m_mpv, "input-default-bindings", "no");
     mpv_set_option_string(m_mpv, "config", "no");
     if (mpv_initialize(m_mpv) < 0) { mpv_destroy(m_mpv); m_mpv = nullptr; return; }
@@ -61,7 +69,13 @@ void MpvWidget::onMpvEvents(void *ctx) {
 }
 void MpvWidget::onMpvUpdate(void *ctx) {
     auto *self = static_cast<MpvWidget *>(ctx);
-    QMetaObject::invokeMethod(self, [self] { self->renderFrame(); }, Qt::QueuedConnection);
+    // Coalesce: one queued render max. Uncoalesced, a busy GUI thread
+    // accumulated stale frame renders and replayed them late (choppy).
+    if (self->m_renderQueued.exchange(true)) return;
+    QMetaObject::invokeMethod(self, [self] {
+        self->m_renderQueued = false;
+        self->renderFrame();
+    }, Qt::QueuedConnection);
 }
 
 void MpvWidget::renderFrame() {
@@ -70,6 +84,14 @@ void MpvWidget::renderFrame() {
     // Render at unrotated dims; paint rotates. Rendering into the swapped
     // widget size would warp the aspect ratio.
     QSize renderSize = (m_rot % 2) ? QSize(height(), width()) : size();
+    // Cap SW render at 1280 long edge: mpv scales into this buffer on
+    // the GUI thread, then paint scales again. Full-window 1080p+
+    // double-scaling at 30-60fps saturates a 2GHz core; paint upscales
+    // the capped frame cheaply.
+    const int kMaxRender = 1280;
+    if (qMax(renderSize.width(), renderSize.height()) > kMaxRender)
+        renderSize = renderSize.scaled(kMaxRender, kMaxRender,
+                                       Qt::KeepAspectRatio);
     if (m_frame.size() != renderSize)
         m_frame = QImage(renderSize, QImage::Format_RGB32);
     int dims[2] = {renderSize.width(), renderSize.height()};
