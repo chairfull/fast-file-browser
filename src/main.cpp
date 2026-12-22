@@ -3711,6 +3711,13 @@ public:
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
         setAcceptDrops(true);
+        m_paneFilter = new QLineEdit(this);
+        m_paneFilter->setPlaceholderText("Filter…");
+        m_paneFilter->setClearButtonEnabled(true);
+        connect(m_paneFilter, &QLineEdit::textChanged, this,
+                [this](const QString &t) { setFilter(t); });
+        connect(m_paneFilter, &QLineEdit::returnPressed, this,
+                [this] { setFocus(); });
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
@@ -3990,10 +3997,15 @@ public:
                 m_baseEntries = m_entries;
                 // Fresh entries have no embeddings/dots: force rescan
                 // of cached records even when revisiting same folder.
-                m_embLoadedDir.clear();
-                m_embScanComplete = false;
-                m_embDone = m_embTotal = 0;
-                m_filterQuery.clear();
+                if (path != m_dir) {
+                    m_embLoadedDir.clear();
+                    m_embScanComplete = false;
+                    m_embDone = m_embTotal = 0;
+                    m_filterQuery.clear();
+                    if (m_paneFilter) {
+                        QSignalBlocker b(m_paneFilter); m_paneFilter->clear();
+                    }
+                }
                 // Any search/filter worker still scoring the previous
                 // folder must never land over this listing.
                 ++m_filterGen; ++m_searchGen;
@@ -4235,7 +4247,8 @@ public:
             else spec.tokens.push_back(t);
         }
         spec.semExplicit = !spec.semQuery.isEmpty();
-        if (!spec.semExplicit && m_filterQuery.trimmed().size() >= 3 &&
+        if (!spec.semExplicit && m_filterQuery.trimmed().contains(' ') &&
+            m_filterQuery.trimmed().size() >= 3 &&
             spec.tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
             spec.semQuery = m_filterQuery.trimmed(); // plain words search meaning too
         return spec;
@@ -4681,8 +4694,7 @@ public:
                 if (score <= 0) continue;
                 hits.push_back({score, ei});
             }
-            if (!tokens.isEmpty() || colorBucket >= 0 || !tagTokens.isEmpty() ||
-                simActive || !semEmb.isEmpty())
+            if (colorBucket >= 0 || !tagTokens.isEmpty() || simActive)
                 std::sort(hits.begin(), hits.end(),
                           [](const Scored &a, const Scored &b) { return a.score > b.score; });
             QVector<Entry> result;
@@ -5974,7 +5986,10 @@ protected:
         m_hover = -1;
         update();
     }
-    void resizeEvent(QResizeEvent *) override { updateScroll(); requestVisibleThumbs(); }
+    void resizeEvent(QResizeEvent *) override {
+        if (m_paneFilter) m_paneFilter->setGeometry(width()-260, 4, 240, 26);
+        updateScroll(); requestVisibleThumbs();
+    }
 
     void openEntry(int i, bool newTab = false) {
         const Entry e = m_entries[i];
@@ -7004,6 +7019,7 @@ private:
     }
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
+    QLineEdit *m_paneFilter = nullptr;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
     int m_savedScroll = -1; // scroll before filter/search, restored on clear
     bool m_filterWasActive = false;
@@ -7991,8 +8007,8 @@ public:
         setCentralWidget(hsplit);
 
         // Always-visible bottom line: filter, search, colour.
-        statusBar()->addPermanentWidget(m_filterEdit, 2);
-        statusBar()->addPermanentWidget(m_filterEdit2, 2);
+        m_filterEdit->hide();
+        
         statusBar()->addPermanentWidget(m_searchEdit, 2);
         m_simChip = new QPushButton(this);
         m_simChip->setToolTip("Similarity filter active — click to clear");
@@ -8250,7 +8266,7 @@ public:
     void toggleSplit() {
         if (m_tabs2->isHidden()) {
             m_tabs2->show();
-            if (m_filterEdit2) m_filterEdit2->show();
+            
             if (m_tabs2->count() == 0 && view()) addTab(view()->dir(), m_tabs2);
             m_paneSplit->setSizes({width() / 2, width() / 2});
         } else {
