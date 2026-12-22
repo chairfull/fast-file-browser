@@ -25,6 +25,7 @@
 #include <QBuffer>
 #include <QProcess>
 #include <QProgressDialog>
+#include <QProgressBar>
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -324,6 +325,11 @@ static std::atomic<int> g_indexPauseMs{250};
 static std::atomic<int> g_ocrMode{0};
 static std::atomic<bool> g_forceFaceRecheck{false};
 static std::atomic<int> g_thumbPending{0}; // icons first-class priority
+static QElapsedTimer g_bootClock; // started in main(), PHOTON_DEBUG timings
+static void dbgBoot(const char *what, const QString &extra = QString()) {
+    if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+        qWarning() << "[boot]" << g_bootClock.elapsed() << "ms" << what << extra;
+}
 static void yieldToThumbs() {
     for (int i = 0; i < 200 && g_thumbPending.load() > 0; ++i)
         QThread::msleep(50);
@@ -875,6 +881,19 @@ struct PreviewPack {
             return pending;
         auto it = index.constFind(name);
         if (it == index.constEnd() || it->mtime != mtime || it->size != size) return {};
+        return packPread(it->file, it->fileSize, it->offset, it->len);
+    }
+    QByteArray readRawAs(const QString &pfx, const QString &name,
+                         qint64 mtime, qint64 size) const {
+        QByteArray pending;
+        if (packOverlayGet(filePath(), (pfx + name).toUtf8(), mtime, size, &pending))
+            return pending;
+        if (!m_set) return {};
+        auto pit = m_set->byPrefix.constFind(pfx);
+        if (pit == m_set->byPrefix.constEnd()) return {};
+        auto it = pit->constFind(name);
+        if (it == pit->constEnd() || it->mtime != mtime || it->size != size)
+            return {};
         return packPread(it->file, it->fileSize, it->offset, it->len);
     }
     bool has(const QString &name, qint64 mtime, qint64 size) const {
@@ -2938,7 +2957,19 @@ static bool removePartial(const QString &p) {
 struct TransferProgress {
     std::atomic<qint64> doneBytes{0};
     std::atomic<qint64> totalBytes{0};
+    std::atomic<qint64> doneFiles{0};
+    std::atomic<qint64> totalFiles{0};
     std::atomic<bool> cancelled{false};
+    QMutex curMutex;
+    QString current; // guarded by curMutex
+    void setCurrent(const QString &p) {
+        QMutexLocker l(&curMutex);
+        current = QFileInfo(p).fileName();
+    }
+    QString currentName() {
+        QMutexLocker l(&curMutex);
+        return current;
+    }
 };
 static QByteArray readSymlinkRaw(const QString &path) {
     const QByteArray enc = QFile::encodeName(path);
@@ -3020,7 +3051,7 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
             return false;
         setPathTimesFromStat(dst, st, true);
         if (linkMeta) linkMeta->push_back({dst, st});
-        if (prog) prog->doneBytes += fi.size();
+        if (prog) { prog->doneBytes += fi.size(); ++prog->doneFiles; }
         return true;
     }
     if (fi.isDir()) {
@@ -3043,6 +3074,7 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
         return true;
     }
     if (!S_ISREG(st.st_mode)) return false;
+    if (prog) prog->setCurrent(src);
     QFile in(src), out(dst);
     if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly)) return false;
     char buf[1024 * 1024];
@@ -3055,6 +3087,7 @@ static bool copyRecursiveSafe(const QString &src, const QString &dst,
         if (prog) prog->doneBytes += n;
     }
     out.close();
+    if (prog) ++prog->doneFiles;
     ::chmod(QFile::encodeName(dst).constData(), st.st_mode & 07777);
     setPathTimes(dst, src, false);
     return true;
@@ -3212,9 +3245,18 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
             ok = true;
             // Progress from the caller's precomputed size; never re-walk
             // the renamed tree just to move a progress bar.
-            if (prog)
+            if (prog) {
+                prog->setCurrent(src);
                 prog->doneBytes += knownSizes ? knownSizes->value(src, 0)
                                                : (sfi.isDir() ? 0 : sfi.size());
+                // Renamed tree: count its files as done in one go.
+                if (sfi.isDir() && !sfi.isSymLink()) {
+                    QDirIterator it(src, QDir::Files | QDir::Hidden |
+                                             QDir::NoDotAndDotDot,
+                                    QDirIterator::Subdirectories);
+                    while (it.hasNext()) { it.next(); ++prog->doneFiles; }
+                } else ++prog->doneFiles;
+            }
         } else if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
             if (!trashed.isEmpty()) movePathNoOverwrite(trashed, dst);
         } else {
@@ -3367,7 +3409,7 @@ public:
             auto *info = new QLabel(QString("<b>%1</b><br>checking…").arg(QFileInfo(src).fileName()));
             row->addWidget(info, 1);
             auto *combo = new QComboBox;
-            combo->addItems({"Skip", "Replace (existing to Trash)", "Rename incoming (2)"});
+            combo->addItems({"Skip", "Replace (existing to Trash)", "Rename"});
             combo->setCurrentIndex(ConflictRename);
             connect(combo, QOverload<int>::of(&QComboBox::activated), this,
                     [this, i] { m_touched[i] = true; });
@@ -3465,7 +3507,7 @@ private:
             m_infos[p.i]->setText(p.info);
             if (p.verdict.startsWith("IDENTICAL") && !m_touched[p.i] &&
                 m_combos[p.i]->currentIndex() == ConflictRename)
-                m_combos[p.i]->setCurrentIndex(ConflictSkip);
+                m_combos[p.i]->setCurrentIndex(ConflictReplace);
         }
     }
     QSharedPointer<ConflictJob> m_job;
@@ -4514,7 +4556,7 @@ public:
         if (!sameDir) m_thumbFailed.clear();
         emit status("Loading " + path + " …");
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
-            qWarning() << "[load] start" << path << "token" << token;
+            qWarning() << "[load] start" << g_bootClock.elapsed() << "ms" << path << "token" << token;
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
                 this, [this, watcher, path, resetScroll, sameDir, wasSearch, token] {
@@ -4616,6 +4658,7 @@ public:
                             m_pack = std::move(pk);
                         }
                         m_packReady = true;
+                        dbgBoot("pack ready", m_dir);
                         requestVisibleThumbs();
                         queueEmbeddings();
                         update();
@@ -5436,8 +5479,22 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         QVector<QVector<float>> faces;
         bool faceChecked = false; // record existed (even "[]")
     };
+    bool m_embDeferred = false;
     void queueEmbeddings(bool background = false) {
         if (m_searchMode || (!background && !isVisible())) return;
+        // Visible cached thumbs first: embedding scan (pack parse +
+        // model warmup) must not compete with first paint. Retry
+        // until the thumb pool drains; explicit calls coalesce.
+        if (!background && g_thumbPending.load() > 0) {
+            if (!m_embDeferred) {
+                m_embDeferred = true;
+                QTimer::singleShot(400, this, [this] {
+                    m_embDeferred = false;
+                    queueEmbeddings();
+                });
+            }
+            return;
+        }
         if (m_embLoadedDir == m_dir && m_embScanComplete &&
             m_embDone >= m_embTotal) return; // tab swap: already loaded
                                                // (incl. zero-media folders)
@@ -5478,18 +5535,19 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         // semantic/similarity use (those call ensureEmbedWarmup).
         if ((canDino || canClip) && !items.isEmpty()) ensureEmbedWarmup();
         (void)QtConcurrent::run([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
-            PreviewPack dinoPack, clipPack, ocrPack, facePack;
-            dinoPack.load(dir, ".embeddings-dino.pack");
-            clipPack.load(dir, ".embeddings-clip.pack");
-            ocrPack.load(dir, ".ocr.pack");
-            facePack.load(dir, ".face.pack");
+            // One parse: load() builds every prefix index at once; the
+            // old four loads re-parsed (or cache-raced) the same pack.
+            PreviewPack pack;
+            pack.load(dir);
+            const QString dinoPfx = PreviewPack::prefixFor(".embeddings-dino.pack");
+            const QString clipPfx = PreviewPack::prefixFor(".embeddings-clip.pack");
             for (auto &it : items) {
-                it.dino = embFromBytes(dinoPack.readRaw(it.name, it.mtime, it.size));
-                it.clip = embFromBytes(clipPack.readRaw(it.name, it.mtime, it.size));
+                it.dino = embFromBytes(pack.readRawAs(dinoPfx, it.name, it.mtime, it.size));
+                it.clip = embFromBytes(pack.readRawAs(clipPfx, it.name, it.mtime, it.size));
                 if (it.dino.size() < 16) it.dino.clear(); // garbage record: re-index
                 if (it.clip.size() < 16) it.clip.clear();
-                it.ocr = QString::fromUtf8(ocrPack.readRaw(it.name, it.mtime, it.size));
-                QByteArray raw = facePack.readRaw(it.name, it.mtime, it.size);
+                it.ocr = QString::fromUtf8(pack.readRawAs("ocr:", it.name, it.mtime, it.size));
+                QByteArray raw = pack.readRawAs("face:", it.name, it.mtime, it.size);
                 // Only F2 records count: F1/JSON records predate the YuNet
                 // input-size fix, when detection always returned no faces,
                 // so their "checked, none" (and any vectors) are stale and
@@ -6091,7 +6149,7 @@ protected:
                     p.setPen(fg);
                     p.drawText(rect, align, txt);
                 };
-                QColor nameFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
+                QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
                 shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
@@ -6099,7 +6157,7 @@ protected:
                            p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6),
                            nameFg);
                 if (!meta.isEmpty()) {
-                    QColor metaFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
+                    QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                         : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                         : QColor(255, 255, 255, e.isDir ? 230 : 180);
                     shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
@@ -6131,14 +6189,12 @@ protected:
                         p.drawPixmap(tr, e.thumb);
                         p.setOpacity(1.0);
                     }
-                    p.setCompositionMode(QPainter::CompositionMode_ColorDodge);
-                    p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
-                                         int(60 + 110 * phase)));
+                    // No blue dodge wash: burn/pulse is enough.
                     p.restore();
                     }
                     p.setPen(QPen(hl, i == m_selected ? 3 : 2));
                     p.setBrush(QColor(hl.red(), hl.green(), hl.blue(),
-                                      int(40 + 60 * phase)));
+                                      int(8 + 14 * phase)));
                     p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 8, 8);
                     p.setBrush(Qt::NoBrush);
                 } else if (i == m_dropTarget) {
@@ -6301,6 +6357,7 @@ protected:
         }
     }
     void requestVisibleThumbs() {
+        if (!isVisible()) return; // hidden restored tabs: no competing work
         evictOffscreenThumbs();
         quint64 gen = m_generation;
         PreviewPack packCopy;
@@ -6396,6 +6453,7 @@ protected:
                 if (!g_iconsEnabled) return; // toggled off while queued
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
+                PreviewPack thumbPack = packCopy;
                 if (searchMode) {
                     // Results span folders: read each result's own folder
                     // pack (read-only, no generation/writes from search).
@@ -6418,28 +6476,29 @@ protected:
                             QThread::msleep(25);
                         }
                         if (m_packReady.load()) {
-                            PreviewPack live;
                             {
                                 QMutexLocker lock(&m_packMutex);
-                                live = m_pack;
+                                thumbPack = m_pack;
                             }
-                            img = live.readThumb(name, mtime, size);
+                            img = thumbPack.readThumb(name, mtime, size);
                         }
                     }
                 }
                 bool generated = false;
                 QByteArray jpeg;
-                if (!img.isNull() && kind == Kind::Image && !hasRealAlpha(img) &&
-                    sourceMayHaveAlpha(path)) {
+                if (!searchMode && !img.isNull() && kind == Kind::Image &&
+                    !hasRealAlpha(img) && sourceMayHaveAlpha(path)) {
                     // Cached thumb may be alpha-flattened (old WebP/JPEG
                     // storage). PNG-stored thumbs are trusted; anything
                     // else: decode source once, re-store as PNG either
                     // way so this check never repeats for this file.
-                    bool trustedPng = false;
-                    if (!searchMode && packWasReady) {
-                        QByteArray raw = packCopy.readRaw(name, mtime, size);
-                        trustedPng = raw.startsWith("\x89PNG");
-                    }
+                    // packWasReady is false on the startup path (workers
+                    // queued before the pack landed, then rechecked the
+                    // live pack): gating on it full-decoded every
+                    // alpha-capable cached thumb at startup. Check the
+                    // pack the thumb actually came from.
+                    QByteArray raw = thumbPack.readRaw(name, mtime, size);
+                    bool trustedPng = raw.startsWith("\x89PNG");
                     if (!trustedPng) {
                         QImage dec = makeImageThumb(path);
                         if (!dec.isNull() && (hasRealAlpha(dec) || !searchMode)) {
@@ -6484,6 +6543,8 @@ protected:
                     for (int i = 0; i < m_entries.size(); ++i) {
                         Entry &e = m_entries[i];
                         if (e.name == name && e.mtime == mtime) {
+                            if (e.thumb.isNull())
+                                dbgBoot("thumb landed", name);
                             e.thumb = QPixmap::fromImage(img);
                             e.tintCached = false;
                             QRect r = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
@@ -6729,8 +6790,7 @@ protected:
         p.setPen(Qt::white);
         p.fillRect(QRect(0, rows * 50, pm.width(), 16), QColor(0,0,0,160));
         p.drawText(QRect(0, rows * 50, pm.width(), 16), Qt::AlignCenter,
-                   idx.size() > 9 ? QString("%1 files (+%2 more)").arg(idx.size()).arg(idx.size()-9)
-                                  : QString("%1 file%2").arg(idx.size()).arg(idx.size()==1?"":"s"));
+                   QString("%1 file%2").arg(idx.size()).arg(idx.size()==1?"":"s"));
         return pm;
     }
     // ---- input
@@ -6870,6 +6930,12 @@ protected:
     void resizeEvent(QResizeEvent *) override {
         if (m_filterBar) { m_filterBar->setGeometry(0, height()-32, width(), 32); m_filterBar->raise(); }
         updateScroll(); requestVisibleThumbs();
+    }
+    void showEvent(QShowEvent *e) override {
+        QWidget::showEvent(e);
+        dbgBoot("view shown", m_dir);
+        requestVisibleThumbs(); // deferred while hidden (session restore)
+        queueEmbeddings();
     }
 
     void openEntry(int i, bool newTab = false) {
@@ -7305,28 +7371,45 @@ protected:
                                 QVector<UndoOp> &undo, QStringList &newConflicts,
                                 bool *cancelledOut = nullptr) {
         TransferProgress prog;
-        QProgressDialog dlg(move ? "Moving…" : "Copying…", "Cancel", 0, 0, this);
-        dlg.setWindowModality(Qt::WindowModal);
-        dlg.setMinimumDuration(0);
-        dlg.setAutoClose(false);
-        dlg.setAutoReset(false);
-        dlg.setLabelText(QString("%1…").arg(move ? "Moving" : "Copying"));
-        connect(&dlg, &QProgressDialog::canceled, this,
+        // Non-modal bottom-corner panel inside the window (Dolphin-like):
+        // browsing stays usable while the transfer runs.
+        QWidget *win = window();
+        auto *panel = new QWidget(win);
+        panel->setAutoFillBackground(true);
+        panel->setStyleSheet("background:palette(window);border:1px solid palette(mid);");
+        auto *play = new QVBoxLayout(panel);
+        play->setContentsMargins(10, 8, 10, 8);
+        auto *plabel = new QLabel(QString("%1…").arg(move ? "Moving" : "Copying"), panel);
+        plabel->setWordWrap(true);
+        auto *pbar = new QProgressBar(panel);
+        pbar->setRange(0, 0);
+        auto *pcancel = new QPushButton("Cancel", panel);
+        pcancel->setFocusPolicy(Qt::NoFocus);
+        play->addWidget(plabel);
+        play->addWidget(pbar);
+        play->addWidget(pcancel, 0, Qt::AlignRight);
+        panel->setFixedWidth(560);
+        panel->adjustSize();
+        panel->move(qMax(0, win->width() - panel->width() - 12),
+                    qMax(0, win->height() - panel->height() - 40));
+        connect(pcancel, &QPushButton::clicked, this,
                 [&prog] { prog.cancelled = true; });
         QTimer poll;
         connect(&poll, &QTimer::timeout, this, [&] {
             qint64 total = prog.totalBytes.load();
             qint64 done = prog.doneBytes.load();
             if (prog.cancelled) {
-                dlg.setLabelText("Cancelling after current chunk…");
+                plabel->setText("Cancelling…");
             } else if (total > 0) {
-                dlg.setRange(0, 100);
-                dlg.setValue(int(qMin<qint64>(done * 100 / total, 100)));
-                dlg.setLabelText(QString("%1… %2 / %3")
-                                     .arg(move ? "Moving" : "Copying",
-                                          humanSize(done), humanSize(total)));
+                pbar->setRange(0, 100);
+                pbar->setValue(int(qMin<qint64>(done * 100 / total, 100)));
+                plabel->setText(QString("%1\n%2/%3 files · %4 / %5")
+                                     .arg(prog.currentName())
+                                     .arg(qMin(prog.doneFiles.load(),
+                                               prog.totalFiles.load()))
+                                     .arg(prog.totalFiles.load())
+                                     .arg(humanSize(done), humanSize(total)));
             }
-            if (dlg.wasCanceled()) prog.cancelled = true;
         });
         poll.start(100);
         QFutureWatcher<QPair<int, int>> watcher;
@@ -7335,27 +7418,45 @@ protected:
                 &loop, &QEventLoop::quit);
         watcher.setFuture(QtConcurrent::run(
             [paths, dest, move, &undo, decisions, &newConflicts, &prog] {
-                qint64 total = 0;
+                qint64 total = 0, files = 0;
                 QHash<QString, qint64> knownSizes;
                 for (const QString &p : paths) {
                     if (prog.cancelled) break;
                     const qint64 sz = treeSize(p, &prog.cancelled);
                     knownSizes.insert(QDir::cleanPath(p), sz);
                     total += sz;
+                    QFileInfo pfi(p);
+                    if (pfi.isDir() && !pfi.isSymLink()) {
+                        QDirIterator it(p, QDir::Files | QDir::Hidden |
+                                               QDir::NoDotAndDotDot,
+                                        QDirIterator::Subdirectories);
+                        while (it.hasNext()) { it.next(); ++files; }
+                    } else ++files;
                 }
                 prog.totalBytes = total;
+                prog.totalFiles = files;
                 return transferPaths(paths, dest, !move, &undo, false, &decisions,
                                      &newConflicts, &prog, &knownSizes);
             }));
-        dlg.show();
+        panel->show();
+        panel->raise();
         loop.exec();
         poll.stop();
-        bool cancelled = prog.cancelled.load() || dlg.wasCanceled();
+        panel->hide();
+        panel->deleteLater();
+        bool cancelled = prog.cancelled.load();
         if (cancelledOut) *cancelledOut = cancelled;
         return watcher.result();
     }
     bool pastePaths(const QStringList &paths, bool move, const QString &destDir = QString(),
                     QPair<int, int> *resultOut = nullptr) {
+        static bool transferActive = false; // panel is non-modal: no reentry
+        if (transferActive) {
+            emit status("Transfer already running");
+            return false;
+        }
+        struct Guard { bool &f; ~Guard() { f = false; } } guard{transferActive};
+        transferActive = true;
         QString dest = destDir.isEmpty() ? m_dir : destDir;
         // Pre-scan: find every conflict BEFORE anything moves.
         QStringList conflicts;
@@ -7405,7 +7506,31 @@ protected:
         for (const QString &p : paths)
             invalidateListingCache(QFileInfo(p).absolutePath());
         invalidateIndex();
-        refresh();
+        // Targeted repaint: full reload only if this pane's listing
+        // actually changed; a move into a subfolder just bumps its
+        // count label, icons untouched.
+        bool affectsThis = dest == m_dir;
+        if (move)
+            for (const QString &p : paths)
+                if (QFileInfo(p).absolutePath() == m_dir) affectsThis = true;
+        if (affectsThis || m_searchMode) {
+            refresh();
+        } else {
+            for (int i = 0; i < m_entries.size(); ++i) {
+                Entry &e = m_entries[i];
+                if (!e.isDir || e.dirCount < 0) continue;
+                if (e.path == dest) e.dirCount += r.first;
+                else if (move) {
+                    for (const QString &p : paths)
+                        if (QFileInfo(p).absolutePath() == e.path)
+                            e.dirCount = qMax<qint64>(0, e.dirCount - 1);
+                } else continue;
+                update(cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect()));
+            }
+            for (auto &b : m_baseEntries)
+                for (const auto &e : m_entries)
+                    if (b.path == e.path) b.dirCount = e.dirCount;
+        }
         if (cancelled)
             emit status("Transfer cancelled — completed files kept, Ctrl+Z undoes");
         else
@@ -10501,6 +10626,7 @@ static int runPackLockChild(int argc, char **argv, int i) {
 }
 
 int main(int argc, char **argv) {
+    g_bootClock.start();
     mallopt(M_ARENA_MAX, 2); // many pools: cap glibc arena retention
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
@@ -11158,7 +11284,7 @@ int main(int argc, char **argv) {
                 for (QLabel *l : dlg.findChildren<QLabel *>())
                     if (l->text().contains("incoming:")) ++infoReady;
                 if (combos.size() == 2 && infoReady == 2 &&
-                    combos[0]->currentIndex() == ConflictSkip) {
+                    combos[0]->currentIndex() == ConflictReplace) {
                     autoSkipped = true;
                     break;
                 }
@@ -11182,7 +11308,7 @@ int main(int argc, char **argv) {
             if (acceptBtn) acceptBtn->click();
             bool accepted = acceptBtn && dlg.result() == QDialog::Accepted;
             check(autoSkipped && diffDefaultOk && bulkOk && accepted,
-                  "conflict dialog auto-skips identical and bulk choices apply");
+                  "conflict dialog auto-replaces identical and bulk choices apply");
         }
         // GUI navigation regressions: a folder must never open empty
         // when it has contents.
