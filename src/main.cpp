@@ -1448,6 +1448,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
     }
     return img;
 }
+static QByteArray toJpeg(const QImage &img);
 // Folder mini-grid: 2x2 montage of the first image/video previews inside.
 static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = QSize(150, 118),
                               const std::atomic<quint64> *cancelGen = nullptr, quint64 gen = 0) {
@@ -1482,6 +1483,31 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
                 img = subPack.readThumb(name, fi.lastModified().toSecsSinceEpoch(), fi.size());
             }
             if (!img.isNull()) thumbs.push_back(img);
+        }
+    }
+    // Light seeding: subfolder has no pack thumbs yet. Decode at most
+    // 8 images, write them into that folder's pack, montage from them,
+    // move on. Grid icons only (cells==2); hover 4x4 stays pack-only.
+    // Runs on thumb pool after file thumbs (dirs queued last).
+    if (thumbs.size() < cells * cells && cells == 2 && g_sidecarEnabled) {
+        QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot);
+        int scanned = 0, seeded = 0;
+        while (it.hasNext() && seeded < 8 && scanned < 2000) {
+            ++scanned;
+            if (cancelGen && cancelGen->load() != gen) return {};
+            const QString fp = it.next();
+            const QString name = QFileInfo(fp).fileName();
+            if (kindOf(name, false) != Kind::Image) continue;
+            QFileInfo fi(fp);
+            if (!subPackLoaded) { subPack.load(path); subPackLoaded = true; }
+            if (subPack.has(name, fi.lastModified().toSecsSinceEpoch(), fi.size()))
+                continue;
+            QImage img = makeImageThumb(fp);
+            if (img.isNull()) continue;
+            ++seeded;
+            PreviewPack::appendAsyncTo(path, ".previews.pack", name,
+                fi.lastModified().toSecsSinceEpoch(), fi.size(), toJpeg(img));
+            if (thumbs.size() < cells * cells) thumbs.push_back(img);
         }
     }
     if (thumbs.isEmpty()) return {};
@@ -5718,6 +5744,8 @@ protected:
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [this](int a, int b) {
+            if (m_entries[a].isDir != m_entries[b].isDir)
+                return !m_entries[a].isDir; // files first, folders after
             return qAbs(cellRect(a).center().y() - height() / 2) <
                    qAbs(cellRect(b).center().y() - height() / 2);
         });
