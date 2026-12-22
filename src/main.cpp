@@ -56,6 +56,7 @@
 #include <QSplitter>
 #include <QListWidget>
 #include <QTableWidget>
+#include <malloc.h>
 #include <QtDBus/QDBusConnection>
 #include <QHeaderView>
 #include <QStorageInfo>
@@ -513,7 +514,8 @@ public:
         {
             QMutexLocker lock(&packOverlayMutex());
             const QString k = packOverlayKey(path, key);
-            pendingPackRecords().insert(k, PackPendingEntry{record.mid(header), mtime, size});
+            if (pendingPackRecords().size() < 20000 || !k.contains(":thumb:"))
+                pendingPackRecords().insert(k, PackPendingEntry{record.mid(header), mtime, size});
             committedPackRecords().remove(k);
         }
         {
@@ -3442,7 +3444,7 @@ static QJsonObject hashCacheSanitize(QJsonObject rec) {
 static void hashCacheTouchLocked(HashCacheState &st, const QString &key) {
     st.order.removeAll(key);
     st.order.append(key);
-    const int kMaxRecords = 50000;
+    const int kMaxRecords = 8000;
     while (st.records.size() > kMaxRecords && !st.order.isEmpty()) {
         const QString victim = st.order.takeFirst();
         st.records.remove(victim);
@@ -5161,7 +5163,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                     break;
                                 }
                             ++m_embDone;
-                            if (m_embDone >= m_embTotal) { m_embIndexing = false; hashCacheFlushAsync(); }
+                            if (m_embDone >= m_embTotal) { m_embIndexing = false; hashCacheFlushAsync(); malloc_trim(0); }
                             if (!dirty.isEmpty()) update(dirty);
                             emit embedProgress(m_embDone, m_embTotal);
                             if ((m_simActive || m_filterQuery.contains("sem:")) &&
@@ -6858,7 +6860,7 @@ public:
     int m_hiddenDotFiles = 0;
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
-    QVector<Entry> entriesSnapshot() const { return m_baseEntries; }
+    const QVector<Entry> &entriesSnapshot() const { return m_baseEntries; }
     void setPersonEmb(const QVector<float> &e) { m_personEmb = e; }
     QVector<float> personEmb() const { return m_personEmb; }
     void forceRescan() { m_embLoadedDir.clear(); m_embScanComplete = false; m_embIndexing = false; queueEmbeddings(); }
