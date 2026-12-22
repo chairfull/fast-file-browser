@@ -4611,7 +4611,8 @@ public:
                 if (!tokens.isEmpty()) {
                     int sc = filterScoreEntry(e, compiledTokens);
                     if (sc == 0 && semEmb.isEmpty()) continue;
-                    score = float(sc);
+                    // Name matches always rank above semantic-only hits.
+                    score = sc > 0 ? 10000.0f + float(sc) : 0.0f;
                 }
                 for (const QString &tag : tagTokens) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
@@ -7901,7 +7902,18 @@ public:
         m_filterDebounce.setSingleShot(true);
         m_filterDebounce.setInterval(30);
         connect(m_filterEdit, &QLineEdit::textChanged, this, [this] { m_filterDebounce.start(); });
-        connect(&m_filterDebounce, &QTimer::timeout, this, [this] { view()->setFilter(m_filterEdit->text()); });
+        connect(&m_filterDebounce, &QTimer::timeout, this, [this] {
+            if (auto *v = qobject_cast<FileView *>(m_tabs->currentWidget()))
+                v->setFilter(m_filterEdit->text());
+        });
+        m_filterEdit2 = new QLineEdit(this);
+        m_filterEdit2->setPlaceholderText("Filter right pane");
+        m_filterEdit2->setClearButtonEnabled(true);
+        m_filterEdit2->hide();
+        connect(m_filterEdit2, &QLineEdit::textChanged, this, [this] {
+            if (auto *v = qobject_cast<FileView *>(m_tabs2->currentWidget()))
+                v->setFilter(m_filterEdit2->text());
+        });
         connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { view()->setFocus(); });
         m_colorBtn = new QPushButton("🎨 Colour", this);
         m_colorBtn->setCheckable(true);
@@ -7980,6 +7992,7 @@ public:
 
         // Always-visible bottom line: filter, search, colour.
         statusBar()->addPermanentWidget(m_filterEdit, 2);
+        statusBar()->addPermanentWidget(m_filterEdit2, 2);
         statusBar()->addPermanentWidget(m_searchEdit, 2);
         m_simChip = new QPushButton(this);
         m_simChip->setToolTip("Similarity filter active — click to clear");
@@ -8237,6 +8250,7 @@ public:
     void toggleSplit() {
         if (m_tabs2->isHidden()) {
             m_tabs2->show();
+            if (m_filterEdit2) m_filterEdit2->show();
             if (m_tabs2->count() == 0 && view()) addTab(view()->dir(), m_tabs2);
             m_paneSplit->setSizes({width() / 2, width() / 2});
         } else {
@@ -8247,6 +8261,7 @@ public:
                 m_tabs->addTab(w, label);
             }
             m_tabs2->hide();
+            if (m_filterEdit2) m_filterEdit2->hide();
             m_activeTabs = m_tabs;
             syncChrome();
         }
@@ -9147,7 +9162,7 @@ private:
     QTabWidget *m_tabDragSource = nullptr;
     QWidget *m_crumbs;
     QHBoxLayout *m_crumbLayout;
-    QLineEdit *m_pathEdit, *m_searchEdit, *m_filterEdit;
+    QLineEdit *m_pathEdit, *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
