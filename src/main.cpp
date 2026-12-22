@@ -3925,6 +3925,161 @@ private:
     double m_scale = 1;
     QPoint m_start, m_cur;
 };
+
+// ---- Face destination sorter: folder centroids only, no global DB.
+// Root path persisted in QSettings; centroids recomputed from each
+// subfolder's own .photon.pack face records on every run.
+static QString faceDestRoot() {
+    return QSettings("photon", "photon").value("faceDestRoot").toString();
+}
+static void setFaceDestRoot(const QString &p) {
+    QSettings st("photon", "photon");
+    if (p.isEmpty()) st.remove("faceDestRoot");
+    else st.setValue("faceDestRoot", QDir::cleanPath(p));
+}
+static QVector<QVector<float>> parseFacePayload(const QByteArray &raw) {
+    QVector<QVector<float>> out;
+    if (!raw.startsWith("F2") || raw.size() < 3) return out;
+    int count = quint8(raw[2]), off = 3;
+    for (int i = 0; i < count && off + 2 <= raw.size(); ++i) {
+        quint16 dim; memcpy(&dim, raw.constData() + off, 2); off += 2;
+        QVector<float> v;
+        for (int k = 0; k < dim && off + 2 <= raw.size(); ++k) {
+            quint16 h; memcpy(&h, raw.constData() + off, 2); off += 2;
+            v.push_back(halfToFloat(h));
+        }
+        if (v.size() >= 16) out.push_back(v);
+    }
+    return out;
+}
+static QVector<float> normalizedVec(QVector<float> v) {
+    double n = 0; for (float x : v) n += double(x) * x;
+    n = std::sqrt(n);
+    if (n > 0) for (float &x : v) x = float(x / n);
+    return v;
+}
+// All pack face vectors in a folder, tagged by file index.
+static QVector<QPair<int, QVector<float>>> folderPackFaces(const QString &dir) {
+    QVector<QPair<int, QVector<float>>> out;
+    PreviewPack pack; pack.load(dir, ".face.pack");
+    const auto infos = QDir(dir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot,
+                                               QDir::Name);
+    int scanned = 0;
+    for (int i = 0; i < infos.size() && scanned < 20000; ++i, ++scanned) {
+        const QFileInfo &fi = infos[i];
+        if (kindOf(fi.fileName(), false) != Kind::Image &&
+            kindOf(fi.fileName(), false) != Kind::Video) continue;
+        auto faces = parseFacePayload(pack.readRaw(
+            fi.fileName(), fi.lastModified().toSecsSinceEpoch(), fi.size()));
+        for (auto &f : faces) out.push_back({i, f});
+    }
+    return out;
+}
+struct FaceDest { QString name, path; QVector<float> centroid; int photos = 0; };
+struct FaceSortItem { QString path, destPath, destName; float score = 0; };
+// Most common face in a folder: greedy best-match clusters (>=0.45,
+// same threshold as face clustering), winner by distinct photos.
+static FaceDest faceDestFor(const QString &path) {
+    FaceDest d; d.name = QFileInfo(path).fileName(); d.path = path;
+    struct Cluster { QVector<float> sum; QSet<int> files; int faces = 0; };
+    QVector<Cluster> clusters;
+    for (const auto &fv : folderPackFaces(path)) {
+        int best = -1; float bestCos = 0.45f;
+        for (int i = 0; i < clusters.size(); ++i) {
+            float c = Embed::cosine(fv.second, normalizedVec(clusters[i].sum));
+            if (c > bestCos) { bestCos = c; best = i; }
+        }
+        if (best < 0) { clusters.push_back({fv.second, {fv.first}, 1}); continue; }
+        Cluster &cl = clusters[best];
+        if (cl.sum.size() != fv.second.size()) cl.sum.resize(fv.second.size());
+        for (int i = 0; i < fv.second.size(); ++i) cl.sum[i] += fv.second[i];
+        cl.files.insert(fv.first); ++cl.faces;
+    }
+    int best = -1;
+    for (int i = 0; i < clusters.size(); ++i)
+        if (best < 0 || clusters[i].files.size() > clusters[best].files.size() ||
+            (clusters[i].files.size() == clusters[best].files.size() &&
+             clusters[i].faces > clusters[best].faces)) best = i;
+    if (best >= 0) {
+        d.centroid = normalizedVec(clusters[best].sum);
+        d.photos = int(clusters[best].files.size());
+    }
+    return d;
+}
+static QPair<QVector<FaceDest>, QVector<FaceSortItem>> scanFaceSort(
+        const QString &root, const QString &dir,
+        const QHash<QString, QVector<QVector<float>>> &known) {
+    QVector<FaceDest> dests;
+    const auto subs = QDir(root).entryInfoList(
+        QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QFileInfo &fi : subs) {
+        if (QDir::cleanPath(fi.absoluteFilePath()) == QDir::cleanPath(dir)) continue;
+        FaceDest d = faceDestFor(fi.absoluteFilePath());
+        if (!d.centroid.isEmpty()) dests.push_back(d);
+    }
+    QVector<FaceSortItem> items;
+    if (dests.isEmpty()) return {dests, items};
+    PreviewPack pack; pack.load(dir, ".face.pack");
+    const auto infos = QDir(dir).entryInfoList(QDir::Files | QDir::NoDotAndDotDot,
+                                               QDir::Name);
+    for (const QFileInfo &fi : infos) {
+        if (kindOf(fi.fileName(), false) != Kind::Image) continue;
+        auto faces = parseFacePayload(pack.readRaw(
+            fi.fileName(), fi.lastModified().toSecsSinceEpoch(), fi.size()));
+        if (faces.isEmpty()) faces = known.value(fi.absoluteFilePath());
+        FaceSortItem best; best.path = fi.absoluteFilePath();
+        for (const auto &f : faces)
+            for (const FaceDest &d : dests) {
+                float c = Embed::cosine(f, d.centroid);
+                if (c >= 0.45f && c > best.score) {
+                    best.score = c; best.destPath = d.path; best.destName = d.name;
+                }
+            }
+        if (!best.destPath.isEmpty()) items.push_back(best);
+    }
+    return {dests, items};
+}
+class FaceSortDialog : public QDialog {
+public:
+    std::function<void()> onApprove, onSkip;
+    explicit FaceSortDialog(QWidget *parent = nullptr) : QDialog(parent) {
+        setWindowTitle("👤");
+        auto *lay = new QVBoxLayout(this);
+        m_img = new QLabel(this);
+        m_img->setAlignment(Qt::AlignCenter);
+        m_img->setMinimumSize(480, 360);
+        lay->addWidget(m_img, 1);
+        m_label = new QLabel(this);
+        m_label->setAlignment(Qt::AlignCenter);
+        lay->addWidget(m_label);
+        auto *row = new QHBoxLayout;
+        auto *approve = new QPushButton("◀ Move", this);
+        auto *skip = new QPushButton("Skip ▶", this);
+        auto *stop = new QPushButton("✕", this);
+        for (auto *b : {approve, skip, stop}) b->setFocusPolicy(Qt::NoFocus);
+        connect(approve, &QPushButton::clicked, this, [this] { if (onApprove) onApprove(); });
+        connect(skip, &QPushButton::clicked, this, [this] { if (onSkip) onSkip(); });
+        connect(stop, &QPushButton::clicked, this, &QDialog::reject);
+        row->addWidget(approve); row->addWidget(skip); row->addWidget(stop);
+        lay->addLayout(row);
+        resize(760, 620);
+    }
+    void setItem(const QPixmap &pm, const QString &text) {
+        m_img->setPixmap(pm.scaled(720, 520, Qt::KeepAspectRatio,
+                                   Qt::SmoothTransformation));
+        m_label->setText(text);
+    }
+protected:
+    void keyPressEvent(QKeyEvent *ev) override {
+        if (ev->key() == Qt::Key_Left) { if (onApprove) onApprove(); }
+        else if (ev->key() == Qt::Key_Right) { if (onSkip) onSkip(); }
+        else if (ev->key() == Qt::Key_X || ev->key() == Qt::Key_Escape) reject();
+        else QDialog::keyPressEvent(ev);
+    }
+private:
+    QLabel *m_img, *m_label;
+};
+
 class FileView : public QWidget {
     Q_OBJECT
     friend class MainWindow;
@@ -4112,6 +4267,68 @@ public:
     }
 
     QString dir() const { return m_dir; }
+    void autoFaceSort() {
+        const QString root = faceDestRoot();
+        if (root.isEmpty() || !QFileInfo(root).isDir()) {
+            emit status("👤 No face destination root — right-click folder to mark");
+            return;
+        }
+        if (m_searchMode || m_dir.isEmpty()) return;
+        QHash<QString, QVector<QVector<float>>> known;
+        for (const Entry &e : m_baseEntries)
+            if (!e.faceEmbs.isEmpty()) known[e.path] = e.faceEmbs;
+        const QString dir = m_dir;
+        emit status("👤 Scanning…");
+        auto *watcher = new QFutureWatcher<
+            QPair<QVector<FaceDest>, QVector<FaceSortItem>>>(this);
+        connect(watcher, &QFutureWatcher<
+                    QPair<QVector<FaceDest>, QVector<FaceSortItem>>>::finished,
+                this, [this, watcher] {
+            auto result = watcher->result();
+            watcher->deleteLater();
+            const auto &dests = result.first;
+            QVector<FaceSortItem> items = result.second;
+            if (dests.isEmpty()) {
+                emit status("👤 No face data in destination subfolders — index them first");
+                return;
+            }
+            if (items.isEmpty()) {
+                emit status("👤 No matches");
+                return;
+            }
+            FaceSortDialog dlg(this);
+            int idx = 0, moved = 0;
+            std::function<void()> show = [&] {
+                if (idx >= items.size()) { dlg.accept(); return; }
+                const FaceSortItem &it = items[idx];
+                QPixmap pm;
+                for (const Entry &e : m_baseEntries)
+                    if (e.path == it.path && !e.thumb.isNull()) pm = e.thumb;
+                if (pm.isNull())
+                    pm = QPixmap::fromImage(decodeImage(it.path, 720));
+                dlg.setItem(pm, QString("→ %1  %2%  ·  %3/%4")
+                    .arg(it.destName).arg(int(it.score * 100))
+                    .arg(idx + 1).arg(items.size()));
+            };
+            dlg.onApprove = [&] {
+                if (idx >= items.size()) return;
+                const FaceSortItem it = items[idx++];
+                QPair<int, int> r;
+                if (pastePaths({it.path}, true, it.destPath, &r) && r.first > 0)
+                    ++moved;
+                show();
+            };
+            dlg.onSkip = [&] { ++idx; show(); };
+            show();
+            dlg.exec();
+            refresh();
+            emit status(QString("👤 Moved %1 — Ctrl+Z undoes last").arg(moved));
+        });
+        watcher->setFuture(QtConcurrent::run([root, dir, known] {
+            return scanFaceSort(root, dir, known);
+        }));
+    }
+
     void setBrainText(const QString &t) { if (m_brainLabel) m_brainLabel->setText(t); }
     int faceCheckedCount() const {
         int n = 0;
@@ -6929,7 +7146,17 @@ protected:
             menu.addAction("Search by Crop…", this, [this, e] { searchByCrop(e.path); });
         if (m_simActive)
             menu.addAction("Clear Similarity Filter", this, [this] { clearSimilarity(); });
-        if (e.isDir) menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
+        if (e.isDir) {
+            menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
+            QAction *rootAct = menu.addAction("👤 Face destination root");
+            rootAct->setCheckable(true);
+            rootAct->setChecked(faceDestRoot() == QDir::cleanPath(e.path));
+            connect(rootAct, &QAction::toggled, this, [this, e](bool on) {
+                setFaceDestRoot(on ? e.path : QString());
+                emit status(on ? "👤 Root: " + e.name : "👤 Root cleared");
+            });
+        }
+        menu.addAction("👤 Auto Face Sort", this, [this] { autoFaceSort(); });
         menu.addSeparator();
         menu.addAction("Copy\tCtrl+C", this, [this] { copySelected(false); });
         menu.addAction("Cut\tCtrl+X", this, [this] { copySelected(true); });
@@ -8337,7 +8564,13 @@ public:
                 auto *we = static_cast<QWheelEvent *>(e);
                 int dy = we->angleDelta().y(), dx = we->angleDelta().x();
                 if (we->modifiers() & Qt::ControlModifier) {
+                    double old = m_pdfZoom;
                     m_pdfZoom = qBound(0.2, m_pdfZoom * (dy > 0 ? 1.15 : 0.87), 8.0);
+                    // Zoom centred on cursor: point under it stays put.
+                    QPointF c(m_pdfLabel->width() / 2.0, m_pdfLabel->height() / 2.0);
+                    QPointF cur = we->position();
+                    m_pdfPan = (cur - c - (cur - c - QPointF(m_pdfPan)) *
+                                (m_pdfZoom / old)).toPoint();
                 } else {
                     m_pdfPan += QPoint(dx / 2, dy / 2); // wheel scrolls page
                 }
@@ -8374,7 +8607,11 @@ public:
         }
         if (o == m_mpv && e->type() == QEvent::Wheel) {
             auto *we = static_cast<QWheelEvent *>(e);
+            double old = m_zoom;
             m_zoom = qBound(0.1, m_zoom * (we->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
+            QPointF c(m_mpv->width() / 2.0, m_mpv->height() / 2.0);
+            QPointF cur = we->position();
+            m_pan = (cur - c - (cur - c - QPointF(m_pan)) * (m_zoom / old)).toPoint();
             m_mpv->setZoomPan(m_zoom, m_pan);
             m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
             m_zoomLabel->adjustSize();
@@ -8412,7 +8649,13 @@ protected:
     }
     void wheelEvent(QWheelEvent *e) override {
         if (m_stack->currentIndex() != 0) { QWidget::wheelEvent(e); return; }
+        double old = m_zoom;
         m_zoom = qBound(0.1, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
+        // Zoom centred on cursor, not image centre.
+        QPointF c = QPointF(m_imageLabel->mapTo(this, QPoint(0, 0))) +
+                    QPointF(m_imageLabel->width() / 2.0, m_imageLabel->height() / 2.0);
+        QPointF cur = e->position();
+        m_pan = (cur - c - (cur - c - QPointF(m_pan)) * (m_zoom / old)).toPoint();
         renderImage();
     }
     void mousePressEvent(QMouseEvent *e) override {
@@ -9036,6 +9279,15 @@ public:
                 setFolderIndexingAllowed(v->dir(), on);
                 if (on) v->indexTree(); else v->stopIndexing();
             });
+            {
+                QAction *rootAct = menu.addAction("👤 Face destination root");
+                rootAct->setCheckable(true);
+                rootAct->setChecked(faceDestRoot() == QDir::cleanPath(v->dir()));
+                connect(rootAct, &QAction::toggled, this, [v](bool on) {
+                    setFaceDestRoot(on ? v->dir() : QString());
+                });
+                menu.addAction("👤 Auto Face Sort", this, [v] { v->autoFaceSort(); });
+            }
             menu.addAction(tw == m_tabs ? "Split: move tab to right pane"
                                          : "Move tab to left pane",
                            this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
@@ -10167,6 +10419,16 @@ int main(int argc, char **argv) {
     for (int i = 1; i < args.size(); ++i)
         if (!args[i].startsWith('-') && QFileInfo(args[i]).isDir()) startDir = QDir::cleanPath(args[i]);
 
+    if (args.contains("--test-face-sort")) {
+        int i = args.indexOf("--test-face-sort");
+        auto r = scanFaceSort(args.value(i + 1), args.value(i + 2), {});
+        for (const auto &d : r.first)
+            printf("DEST %s photos=%d\n", qPrintable(d.name), d.photos);
+        for (const auto &it : r.second)
+            printf("ITEM %s -> %s %.3f\n", qPrintable(QFileInfo(it.path).fileName()),
+                   qPrintable(it.destName), double(it.score));
+        return r.first.isEmpty() || r.second.isEmpty() ? 1 : 0;
+    }
     if (args.contains("--test-transfer")) {
         // Self-test of the safe transfer engine in a temp sandbox.
         QTemporaryDir tmp;
