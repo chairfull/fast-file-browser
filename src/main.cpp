@@ -59,6 +59,9 @@
 #include <QTableWidget>
 #include <malloc.h>
 #include <QtDBus/QDBusConnection>
+#include <QtDBus/QDBusMessage>
+#include <QtDBus/QDBusObjectPath>
+#include <QtDBus/QDBusPendingCall>
 #include <QHeaderView>
 #include <QStorageInfo>
 #include <QStandardPaths>
@@ -2970,6 +2973,98 @@ struct TransferProgress {
         QMutexLocker l(&curMutex);
         return current;
     }
+};
+// KDE JobView (Plasma notifications) progress, like Dolphin: the shell
+// owns the popup, we just report. Falls back to the in-window panel
+// when no JobViewServer answers (non-KDE session, no session bus).
+class KdeJobView : public QObject {
+    Q_OBJECT
+public:
+    explicit KdeJobView(TransferProgress *prog) : m_prog(prog) {}
+    ~KdeJobView() override { disconnectCancel(); }
+    bool start(bool move, const QString &dest) {
+        QDBusConnection bus = QDBusConnection::sessionBus();
+        if (!bus.isConnected()) return false;
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            "org.kde.JobViewServer", "/JobViewServer",
+            "org.kde.JobViewServer", "requestView");
+        // appName, appIconName, capabilities (1 = killable)
+        msg << QString("Photon") << QString("system-file-manager") << int(1);
+        QDBusMessage reply = bus.call(msg, QDBus::Block, 1000);
+        if (reply.type() != QDBusMessage::ReplyMessage ||
+            reply.arguments().isEmpty())
+            return false;
+        m_path = reply.arguments().first().value<QDBusObjectPath>().path();
+        if (m_path.isEmpty()) return false;
+        bus.connect("org.kde.JobViewServer", m_path, "org.kde.JobViewV2",
+                    "cancelRequested", this, SLOT(onCancelRequested()));
+        call("setInfoMessage", {move ? QString("Moving") : QString("Copying")});
+        call("setDescriptionField",
+             {uint(0), QString("Destination"), dest});
+        return true;
+    }
+    void update() {
+        if (m_path.isEmpty()) return;
+        qint64 total = m_prog->totalBytes.load();
+        qint64 done = m_prog->doneBytes.load();
+        QString unit = "bytes";
+        if (total <= 0) { // zero-byte files: count files instead
+            total = m_prog->totalFiles.load();
+            done = m_prog->doneFiles.load();
+            unit = "files";
+        }
+        if (total > 0 && (total != m_lastTotal || unit != m_lastUnit)) {
+            m_lastTotal = total; m_lastUnit = unit; m_lastDone = -1;
+            call("setTotalAmount", {qulonglong(total), unit});
+        }
+        if (total > 0 && done != m_lastDone) {
+            m_lastDone = done;
+            call("setProcessedAmount", {qulonglong(qMin(done, total)), unit});
+            uint pct = uint(qBound<qint64>(qint64(0), done * 100 / total, qint64(100)));
+            if (pct != m_lastPct) {
+                m_lastPct = pct;
+                call("setPercent", {pct});
+            }
+        }
+        QString cur = m_prog->currentName();
+        if (!cur.isEmpty() && cur != m_lastCurrent) {
+            m_lastCurrent = cur;
+            call("setDescriptionField", {uint(1), QString("File"), cur});
+        }
+        qint64 df = m_prog->doneFiles.load(), tf = m_prog->totalFiles.load();
+        if (tf > 0 && df != m_lastDoneFiles) {
+            m_lastDoneFiles = df;
+            call("setDescriptionField",
+                 {uint(2), QString("Files"),
+                  QString("%1/%2").arg(qMin(df, tf)).arg(tf)});
+        }
+    }
+    void finish(bool cancelled) {
+        if (m_path.isEmpty()) return;
+        if (!cancelled && m_lastTotal > 0) call("setPercent", {uint(100)});
+        call("terminate", {cancelled ? QString("Cancelled") : QString()});
+        disconnectCancel();
+        m_path.clear();
+    }
+public slots:
+    void onCancelRequested() { if (m_prog) m_prog->cancelled = true; }
+private:
+    void call(const QString &method, const QVariantList &args) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            "org.kde.JobViewServer", m_path, "org.kde.JobViewV2", method);
+        msg.setArguments(args);
+        QDBusConnection::sessionBus().asyncCall(msg);
+    }
+    void disconnectCancel() {
+        if (!m_path.isEmpty())
+            QDBusConnection::sessionBus().disconnect(
+                "org.kde.JobViewServer", m_path, "org.kde.JobViewV2",
+                "cancelRequested", this, SLOT(onCancelRequested()));
+    }
+    TransferProgress *m_prog;
+    QString m_path, m_lastUnit, m_lastCurrent;
+    qint64 m_lastTotal = -1, m_lastDone = -1, m_lastDoneFiles = -1;
+    uint m_lastPct = uint(-1);
 };
 static QByteArray readSymlinkRaw(const QString &path) {
     const QByteArray enc = QFile::encodeName(path);
@@ -6169,8 +6264,8 @@ protected:
                 }
                 if (m_selection.contains(i) || i == m_selected) {
                     bool multi = m_selection.size() > 1;
-                    // Burn (multi only): multiply image with itself,
-                    // pulsing, colours burn; dodge wash blows lights.
+                    // Glow (multi only): screen/add image with itself,
+                    // pulsing, colours lighten and blow out.
                     double t = m_pulseClock.elapsed() / 140.0;
                     double phase = 0.5 + 0.5 * std::sin(t);
                     QColor hl = palette().highlight().color();
@@ -6186,14 +6281,14 @@ protected:
                         QRect tr(QPoint(b2.center().x() - sz.width() / 2,
                                         b2.center().y() - sz.height() / 2), sz);
                         p.setOpacity(0.55 + 0.45 * phase);
-                        p.setCompositionMode(QPainter::CompositionMode_Multiply);
+                        p.setCompositionMode(QPainter::CompositionMode_Screen);
                         p.drawPixmap(tr, e.thumb);
-                        p.setCompositionMode(QPainter::CompositionMode_ColorBurn);
-                        p.setOpacity(0.25 + 0.45 * phase);
+                        p.setCompositionMode(QPainter::CompositionMode_Plus);
+                        p.setOpacity(0.15 + 0.35 * phase);
                         p.drawPixmap(tr, e.thumb);
                         p.setOpacity(1.0);
                     }
-                    // No blue dodge wash: burn/pulse is enough.
+                    // No blue wash: glow/pulse is enough.
                     p.restore();
                     }
                     p.setPen(QPen(hl, i == m_selected ? 3 : 2));
@@ -7398,8 +7493,22 @@ protected:
                     qMax(0, win->height() - panel->height() - 40));
         connect(pcancel, &QPushButton::clicked, this,
                 [&prog] { prog.cancelled = true; });
+        // Progress UI only if the transfer outlives 400 ms (no popup
+        // spam for instant moves): KDE notification if available,
+        // in-window panel otherwise.
+        KdeJobView job(&prog);
+        bool uiShown = false, jobActive = false;
+        QElapsedTimer uiClock;
+        uiClock.start();
         QTimer poll;
         connect(&poll, &QTimer::timeout, this, [&] {
+            if (!uiShown && uiClock.elapsed() >= 400) {
+                uiShown = true;
+                jobActive = job.start(move, dest);
+                if (!jobActive) { panel->show(); panel->raise(); }
+            }
+            if (jobActive) { job.update(); return; }
+            if (!uiShown) return;
             qint64 total = prog.totalBytes.load();
             qint64 done = prog.doneBytes.load();
             if (prog.cancelled) {
@@ -7439,10 +7548,9 @@ protected:
                                      &newConflicts, &prog, &knownSizes,
                                      &knownFiles);
             }));
-        panel->show();
-        panel->raise();
         loop.exec();
         poll.stop();
+        if (jobActive) job.finish(prog.cancelled.load());
         panel->hide();
         panel->deleteLater();
         bool cancelled = prog.cancelled.load();
