@@ -5785,6 +5785,7 @@ protected:
         if (i == m_hover) return;
         bool wasPreviewing = m_preview->isVisible();
         m_hover = i;
+        if (m_relatedHeld) computeRelated();
         update();
         m_hoverTimer.stop();
         if (wasPreviewing) {
@@ -5863,6 +5864,7 @@ protected:
             m_preview->followCursor(QCursor::pos()); // follow mouse
         if (i != m_hover) {
             m_hover = i;
+            if (m_relatedHeld) computeRelated();
             update();
             m_hoverTimer.stop();
             bool wasPreviewing = m_preview->isVisible();
@@ -5985,6 +5987,7 @@ protected:
     }
 
     QSet<int> m_related;
+    bool m_relatedHeld = false;
     void computeRelated() {
         m_related.clear();
         int src = m_hover >= 0 ? m_hover : m_selected;
@@ -6009,14 +6012,15 @@ protected:
     }
     void keyReleaseEvent(QKeyEvent *ev) override {
         if (ev->key() == Qt::Key_R && !ev->isAutoRepeat()) {
-            m_related.clear(); update();
+            m_relatedHeld = false; m_related.clear(); update();
         }
         QWidget::keyReleaseEvent(ev);
     }
     void keyPressEvent(QKeyEvent *ev) override {
         if (ev->key() == Qt::Key_R && !ev->isAutoRepeat() &&
-            !(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
-            computeRelated(); return;
+            !(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) &&
+            !(m_typeTimer.isValid() && m_typeTimer.elapsed() <= 900 && !m_typeBuffer.isEmpty())) {
+            m_relatedHeld = true; computeRelated(); return;
         }
         if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
             m_hoverTimer.stop();
@@ -7064,7 +7068,7 @@ public:
                                  QDir::homePath() + "/.SiriKali.tmp",
                                  QDir::homePath() + "/.local/share"})
             if (QFileInfo(d).isDir()) m_watcher->addPath(d);
-        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { refresh(); });
+        connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { queueRefresh(); });
         // SiriKali mounts appear anywhere: poll mountinfo hash.
         auto *mountTimer = new QTimer(this);
         connect(mountTimer, &QTimer::timeout, this, [this] {
@@ -7072,25 +7076,40 @@ public:
             if (!f.open(QIODevice::ReadOnly)) return;
             QByteArray h = QCryptographicHash::hash(f.readAll(),
                                 QCryptographicHash::Md5);
-            if (h != m_mountHash) { m_mountHash = h; refresh(); }
+            if (h != m_mountHash) { m_mountHash = h; queueRefresh(); }
         });
-        mountTimer->start(30000); // safety net only; D-Bus is primary
+        mountTimer->start(30000); // safety net only; mountinfo POLLPRI + D-Bus are primary
+        // Kernel mount events, FUSE/SiriKali included: poll(POLLPRI) on
+        // /proc/self/mountinfo fires on any mount-namespace change.
+        // QSocketNotifier::Exception is POLLPRI on Unix. Zero polling.
+        m_mountInfo.setFileName("/proc/self/mountinfo");
+        if (m_mountInfo.open(QIODevice::ReadOnly)) {
+            m_mountInfo.readAll(); // arm: must read before POLLPRI re-fires
+            auto *mn = new QSocketNotifier(m_mountInfo.handle(),
+                                           QSocketNotifier::Exception, this);
+            connect(mn, &QSocketNotifier::activated, this, [this] {
+                m_mountInfo.seek(0); m_mountInfo.readAll(); // re-arm
+                queueRefresh();
+            });
+        }
         // UDisks2 event-driven mount detection (like Dolphin/Solid).
         QDBusConnection bus = QDBusConnection::systemBus();
         if (bus.isConnected()) {
             bus.connect("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
                         "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
-                        this, SLOT(refresh()));
+                        this, SLOT(queueRefresh()));
             bus.connect("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
                         "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
-                        this, SLOT(refresh()));
+                        this, SLOT(queueRefresh()));
             bus.connect("org.freedesktop.UDisks2", QString(),
                         "org.freedesktop.DBus.Properties", "PropertiesChanged",
-                        this, SLOT(refresh()));
+                        this, SLOT(queueRefresh()));
         }
         QTimer::singleShot(0, this, [this] { refresh(); }); // after first paint
     }
     QByteArray m_mountHash;
+    QFile m_mountInfo;
+    bool m_refreshQueued = false;
     struct PlaceRow {
         bool header = false;
         QString text, path, icon;
@@ -7221,6 +7240,13 @@ public:
         clearSelection();
     }
 public slots:
+    // Coalesce event bursts (UDisks2 PropertiesChanged fires for SMART,
+    // jobs, temps...): one gatherPlaces per burst, not one per signal.
+    void queueRefresh() {
+        if (m_refreshQueued) return;
+        m_refreshQueued = true;
+        QTimer::singleShot(200, this, [this] { m_refreshQueued = false; refresh(); });
+    }
     void refresh() {
         quint64 gen = ++m_refreshGen;
         auto *watcher = new QFutureWatcher<QVector<PlaceRow>>(this);
@@ -8173,7 +8199,7 @@ public:
         if (f.open(QIODevice::ReadOnly))
             for (const QByteArray &line : f.readAll().split('\n'))
                 if (line.startsWith("VmRSS:"))
-                    rss = line.split(' ').value(1).toLongLong() * 1024;
+                    rss = QString::fromLatin1(line).split(QChar(' '), Qt::SkipEmptyParts).value(1).toLongLong() * 1024; // VmRSS:\t   N kB
         if (m_memLabel)
             m_memLabel->setText(QString("RAM %1").arg(humanSize(rss)));
         // Per-tab tooltip: entries + thumbs estimate, Chrome-style.
