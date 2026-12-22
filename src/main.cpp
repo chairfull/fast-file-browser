@@ -5594,6 +5594,10 @@ protected:
                     QColor sh(0, 0, 0, qMin(200, fg.alpha()));
                     p.setPen(sh);
                     p.drawText(rect.translated(1, 1), align, txt);
+                    p.setPen(QColor(0, 0, 0, 64));
+                    for (QPoint o : {QPoint(-1,-1),QPoint(0,-1),QPoint(1,-1),QPoint(-1,0),
+                                     QPoint(1,0),QPoint(-1,1),QPoint(0,1)})
+                        p.drawText(rect.translated(o), align, txt);
                     p.setPen(fg);
                     p.drawText(rect, align, txt);
                 };
@@ -5648,7 +5652,7 @@ protected:
                            Qt::AlignVCenter | Qt::AlignRight,
                            e.isDir
                                ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(QLocale().toString(e.dirCount)))
-                               : m_showSize ? entrySizeText(e) : "");
+                               : m_showSize ? entrySizeText(e) : "QTabWidget::pane{border:2px solid transparent;}");
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            entryDateText(e));
