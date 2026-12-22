@@ -5710,19 +5710,36 @@ protected:
                                Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
                 }
                 if (m_selection.contains(i) || i == m_selected) {
-                    // Loud selection: saturation-boost overlay (cheap painter
-                    // composition, no shader) + pulsing border/glow.
-                    double phase = 0.5 + 0.5 * std::sin(m_pulseClock.elapsed() / 140.0);
+                    // Burn/shine selection: ColorDodge highlight wash +
+                    // diagonal shine band sweeping with the pulse, then
+                    // Overlay saturation. QPainter composition only.
+                    double t = m_pulseClock.elapsed() / 140.0;
+                    double phase = 0.5 + 0.5 * std::sin(t);
                     QColor hl = palette().highlight().color();
                     p.save();
+                    QPainterPath clip;
+                    clip.addRoundedRect(r, 8, 8);
+                    p.setClipPath(clip);
+                    p.setCompositionMode(QPainter::CompositionMode_ColorDodge);
+                    p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
+                                         int(90 + 90 * phase)));
+                    double sweep = std::fmod(t * 0.45, 2.4) - 0.7; // -0.7..1.7
+                    QLinearGradient shine(r.left() + sweep * r.width(), r.top(),
+                                          r.left() + (sweep + 0.55) * r.width(),
+                                          r.bottom());
+                    shine.setColorAt(0, QColor(255, 255, 255, 0));
+                    shine.setColorAt(0.5, QColor(255, 255, 255,
+                                                 int(70 + 110 * phase)));
+                    shine.setColorAt(1, QColor(255, 255, 255, 0));
+                    p.fillRect(r, shine);
                     p.setCompositionMode(QPainter::CompositionMode_Overlay);
                     p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
-                                         int(120 + 110 * phase)));
+                                         int(110 + 100 * phase)));
                     p.restore();
                     p.setPen(QPen(hl, i == m_selected ? 3 : 2));
                     p.setBrush(QColor(hl.red(), hl.green(), hl.blue(),
                                       int(40 + 60 * phase)));
-                    p.drawRect(r.adjusted(1, 1, -1, -1));
+                    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 8, 8);
                     p.setBrush(Qt::NoBrush);
                 } else if (i == m_dropTarget) {
                     p.setPen(QPen(QColor(80, 220, 120), 3));
