@@ -223,6 +223,8 @@ static void precomputeLabels() {
         if (!embs.isEmpty() && !embs[0].isEmpty()) g_labelEmbs = embs;
         g_adultNsfw = nsfw;
         g_adultSafe = safe;
+        Embed::unloadTextSession(); // ~250MB tower, reloads on query
+        malloc_trim(0);
     });
 }
 // One-shot lazy model warmup + label precompute. Called when a media

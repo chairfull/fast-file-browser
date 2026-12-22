@@ -13,6 +13,7 @@
 #include <dlfcn.h>
 #include <cmath>
 #include <cstring>
+#include <algorithm>
 
 namespace Embed {
 static void ignoreStatus(OrtStatus *s) { if (s) { /* best-effort calls */ } }
@@ -105,6 +106,14 @@ void resetSessions() {
         *slot = nullptr;
     }
     g_clipSize = -1;
+}
+void unloadTextSession() {
+    QMutexLocker lock(&g_mutex);
+    if (!g_api || !g_clipText) return;
+    g_sessionIo.erase(std::remove_if(g_sessionIo.begin(), g_sessionIo.end(),
+        [](const SessionIo &io){ return io.sess == g_clipText; }), g_sessionIo.end());
+    g_api->ReleaseSession(g_clipText);
+    g_clipText = nullptr;
 }
 static OrtSession *session(OrtSession *&slot, const QString &file) {
     if (slot) return slot;
