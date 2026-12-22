@@ -1658,7 +1658,7 @@ static int scoreMatchToken(const QString &nameLower, const QString &pathLower,
     return ti == tok.size() ? 300 : 0;
 }
 static int scoreMatch(const QString &nameLower, const QString &pathLower, const QStringList &tokens) {
-    int total = 0;
+    float total = 0;
     for (const QString &tok : tokens) {
         int s = scoreMatchToken(nameLower, pathLower, tok);
         if (s == 0) return 0;
@@ -2631,11 +2631,13 @@ static QVector<float> colorHistogram(const QImage &img) {
     QVector<float> hist(15, 0.0f);
     if (img.isNull()) return hist;
     QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                       .convertToFormat(QImage::Format_RGB32);
+                       .convertToFormat(QImage::Format_ARGB32);
     int total = 0;
     for (int y = 0; y < small.height(); ++y) {
         const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
         for (int x = 0; x < small.width(); ++x) {
+            float a = qAlpha(line[x]) / 255.0f;
+            if (a < 0.05f) continue; // transparent: no colour
             QColor c = QColor::fromRgb(line[x]);
             float h, sat, v;
             c.getHsvF(&h, &sat, &v);
@@ -2643,8 +2645,8 @@ static QVector<float> colorHistogram(const QImage &img) {
             if (v < 0.14f) bucket = 13;                    // black
             else if (sat < 0.16f) bucket = v > 0.85f ? 14 : 12; // white / grey
             else bucket = qBound(0, int(h * 12), 11);
-            hist[bucket] += 1.0f;
-            ++total;
+            hist[bucket] += a;
+            total += a;
         }
     }
     if (total) for (float &f : hist) f /= total;
