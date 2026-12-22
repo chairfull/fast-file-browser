@@ -1896,6 +1896,11 @@ public:
             "stop:0 rgba(0,0,0,0),stop:0.45 rgba(0,0,0,120),"
             "stop:1 rgba(0,0,0,180));");
         m_info->hide();
+        m_indexLabel = new QLabel(this);
+        m_indexLabel->setStyleSheet(
+            "color:white;background:rgba(0,0,0,140);padding:2px 6px;border-radius:4px;");
+        m_indexLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_indexLabel->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
         hide();
@@ -1946,6 +1951,13 @@ public:
         if (secs < 86400 * 365) return QString("%1 months ago").arg(secs / (86400 * 30));
         double years = secs / (86400.0 * 365);
         return QString("%1 years ago").arg(years, 0, 'f', years < 2 ? 1 : 0);
+    }
+    void setIndex(int i, int total) {
+        if (total <= 0) { m_indexLabel->hide(); return; }
+        m_indexLabel->setText(QString("%1/%2").arg(i).arg(total));
+        m_indexLabel->adjustSize();
+        m_indexLabel->move(6, 6);
+        m_indexLabel->show(); m_indexLabel->raise();
     }
     void setClipEmb(const QVector<float> &e) { m_clipEmb = e; }
     void setFaceEmbs(const QVector<QVector<float>> &f) { m_faceEmbs = f; }
@@ -2031,6 +2043,12 @@ public:
         positionInfo();
         m_info->show();
         m_info->raise();
+    }
+    void resizeEvent(QResizeEvent *) override {
+        if (m_indexLabel && m_indexLabel->isVisible()) {
+            m_indexLabel->move(6, 6); m_indexLabel->raise();
+        }
+        positionInfo();
     }
     void positionInfo() {
         if (!m_info) return;
@@ -2125,7 +2143,7 @@ public:
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
-            if (m_hoverCache.size() > 6) m_hoverCache.clear();
+            if (m_hoverCache.size() > 24) m_hoverCache.erase(m_hoverCache.begin());
             m_hoverCache[p] = m_basePixmap;
             QPixmap pm = m_basePixmap.scaled(fitSize(img.size(), cap),
                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -2136,6 +2154,20 @@ public:
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap] {
             if (m_previewGen.load() != gen) return QImage();
             return decodeImage(p, qMax(cap.width(), cap.height()));
+        }));
+    }
+    void prefetchImage(const QString &path) {
+        if (path.isEmpty() || m_hoverCache.contains(path)) return;
+        QSize cap = capSize();
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, path] {
+            QImage img = watcher->result(); watcher->deleteLater();
+            if (img.isNull() || m_hoverCache.contains(path)) return;
+            if (m_hoverCache.size() > 24) m_hoverCache.erase(m_hoverCache.begin());
+            m_hoverCache[path] = QPixmap::fromImage(img);
+        });
+        watcher->setFuture(QtConcurrent::run(previewPool(), [path, cap] {
+            return decodeImage(path, qMax(cap.width(), cap.height()));
         }));
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
@@ -2311,6 +2343,7 @@ private:
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
+    QLabel *m_indexLabel = nullptr;
     QVector<float> m_clipEmb;
     QVector<QVector<float>> m_faceEmbs;
     QHash<QString, QPixmap> m_hoverCache;
@@ -3747,6 +3780,7 @@ class FileView : public QWidget {
         QVector<Entry> entries; PreviewPack pack;
         int hiddenCounts[5] = {0, 0, 0, 0, 0};
         int hiddenDotFiles = 0;
+        int hiddenDotFolders = 0;
         QString error;
     };
 public:
@@ -3936,8 +3970,15 @@ public:
     bool searchMode() const { return m_searchMode; }
     void setGridMode(bool g) { m_grid = g; updateScroll(); update(); requestVisibleThumbs(); }
     bool gridMode() const { return m_grid; }
-    void setShowHidden(bool s) {
-        m_showHidden = s;
+    void setShowHidden(bool s) { setShowHiddenFiles(s); setShowHiddenFolders(s); }
+    void setShowHiddenFiles(bool s) {
+        if (m_showHiddenFiles == s && !m_dir.isEmpty()) { /* still reload below */ }
+        m_showHiddenFiles = s; reloadForHidden();
+    }
+    void setShowHiddenFolders(bool s) {
+        m_showHiddenFolders = s; reloadForHidden();
+    }
+    void reloadForHidden() {
         invalidateIndex();
         if (m_searchMode) {
             if (!m_searchQuery.isEmpty()) search(m_searchQuery);
@@ -3946,7 +3987,9 @@ public:
         }
     }
     void setShowSize(bool s) { m_showSize = s; update(); }
-    bool showHidden() const { return m_showHidden; }
+    bool showHidden() const { return m_showHiddenFiles && m_showHiddenFolders; }
+    bool showHiddenFiles() const { return m_showHiddenFiles; }
+    bool showHiddenFolders() const { return m_showHiddenFolders; }
     // Category visibility (tab right-click): 0 folders 1 images 2 videos 3 audio 4 files
     bool categoryVisible(int cat) const { return m_cats[cat]; }
     void setCategory(int cat, bool on) {
@@ -4019,6 +4062,9 @@ public:
         m_pinboardName.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
+        if (!sameDir && !m_dir.isEmpty() && !wasSearch)
+            QSettings("photon", "photon").setValue(
+                "folderScroll/" + folderKey(m_dir), m_offset);
         if (resetScroll) m_pendingQuery.clear();
         if (!sameDir) invalidateIndex();
         loadFolderCats(path); // per-folder type hiding, default show all
@@ -4030,7 +4076,8 @@ public:
         int token = ++m_loadToken;
         m_loadingDir = path;
         if (!sameDir) m_reloadTimer.stop();
-        bool showHidden = m_showHidden;
+        bool showHiddenFiles = m_showHiddenFiles;
+        bool showHiddenFolders = m_showHiddenFolders;
         // Snapshot view state so filtering + sorting can run in the
         // listing worker; changing either triggers a fresh loadDir.
         int catMask = 0;
@@ -4057,6 +4104,7 @@ public:
             QElapsedTimer t; t.start();
             for (int i = 0; i < 5; ++i) m_hiddenCounts[i] = lr.hiddenCounts[i];
             m_hiddenDotFiles = lr.hiddenDotFiles;
+            m_hiddenDotFolders = lr.hiddenDotFolders;
             const QString loadError = lr.error;
                 if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_baseEntries.size()) {
                     bool same = true;
@@ -4207,7 +4255,10 @@ public:
                 m_anchor = m_selected;
                 m_selection.clear();
                 if (m_selected >= 0) m_selection.insert(m_selected);
-                if (resetScroll) m_offset = 0;
+                if (resetScroll && !sameDir)
+                    m_offset = QSettings("photon", "photon")
+                        .value("folderScroll/" + folderKey(path), 0).toInt();
+                else if (resetScroll) m_offset = 0;
                 if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
                 m_watcher->addPath(path);
                 updateScroll();
@@ -4236,13 +4287,13 @@ public:
             return p;
         }();
         watcher->setFuture(QtConcurrent::run(listPool,
-            [path, showHidden, catMask, sortMode, dirsFirst] {
+            [path, showHiddenFiles, showHiddenFolders, catMask, sortMode, dirsFirst] {
             ListedFolder res;
             QVector<Entry> fresh;
             bool fromCache = false;
             {
                 QMutexLocker lock(&g_listingMutex);
-                auto it = g_listingCache.find(path + (showHidden ? "|h" : ""));
+                auto it = g_listingCache.find(path + (showHiddenFiles ? "|hf" : "") + (showHiddenFolders ? "|hd" : ""));
                 if (it != g_listingCache.end() &&
                     QDateTime::currentMSecsSinceEpoch() - it->first < 30000) {
                     fresh = it->second;
@@ -4278,7 +4329,7 @@ public:
                 }
                 if (res.error.isEmpty()) {
                     QMutexLocker lock(&g_listingMutex);
-                    g_listingCache[path + (showHidden ? "|h" : "")] =
+                    g_listingCache[path + (showHiddenFiles ? "|hf" : "") + (showHiddenFolders ? "|hd" : "")] =
                         {QDateTime::currentMSecsSinceEpoch(), fresh};
                     pruneListingCacheLocked();
                 }
@@ -4287,8 +4338,9 @@ public:
             QVector<Entry> visible;
             visible.reserve(fresh.size());
             for (auto &e : fresh) {
-                if (!showHidden && e.name.startsWith('.')) {
-                    res.hiddenDotFiles++;
+                if (e.name.startsWith('.') &&
+                    !(e.isDir ? showHiddenFolders : showHiddenFiles)) {
+                    if (e.isDir) res.hiddenDotFolders++; else res.hiddenDotFiles++;
                     continue;
                 }
                 int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
@@ -4394,7 +4446,7 @@ public:
                 m_indexStreamClock.start();
                 quint64 gen = m_indexGen;
                 QString root = m_dir;
-                bool showHidden = m_showHidden;
+                bool showHidden = m_showHiddenFiles || m_showHiddenFolders;
                 auto cancel = std::make_shared<std::atomic<bool>>(false);
                 m_indexCancel = cancel;
                 auto *watcher = new QFutureWatcher<void>(this);
@@ -5307,7 +5359,7 @@ protected:
     int contentHeight() const {
         int rows = m_grid ? int((m_entries.size() + cols() - 1) / cols()) * 120
                           : int(m_entries.size()) * 25;
-        return rows + barHeight() + 20; // bottom names fully visible
+        return rows + barHeight() + 20 + 32; // filter bar reserve
     }
     void visibleRange(int margin, int *first, int *last) const {
         const int n = m_entries.size();
@@ -5324,14 +5376,15 @@ protected:
         *last = qMin(n, (lastRow + 1) * colsN);
     }
     void updateScroll() {
-        m_scroll->setGeometry(width() - 14, 0, 14, height());
+        m_scroll->setGeometry(width() - 14, 0, 14, qMax(0, height() - 32));
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
-        m_scroll->setPageStep(height());
+        m_scroll->setPageStep(qMax(1, height() - 32));
         m_scroll->setSingleStep(m_grid ? 120 : 25);
         m_scroll->setValue(m_offset);
     }
     int barHeight() const {
-        return (!m_searchMode && (hiddenTotal() > 0 || m_hiddenDotFiles > 0))
+        return (!m_searchMode && (hiddenTotal() > 0 || m_hiddenDotFiles > 0 ||
+                                  m_hiddenDotFolders > 0))
                    ? 24 : 0;
     }
     QRect cellRect(int i) const {
@@ -5701,6 +5754,8 @@ protected:
                     parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
             if (m_hiddenDotFiles > 0)
                 parts << QString("%1 hidden files").arg(m_hiddenDotFiles);
+            if (m_hiddenDotFolders > 0)
+                parts << QString("%1 hidden folders").arg(m_hiddenDotFolders);
             QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
             p.drawText(QRect(8, 0, width() - 16, barHeight()),
                        Qt::AlignLeft | Qt::AlignVCenter,
@@ -5960,7 +6015,22 @@ protected:
         emit status(QString("%1  [%2/%3 ←→]")
             .arg(QFileInfo(p).fileName()).arg(m_folderIdx + 1)
             .arg(m_folderFiles.size()));
-        showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), QPixmap());
+        QPixmap ph;
+        {
+            PreviewPack pack; pack.load(m_folderPreviewDir);
+            QFileInfo fi(p);
+            QImage t = pack.readThumb(fi.fileName(),
+                fi.lastModified().toSecsSinceEpoch(), fi.size());
+            if (!t.isNull()) ph = QPixmap::fromImage(t);
+        }
+        showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
+        m_preview->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
+        int n = m_folderFiles.size();
+        for (int d : {-1, 1, 2}) {
+            QString np = m_folderFiles[(m_folderIdx + d + n) % n];
+            if (kindOf(QFileInfo(np).fileName(), false) == Kind::Image)
+                m_preview->prefetchImage(np);
+        }
     }
     void showHover() {
         if (m_menuOpen) return;
@@ -6011,6 +6081,8 @@ protected:
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
         else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
         else m_preview->showGenerated(e.path, QCursor::pos(), 4);
+        if (e.kind != Kind::Dir)
+            m_preview->setIndex(m_hover + 1, int(m_entries.size()));
     }
     void closePreviewNow() {
         m_folderPreviewDir.clear(); m_folderFiles.clear();
@@ -6187,7 +6259,8 @@ protected:
             ev->button() == Qt::LeftButton) {
             for (int i = 0; i < 5; ++i) m_cats[i] = true;
             QSettings().remove("folderCats/" + folderKey(m_dir));
-            if (m_hiddenDotFiles > 0) m_showHidden = true;
+            if (m_hiddenDotFiles > 0) m_showHiddenFiles = true;
+            if (m_hiddenDotFolders > 0) m_showHiddenFolders = true;
             loadDir(m_dir, false);
             return;
         }
@@ -7079,6 +7152,7 @@ public:
     int m_loadToken = 0;
     QString m_loadingDir; // in-flight loadDir target, empty when idle
     int m_hiddenDotFiles = 0;
+    int m_hiddenDotFolders = 0;
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const { return m_pinboardName; }
     const QVector<Entry> &entriesSnapshot() const { return m_baseEntries; }
@@ -7344,7 +7418,8 @@ private:
         m_selection.clear();
         if (i >= 0) m_selection.insert(i);
     }
-    bool m_grid = true, m_showHidden = false, m_searchMode = false, m_dragging = false;
+    bool m_grid = true, m_showHiddenFiles = false, m_showHiddenFolders = false,
+         m_searchMode = false, m_dragging = false;
     bool m_showSize = true, m_hideExt = false;
     bool m_cats[5] = {true, true, true, true, true};
     int m_hiddenCounts[5] = {0, 0, 0, 0, 0};
@@ -8182,7 +8257,10 @@ public:
                     settings.value("dinoVariant", "b").toString());
         g_previewInfo = settings.value("previewInfo", false).toBool();
         g_thumbSmooth = settings.value("thumbSmooth", true).toBool();
-        m_showHidden = settings.value("showHidden", false).toBool();
+        m_showHiddenFiles = settings.value("showHiddenFiles",
+            settings.value("showHidden", false)).toBool();
+        m_showHiddenFolders = settings.value("showHiddenFolders",
+            settings.value("showHidden", false)).toBool();
         m_grid = settings.value("grid", true).toBool();
         m_showSize = settings.value("showSize", true).toBool();
         m_hideExt = settings.value("hideExt", false).toBool();
@@ -8505,9 +8583,12 @@ public:
             dirs->setChecked(v->dirsFirst());
             connect(dirs, &QAction::toggled, this, [v](bool on) { v->setSortMode(v->sortMode(), on); });
             menu.addSection("Show");
-            QAction *hid = menu.addAction("Hidden");
-            hid->setCheckable(true); hid->setChecked(v->showHidden());
-            connect(hid, &QAction::toggled, this, [v](bool on) { v->setShowHidden(on); });
+            QAction *hidF = menu.addAction("Hidden files");
+            hidF->setCheckable(true); hidF->setChecked(v->showHiddenFiles());
+            connect(hidF, &QAction::toggled, this, [v](bool on) { v->setShowHiddenFiles(on); });
+            QAction *hidD = menu.addAction("Hidden folders");
+            hidD->setCheckable(true); hidD->setChecked(v->showHiddenFolders());
+            connect(hidD, &QAction::toggled, this, [v](bool on) { v->setShowHiddenFolders(on); });
             const char *catNames[5] = {"Folders", "Images", "Videos", "Audio", "Files"};
             for (int c = 0; c < 5; ++c) {
                 QAction *a = menu.addAction(catNames[c]);
@@ -8655,7 +8736,8 @@ public:
         if (!tw) tw = m_activeTabs;
         auto *v = new FileView(this);
         v->setGridMode(m_grid);
-        v->setShowHidden(m_showHidden);
+        v->m_showHiddenFiles = m_showHiddenFiles;
+        v->m_showHiddenFolders = m_showHiddenFolders;
         v->setShowSize(m_showSize);
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
@@ -9394,11 +9476,17 @@ private:
         });
         gridAct->setCheckable(true); gridAct->setChecked(m_grid);
         auto *hiddenAct = viewMenu->addAction("Show Hidden Files", QKeySequence("Ctrl+H"), this, [this] {
-            m_showHidden = !m_showHidden;
-            QSettings("photon", "photon").setValue("showHidden", m_showHidden);
-            forEachView([this](FileView *fv) { fv->setShowHidden(m_showHidden); });
+            m_showHiddenFiles = !m_showHiddenFiles;
+            QSettings("photon", "photon").setValue("showHiddenFiles", m_showHiddenFiles);
+            forEachView([this](FileView *fv) { fv->setShowHiddenFiles(m_showHiddenFiles); });
         });
-        hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHidden);
+        hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHiddenFiles);
+        auto *hiddenDirAct = viewMenu->addAction("Show Hidden Folders", this, [this] {
+            m_showHiddenFolders = !m_showHiddenFolders;
+            QSettings("photon", "photon").setValue("showHiddenFolders", m_showHiddenFolders);
+            forEachView([this](FileView *fv) { fv->setShowHiddenFolders(m_showHiddenFolders); });
+        });
+        hiddenDirAct->setCheckable(true); hiddenDirAct->setChecked(m_showHiddenFolders);
         auto *sizeAct = viewMenu->addAction("Show File Size", this, [this] {
             m_showSize = !m_showSize;
             QSettings("photon", "photon").setValue("showSize", m_showSize);
@@ -9550,7 +9638,8 @@ private:
     ColorPopup *m_colorPopup = nullptr;
     int m_colorBucket = -1;
     QString m_colorName;
-    bool m_grid = true, m_showHidden = false, m_showSize = true, m_hideExt = false;
+    bool m_grid = true, m_showHiddenFiles = false, m_showHiddenFolders = false,
+         m_showSize = true, m_hideExt = false;
 };
 
 static int runPackLockChild(int argc, char **argv, int i) {
