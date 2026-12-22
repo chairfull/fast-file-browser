@@ -5518,8 +5518,8 @@ protected:
                 }
                 QLinearGradient grad(strip.topLeft(), strip.bottomLeft());
                 QColor t0 = tint; t0.setAlpha(0);
-                QColor t1 = tint; t1.setAlpha(110);
-                QColor t2 = tint; t2.setAlpha(160);
+                QColor t1 = tint; t1.setAlpha(e.isDir ? 190 : 110);
+                QColor t2 = tint; t2.setAlpha(e.isDir ? 235 : 160);
                 grad.setColorAt(0, t0);
                 grad.setColorAt(0.45, t1);
                 grad.setColorAt(1, t2);
@@ -5531,7 +5531,8 @@ protected:
                 p.restore();
                 bool sel = m_selection.contains(i);
                 p.setPen(sel ? palette().highlight().color()
-                             : QColor(255, 255, 255, i == m_hover ? 255 : 64));
+                             : QColor(255, 255, 255,
+                                      e.isDir ? 255 : (i == m_hover ? 255 : 64)));
                 QString meta;
                 if (e.isDir || m_showSize) { // folder count always shown
                     if (e.isDir)
@@ -5546,7 +5547,7 @@ protected:
                            p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6));
                 if (!meta.isEmpty()) {
                     p.setPen(sel ? palette().highlight().color()
-                                 : QColor(255, 255, 255, 115));
+                                 : QColor(255, 255, 255, e.isDir ? 230 : 115));
                     p.drawText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta);
                 }
@@ -8768,11 +8769,13 @@ private:
             forEachView([](FileView *fv) { fv->refresh(); });
         });
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
-        file->addAction("New Folder", QKeySequence("Ctrl+Shift+N"), this, [this] {
+        file->addAction("New Folder", QKeySequence("F10"), this, [this] {
             bool ok = false;
             QString name = QInputDialog::getText(this, "New Folder", "Name:", QLineEdit::Normal, "", &ok);
-            if (ok && !name.isEmpty()) {
-                QDir(view()->dir()).mkdir(name);
+            name = name.trimmed();
+            if (ok && !name.isEmpty() && !name.contains('/')) {
+                if (!QDir(view()->dir()).mkdir(name))
+                    statusBar()->showMessage("Could not create folder (exists?)", 3000);
                 view()->invalidateIndex();
                 view()->refresh();
             }
