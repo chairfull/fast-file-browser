@@ -22,6 +22,7 @@
 #include <QFileInfo>
 #include <QFile>
 #include <QImageReader>
+#include <QMovie>
 #include <QBuffer>
 #include <QProcess>
 #include <QProgressDialog>
@@ -1440,10 +1441,10 @@ static bool textPreviewDark() {
     if (theme == "Light") return false;
     return qApp->palette().color(QPalette::Window).lightness() < 128;
 }
-static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
+static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118), int firstLine = 0) {
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return {};
-    QByteArray data = f.read(16384);
+    QByteArray data = f.read(firstLine > 0 ? 262144 : 16384);
     // Reject binary: NUL bytes in the head mean it isn't text.
     if (data.left(1024).contains('\0')) return {};
     QString text = QString::fromUtf8(data);
@@ -1451,7 +1452,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
         // Hover: shrink to content — a two-line file gets a two-line preview.
         QFont measure("monospace"); measure.setPixelSize(13);
         QFontMetrics fm(measure);
-        QStringList lines = text.split('\n');
+        QStringList lines = text.split('\n').mid(firstLine);
         int maxLines = qMax(1, size.height() / 16);
         int shown = qMin(int(lines.size()), maxLines);
         int longest = 0;
@@ -1477,7 +1478,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118)) {
         "static","void","int","float","double","bool","true","false","null",
         "nullptr","new","delete","switch","case","break","continue","def",
         "print","extends","signal","await","async","yield","in","of","not","and","or"};
-    for (const QString &rawLine : text.split('\n')) {
+    for (const QString &rawLine : text.split('\n').mid(firstLine)) {
         QString line = rawLine.left(120);
         QString trimmed = line.trimmed();
         int x = 4;
@@ -2217,8 +2218,12 @@ public:
         return s;
     }
     void showImage(const QString &path, const QPixmap &placeholder, const QPoint &cursor) {
+        // Same animated file already playing: just follow cursor,
+        // never restart animation on resize/place/re-hover.
+        if (m_movie && m_path == path && isVisible()) { placeAt(cursor); return; }
+        stopMovie();
         setUpdatesEnabled(false);
-        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -2245,6 +2250,24 @@ public:
         if (target.isEmpty() && !placeholder.isNull())
             target = fitSize(placeholder.size(), cap);
         if (!target.isEmpty()) setFixedSize(target); // never inherit prev size
+        {   // Animated (gif/webp): geometry settled above before first
+            // paint; movie scaled once to target, started once.
+            QImageReader ar(path);
+            if (ar.supportsAnimation() && ar.imageCount() != 1 && !target.isEmpty()) {
+                m_movie = new QMovie(path, QByteArray(), this);
+                if (m_movie->isValid()) {
+                    m_movie->setScaledSize(target);
+                    m_movie->setCacheMode(QMovie::CacheAll);
+                    m_image->setMovie(m_movie);
+                    placeAt(cursor);
+                    show(); raise();
+                    endSwap();
+                    m_movie->start();
+                    return;
+                }
+                delete m_movie; m_movie = nullptr;
+            }
+        }
         bool cached = m_hoverCache.contains(path);
         if (cached) {
             m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
@@ -2332,7 +2355,10 @@ public:
         }
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode,
-                       const QPixmap &thumb = QPixmap()) {
+                       const QPixmap &thumb = QPixmap(), bool keepPage = false) {
+        if (!keepPage || path != m_path) { m_pdfPage = 1; m_textLine = 0; }
+        m_genMode = mode;
+        stopMovie();
         beginSwap();
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
@@ -2399,19 +2425,20 @@ public:
             placeAt(m_anchorCursor);
             endSwap();
         });
-        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode] {
+        int pg = m_pdfPage, tl = m_textLine;
+        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode, pg, tl] {
             if (m_previewGen.load() != gen) return QImage();
             return mode == 1 ? makeFolderThumb(p, 4, QSize(qMin(cap.width(), cap.height()) / 2, qMin(cap.width(), cap.height()) / 2),
                                                &m_previewGen, gen)
-                 : mode == 2 ? makePdfThumb(p, qMin(cap.width(), 900))
+                 : mode == 2 ? makePdfThumb(p, qMin(cap.width(), 900), pg)
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
                  : mode == 4 ? QImage(360, 240, QImage::Format_RGB32)
-                             : makeTextThumb(p, QSize(cap.width(), cap.height()));
+                             : makeTextThumb(p, QSize(cap.width(), cap.height()), tl);
         }));
     }
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
         setUpdatesEnabled(false);
-        m_isVideo = true; // scrub/pause/progress machinery applies
+        stopMovie(); m_genMode = -1; m_isVideo = true; // scrub/pause/progress machinery applies
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); ensureMpv()->hide();
         m_bar->frac = 0;
@@ -2430,7 +2457,7 @@ public:
     void showVideo(const QString &path, const QPoint &cursor,
                    const QPixmap &thumb = QPixmap()) {
         beginSwap();
-        m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
+        stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform();
         m_image->hide(); ensureMpv()->show(); m_bar->show(); m_bar->raise();
         m_bar->frac = 0;
@@ -2443,7 +2470,7 @@ public:
         ensureMpv()->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
-    void closePreview() { ++m_previewGen; if (m_mpv) m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
+    void closePreview() { stopMovie(); ++m_previewGen; if (m_mpv) m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
 protected:
     void showEvent(QShowEvent *e) override {
         QWidget::showEvent(e);
@@ -2476,6 +2503,21 @@ protected:
     }
 public:
     bool isVideo() const { return m_isVideo; }
+    int m_genMode = -1, m_pdfPage = 1, m_textLine = 0;
+    QMovie *m_movie = nullptr;
+    void stopMovie() { if (m_movie) { m_movie->stop(); m_image->setMovie(nullptr); delete m_movie; m_movie = nullptr; } }
+    void altWheel(int deltaY, bool shift) {
+        if (m_isVideo) {
+            double step = scrubStep(shift);
+            if (m_mpv) m_mpv->seekRelative(deltaY > 0 ? -step : step);
+        } else if (m_genMode == 2) { // PDF page
+            m_pdfPage = qMax(1, m_pdfPage + (deltaY > 0 ? -1 : 1));
+            showGenerated(m_path, m_anchorCursor, 2, QPixmap(), true);
+        } else if (m_genMode == 0) { // text scroll
+            m_textLine = qMax(0, m_textLine + (deltaY > 0 ? -3 : 3));
+            showGenerated(m_path, m_anchorCursor, 0, QPixmap(), true);
+        }
+    }
     QString path() const { return m_path; }
     MpvWidget *mpv() { return ensureMpv(); }
     double scrubStep(bool shift) const {
@@ -2490,9 +2532,8 @@ signals:
 protected:
 
     void wheelEvent(QWheelEvent *e) override {
-        if (!m_isVideo) return;
-        double step = scrubStep(e->modifiers() & Qt::ShiftModifier);
-        if (m_mpv) m_mpv->seekRelative(e->angleDelta().y() > 0 ? -step : step);
+        if (!(e->modifiers() & Qt::AltModifier)) return;
+        altWheel(e->angleDelta().y(), e->modifiers() & Qt::ShiftModifier);
         e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override {
@@ -7006,14 +7047,16 @@ protected:
         if (i >= 0) openEntry(i, ev->modifiers() & Qt::ControlModifier);
     }
     void wheelEvent(QWheelEvent *ev) override {
-        if (m_preview->isVisible() && m_preview->isVideo()) {
-            // Wheel over the grid while previewing scrubs the movie (Imagus-style).
-            double step = m_preview->scrubStep(ev->modifiers() & Qt::ShiftModifier);
-            m_preview->mpv()->seekRelative(ev->angleDelta().y() > 0 ? -step : step);
+        // Alt+wheel acts on preview (scrub/page/text); plain wheel
+        // always scrolls grid, even over a video preview.
+        if ((ev->modifiers() & Qt::AltModifier) && m_preview->isVisible()) {
+            m_preview->altWheel(ev->angleDelta().y(),
+                                ev->modifiers() & Qt::ShiftModifier);
             ev->accept();
             return;
         }
         m_scroll->setValue(m_offset - ev->angleDelta().y() / 2);
+        refreshHoverAtCursor();
     }
     void leaveEvent(QEvent *) override {
         // Preview appearing over the cursor can generate a spurious leave
@@ -8198,8 +8241,38 @@ public:
             showHover();
         }
     }
+    static FileView *previewOwnerView() { return previewOwner(); }
+    void focusHovered() {
+        if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
+            !m_folderFiles.isEmpty()) {
+            int fi2 = (m_folderIdx % m_folderFiles.size() +
+                       m_folderFiles.size()) % m_folderFiles.size();
+            QString p = m_folderFiles[fi2];
+            QFileInfo qfi(p);
+            Entry inner;
+            inner.name = qfi.fileName(); inner.path = p;
+            inner.isDir = false; inner.size = qfi.size();
+            inner.mtime = qfi.lastModified().toSecsSinceEpoch();
+            inner.kind = kindOf(inner.name, false);
+            emit focusRequested(inner);
+            return;
+        }
+        int idx = m_hover >= 0 ? m_hover : m_selected;
+        if (idx >= 0 && idx < m_entries.size()) {
+            m_selected = idx; m_selection = {idx}; update();
+            emit focusRequested(m_entries[idx]);
+        }
+    }
     bool previewKey(int key) {
         if (!m_preview->isVisible()) return false;
+        if (key == Qt::Key_Space) { focusHovered(); return true; }
+        if (key == Qt::Key_Right) { stepHover(1); return true; }
+        if (key == Qt::Key_Left) { stepHover(-1); return true; }
+        if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty()) {
+            if (key == Qt::Key_Up) { stepHover(-10); return true; }
+            if (key == Qt::Key_Down) { stepHover(10); return true; }
+        }
+        if (key == Qt::Key_Escape) { m_preview->closePreview(); return true; }
         if (key == Qt::Key_P) { m_preview->toggleInfo(); return true; }
         if (key == Qt::Key_Q || key == Qt::Key_W || key == Qt::Key_E || key == Qt::Key_I) {
             m_preview->transformPreview(key); return true;
@@ -10034,7 +10107,10 @@ protected:
                 if (ev->type() == QEvent::KeyPress) view()->closePreviewIfAny();
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
                     view()->modifierReleased();
-            } else if (ev->type() == QEvent::KeyPress && view()->previewKey(k->key())) {
+             } else if (ev->type() == QEvent::KeyPress &&
+                   ((FileView::previewOwnerView() &&
+                     FileView::previewOwnerView()->previewKey(k->key())) ||
+                    view()->previewKey(k->key()))) {
                 return true;
             }
         }
