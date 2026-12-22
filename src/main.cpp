@@ -1453,6 +1453,7 @@ static QImage makeTextThumb(const QString &path, QSize size = QSize(150, 118), i
         QFont measure("monospace"); measure.setPixelSize(13);
         QFontMetrics fm(measure);
         QStringList lines = text.split('\n').mid(firstLine);
+        if (firstLine > 0 && lines.isEmpty()) return {}; // scrolled past EOF
         int maxLines = qMax(1, size.height() / 16);
         int shown = qMin(int(lines.size()), maxLines);
         int longest = 0;
@@ -2257,7 +2258,14 @@ public:
                 m_movie = new QMovie(path, QByteArray(), this);
                 if (m_movie->isValid()) {
                     m_movie->setScaledSize(target);
-                    m_movie->setCacheMode(QMovie::CacheAll);
+                    // CacheAll at near-window size is unbounded RAM:
+                    // 200 frames at 1600x900 is >1 GB. Only cache
+                    // when the whole animation fits a 96 MB budget;
+                    // bigger ones decode per loop, still play.
+                    qint64 frameBytes = qint64(target.width()) * target.height() * 4;
+                    int frames = ar.imageCount();
+                    m_movie->setCacheMode(frames > 1 && frames * frameBytes <= 96 * 1024 * 1024
+                                              ? QMovie::CacheAll : QMovie::CacheNone);
                     m_image->setMovie(m_movie);
                     placeAt(cursor);
                     show(); raise();
@@ -2396,10 +2404,20 @@ public:
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
         bool hadThumb = !thumb.isNull();
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, hadThumb] {
+        int pg = m_pdfPage, tl = m_textLine;
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, hadThumb, gen, mode, pg, tl, keepPage] {
             QImage img = watcher->result();
             watcher->deleteLater();
+            if (m_previewGen.load() != gen) return; // stale alt-wheel render
             if (m_path != p || m_isVideo || !isVisible()) return;
+            if (img.isNull() && keepPage && ((mode == 2 && pg > 1) || (mode == 0 && tl > 0))) {
+                // Alt-wheeled past the end: step back and re-show
+                // instead of blank "(no preview)" needing equal
+                // notches back. Terminates at page 1 / line 0.
+                if (mode == 2) m_pdfPage = pg - 1; else m_textLine = qMax(0, tl - 3);
+                showGenerated(p, m_anchorCursor, mode, QPixmap(), true);
+                return;
+            }
             beginSwap();
             if (img.isNull()) {
                 // Render failed: keep this file's placeholder + info.
@@ -2425,7 +2443,6 @@ public:
             placeAt(m_anchorCursor);
             endSwap();
         });
-        int pg = m_pdfPage, tl = m_textLine;
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode, pg, tl] {
             if (m_previewGen.load() != gen) return QImage();
             return mode == 1 ? makeFolderThumb(p, 4, QSize(qMin(cap.width(), cap.height()) / 2, qMin(cap.width(), cap.height()) / 2),
@@ -10108,6 +10125,7 @@ protected:
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
                     view()->modifierReleased();
              } else if (ev->type() == QEvent::KeyPress &&
+                   !(k->isAutoRepeat() && k->key() == Qt::Key_Space) &&
                    ((FileView::previewOwnerView() &&
                      FileView::previewOwnerView()->previewKey(k->key())) ||
                     view()->previewKey(k->key()))) {
