@@ -2083,7 +2083,7 @@ public:
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
-            if (m_hoverCache.size() > 24) m_hoverCache.clear();
+            if (m_hoverCache.size() > 6) m_hoverCache.clear();
             m_hoverCache[p] = m_basePixmap;
             QPixmap pm = m_basePixmap.scaled(fitSize(img.size(), cap),
                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
@@ -3718,6 +3718,8 @@ public:
                 [this](const QString &t) { setFilter(t); });
         connect(m_paneFilter, &QLineEdit::returnPressed, this,
                 [this] { setFocus(); });
+        m_paneFilter->setAcceptDrops(true);
+        m_paneFilter->installEventFilter(this);
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
@@ -3968,24 +3970,40 @@ public:
             for (int i = 0; i < 5; ++i) m_hiddenCounts[i] = lr.hiddenCounts[i];
             m_hiddenDotFiles = lr.hiddenDotFiles;
             const QString loadError = lr.error;
-                if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_entries.size()) {
+                if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_baseEntries.size()) {
                     bool same = true;
                     for (int i = 0; i < fresh.size(); ++i)
-                        if (fresh[i].name != m_entries[i].name || fresh[i].mtime != m_entries[i].mtime ||
-                            fresh[i].size != m_entries[i].size) { same = false; break; }
+                        if (fresh[i].name != m_baseEntries[i].name || fresh[i].mtime != m_baseEntries[i].mtime ||
+                            fresh[i].size != m_baseEntries[i].size) { same = false; break; }
                     if (same) { // watcher fired on our own pack append: no-op
                         return; // keep loaded pack; loadedPack is empty (files-first)
                     }
                 }
+                bool entriesChanged = false;
                 if (sameDir && !wasSearch) {
                     auto keyOf = [](const Entry &e) {
                         return e.name + QChar(0x1f) + QString::number(e.mtime) +
                                QChar(0x1f) + QString::number(e.size);
                     };
                     QSet<QString> oldSet, newSet;
-                    for (const Entry &e : m_entries) oldSet.insert(keyOf(e));
+                    for (const Entry &e : m_baseEntries) oldSet.insert(keyOf(e));
                     for (const Entry &e : fresh) newSet.insert(keyOf(e));
-                    if (oldSet != newSet) invalidateIndex();
+                    entriesChanged = oldSet != newSet;
+                    if (entriesChanged) invalidateIndex();
+                    // Carry cached per-entry data across the reload so
+                    // dots/embeddings/thumbs survive a watcher refresh.
+                    QHash<QString, const Entry *> oldByKey;
+                    for (const Entry &e : m_baseEntries) oldByKey.insert(keyOf(e), &e);
+                    for (Entry &e : fresh) {
+                        auto it = oldByKey.constFind(keyOf(e));
+                        if (it == oldByKey.constEnd()) continue;
+                        const Entry &o = *it.value();
+                        e.thumb = o.thumb; e.colorHist = o.colorHist;
+                        e.colorKnown = o.colorKnown; e.stats = o.stats;
+                        e.dirCount = o.dirCount; e.dinoEmb = o.dinoEmb;
+                        e.clipEmb = o.clipEmb; e.faceEmbs = o.faceEmbs;
+                        e.faceChecked = o.faceChecked; e.ocrText = o.ocrText;
+                    }
                 }
                 m_searchMode = false;
                 m_searchQuery.clear();
@@ -3997,14 +4015,20 @@ public:
                 m_baseEntries = m_entries;
                 // Fresh entries have no embeddings/dots: force rescan
                 // of cached records even when revisiting same folder.
-                if (path != m_dir) {
+                if (!sameDir) { // m_dir already == path here; path!=m_dir was dead
                     m_embLoadedDir.clear();
                     m_embScanComplete = false;
                     m_embDone = m_embTotal = 0;
                     m_filterQuery.clear();
+                    m_filterForceSem.clear();
                     if (m_paneFilter) {
                         QSignalBlocker b(m_paneFilter); m_paneFilter->clear();
                     }
+                } else if (entriesChanged) {
+                    // New/removed files: rescan cache (merged data above
+                    // keeps dots for unchanged files meanwhile).
+                    m_embLoadedDir.clear();
+                    m_embScanComplete = false;
                 }
                 // Any search/filter worker still scoring the previous
                 // folder must never land over this listing.
@@ -4106,6 +4130,10 @@ public:
                 QTimer::singleShot(120, this, [this] { requestVisibleThumbs(); update(); });
                 if (!m_filterQuery.isEmpty()) applyFilters();
                 queueEmbeddings();
+                if (sameDir && !m_filterQuery.isEmpty()) {
+                    m_preserveFilterScroll = m_offset;
+                    applyFilters(); // fresh listing arrived unfiltered
+                }
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
                     emit status(loadError);
@@ -4248,7 +4276,10 @@ public:
             else spec.tokens.push_back(t);
         }
         spec.semExplicit = !spec.semQuery.isEmpty();
-        if (!spec.semExplicit && m_filterQuery.trimmed().contains(' ') &&
+        if (!spec.semExplicit && m_filterForceSem == m_filterQuery.trimmed() &&
+            spec.tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
+            spec.semQuery = m_filterQuery.trimmed(); // no name hits: meaning
+        else if (!spec.semExplicit && m_filterQuery.trimmed().contains(' ') &&
             m_filterQuery.trimmed().size() >= 3 &&
             spec.tagTokens.isEmpty() && m_colorBucket < 0 && !m_simActive)
             spec.semQuery = m_filterQuery.trimmed(); // plain words search meaning too
@@ -4495,11 +4526,36 @@ public:
             if (m_entries[i].path == path) { m_hover = i; m_selected = i; showHover(); return true; }
         return false;
     }
+    void focusPaneFilter() {
+        if (m_paneFilter) { m_paneFilter->setFocus(); m_paneFilter->selectAll(); }
+    }
+    bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (obj == m_paneFilter) {
+            if (ev->type() == QEvent::KeyPress &&
+                static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Escape) {
+                m_paneFilter->clear(); // textChanged -> setFilter("")
+                setFocus();
+                return true;
+            }
+            if (ev->type() == QEvent::DragEnter || ev->type() == QEvent::Drop) {
+                auto *de = static_cast<QDropEvent *>(ev);
+                if (de->mimeData()->hasUrls()) {
+                    de->acceptProposedAction();
+                    if (ev->type() == QEvent::Drop)
+                        for (const QUrl &u : de->mimeData()->urls())
+                            if (u.isLocalFile()) { setSimilarityRef(u.toLocalFile()); break; }
+                    return true;
+                }
+            }
+        }
+        return QWidget::eventFilter(obj, ev);
+    }
     // Ctrl+I fuzzy filter + colour filter over the current listing
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
         if (query.trimmed().isEmpty()) { m_dupGroup.clear(); if (m_dupCancel) m_dupCancel->store(true); }
         m_filterQuery = query.trimmed();
+        if (m_filterForceSem != m_filterQuery) m_filterForceSem.clear();
         applyFilters();
     }
     void setColorFilter(int bucket, float minFrac, const QString &name) {
@@ -4738,6 +4794,16 @@ public:
                     if (!e.thumb.isNull()) liveThumbs.insert(e.path, e.thumb);
                 for (Entry &e : result)
                     if (e.thumb.isNull()) e.thumb = liveThumbs.value(e.path);
+                if (result.isEmpty() && !filterQuery.contains(' ') &&
+                    filterQuery.size() >= 3 && !filterQuery.contains(':') &&
+                    m_filterForceSem != filterQuery &&
+                    colorBucket < 0 && !m_simActive) {
+                    m_filterForceSem = filterQuery;
+                    emit status(QString("No name matches for \"%1\" — searching meaning…")
+                                    .arg(filterQuery));
+                    applyFilters();
+                    return;
+                }
                 m_entries = std::move(result);
                 if (!filterQuery.isEmpty() || colorBucket >= 0) {
                     QString what = filterQuery;
@@ -4761,7 +4827,8 @@ public:
                       m_simActive;
         if (active && !m_filterWasActive) m_savedScroll = m_offset;
         m_filterWasActive = active;
-        m_offset = 0;
+        m_offset = m_preserveFilterScroll >= 0 ? m_preserveFilterScroll : 0;
+        m_preserveFilterScroll = -1;
         updateScroll();
         if (!active && m_savedScroll > 0) {
             m_scroll->setValue(qMin(m_savedScroll, m_scroll->maximum()));
@@ -4826,7 +4893,10 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         const bool canOcr = indexOn && folderAllowed && tesseractAvailable();
         const bool canFace = indexOn && folderAllowed && Embed::faceModelsAvailable();
         const bool haveModels = haveDinoModel || haveClipModel;
-        if (haveModels && !items.isEmpty()) ensureEmbedWarmup();
+        // Browsing a media folder must not load ~750 MB of sessions:
+        // warm only when indexing will generate, or on explicit
+        // semantic/similarity use (those call ensureEmbedWarmup).
+        if ((canDino || canClip) && !items.isEmpty()) ensureEmbedWarmup();
         (void)QtConcurrent::run([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
             PreviewPack dinoPack, clipPack, ocrPack, facePack;
             dinoPack.load(dir, ".embeddings-dino.pack");
@@ -6561,6 +6631,8 @@ private:
     QVector<Entry> m_entries;
     QVector<Entry> m_baseEntries;
     QString m_filterQuery;
+    QString m_filterForceSem; // single word that fell back to meaning
+    int m_preserveFilterScroll = -1;
     int m_colorBucket = -1;
     QString m_simRefPath;
     SimDesc m_simDesc;
@@ -9118,8 +9190,7 @@ private:
             m_pathEdit->setFocus(); m_pathEdit->selectAll();
         });
         viewMenu->addAction("Filter", QKeySequence("Ctrl+I"), this, [this] {
-            m_filterEdit->setFocus();
-            m_filterEdit->selectAll();
+            if (view()) view()->focusPaneFilter();
         });
         viewMenu->addAction("Focus Search", QKeySequence("Ctrl+F"), this, [this] {
             m_searchEdit->setFocus(); m_searchEdit->selectAll();

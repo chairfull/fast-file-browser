@@ -120,6 +120,8 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     // RSS was ~2GB: ORT arenas hoard. Trade tiny speed for memory.
     if (g_api->DisableCpuMemArena) ignoreStatus(g_api->DisableCpuMemArena(opts));
     if (g_api->DisableMemPattern) ignoreStatus(g_api->DisableMemPattern(opts));
+    if (g_api->SetSessionGraphOptimizationLevel)
+        ignoreStatus(g_api->SetSessionGraphOptimizationLevel(opts, ORT_DISABLE_ALL));
     QByteArray path = modelPath(file).toUtf8();
     OrtStatus *st = g_api->CreateSession(g_env, path.constData(), opts, &slot);
     g_api->ReleaseSessionOptions(opts);
