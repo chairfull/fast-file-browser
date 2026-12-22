@@ -1583,12 +1583,47 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
 static int thumbSizeSetting() {
     return QSettings("photon", "photon").value("thumbSize", 168).toInt();
 }
+static bool hasRealAlpha(const QImage &img) {
+    if (img.isNull() || !img.hasAlphaChannel()) return false;
+    QImage a = img.format() == QImage::Format_ARGB32 ? img
+               : img.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < a.height(); ++y) {
+        const quint32 *row = reinterpret_cast<const quint32 *>(a.constScanLine(y));
+        for (int x = 0; x < a.width(); ++x)
+            if ((row[x] >> 24) != 0xff) return true;
+    }
+    return false;
+}
+// Cheap header check: could this source carry alpha? PNG colour type
+// 4/6 or a tRNS chunk; WebP VP8X alpha flag / VP8L; others assumed yes.
+static bool sourceMayHaveAlpha(const QString &path) {
+    QString ext = QFileInfo(path).suffix().toLower();
+    if (ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "ppm")
+        return false;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    QByteArray h = f.read(65536);
+    if (ext == "png") {
+        if (h.size() < 26) return false;
+        quint8 ct = quint8(h[25]); // IHDR colour type
+        if (ct == 4 || ct == 6) return true;
+        return h.contains("tRNS");
+    }
+    if (ext == "webp") {
+        if (h.contains("VP8L")) return true;
+        int i = h.indexOf("VP8X");
+        return i >= 0 && h.size() > i + 8 && (quint8(h[i + 8]) & 0x10);
+    }
+    return true; // gif/svg/tif/avif/jxl/heic/kra/...
+}
 static QByteArray toJpeg(const QImage &img) {
     QSettings st("photon", "photon");
     QString fmt = st.value("thumbFormat", "WEBP").toString();
     int quality = st.value("thumbQuality", 75).toInt();
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
-    if (img.hasAlphaChannel() && fmt != "WEBP") { img.save(&buf, "PNG"); return b; }
+    // Real alpha always PNG: WebP save may be absent (fallback JPEG
+    // flattened alpha) or drop alpha -- cached icons lost transparency.
+    if (hasRealAlpha(img)) { img.save(&buf, "PNG"); return b; }
     if (!img.save(&buf, fmt.toLatin1().constData(), quality)) {
         b.clear(); buf.seek(0);
         img.save(&buf, "JPEG", quality);
@@ -5799,9 +5834,7 @@ protected:
                     p.drawText(rect, align, txt);
                 };
                 QColor nameFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
-                    : !g_iconsEnabled ? QColor(palette().text().color().red(),
-                        palette().text().color().green(), palette().text().color().blue(),
-                        e.isDir || i == m_hover ? 255 : 170)
+                    : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
                 shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
                            Qt::AlignLeft | Qt::AlignVCenter,
@@ -5809,8 +5842,7 @@ protected:
                            nameFg);
                 if (!meta.isEmpty()) {
                     QColor metaFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
-                        : !g_iconsEnabled ? QColor(palette().text().color().red(),
-                            palette().text().color().green(), palette().text().color().blue(), 190)
+                        : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                         : QColor(255, 255, 255, e.isDir ? 230 : 180);
                     shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
@@ -6139,6 +6171,29 @@ protected:
                 }
                 bool generated = false;
                 QByteArray jpeg;
+                if (!img.isNull() && kind == Kind::Image && !hasRealAlpha(img) &&
+                    sourceMayHaveAlpha(path)) {
+                    // Cached thumb may be alpha-flattened (old WebP/JPEG
+                    // storage). PNG-stored thumbs are trusted; anything
+                    // else: decode source once, re-store as PNG either
+                    // way so this check never repeats for this file.
+                    bool trustedPng = false;
+                    if (!searchMode && packWasReady) {
+                        QByteArray raw = packCopy.readRaw(name, mtime, size);
+                        trustedPng = raw.startsWith("\x89PNG");
+                    }
+                    if (!trustedPng) {
+                        QImage dec = makeImageThumb(path);
+                        if (!dec.isNull() && (hasRealAlpha(dec) || !searchMode)) {
+                            img = dec;
+                            if (!searchMode) {
+                                generated = true;
+                                QBuffer pb(&jpeg); pb.open(QIODevice::WriteOnly);
+                                img.save(&pb, "PNG"); // trusted marker
+                            }
+                        }
+                    }
+                }
                 if (img.isNull()) {
                     img = kind == Kind::Image ? makeImageThumb(path)
                         : kind == Kind::Video ? makeVideoPoster(path)
