@@ -56,6 +56,7 @@
 #include <QSplitter>
 #include <QListWidget>
 #include <QTableWidget>
+#include <QtDBus/QDBusConnection>
 #include <QHeaderView>
 #include <QStorageInfo>
 #include <QStandardPaths>
@@ -7073,7 +7074,20 @@ public:
                                 QCryptographicHash::Md5);
             if (h != m_mountHash) { m_mountHash = h; refresh(); }
         });
-        mountTimer->start(3000);
+        mountTimer->start(30000); // safety net only; D-Bus is primary
+        // UDisks2 event-driven mount detection (like Dolphin/Solid).
+        QDBusConnection bus = QDBusConnection::systemBus();
+        if (bus.isConnected()) {
+            bus.connect("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
+                        "org.freedesktop.DBus.ObjectManager", "InterfacesAdded",
+                        this, SLOT(refresh()));
+            bus.connect("org.freedesktop.UDisks2", "/org/freedesktop/UDisks2",
+                        "org.freedesktop.DBus.ObjectManager", "InterfacesRemoved",
+                        this, SLOT(refresh()));
+            bus.connect("org.freedesktop.UDisks2", QString(),
+                        "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                        this, SLOT(refresh()));
+        }
         QTimer::singleShot(0, this, [this] { refresh(); }); // after first paint
     }
     QByteArray m_mountHash;
@@ -7206,6 +7220,7 @@ public:
         }
         clearSelection();
     }
+public slots:
     void refresh() {
         quint64 gen = ++m_refreshGen;
         auto *watcher = new QFutureWatcher<QVector<PlaceRow>>(this);
