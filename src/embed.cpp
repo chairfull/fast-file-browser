@@ -117,6 +117,9 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     int threads = QSettings("photon", "photon").value("indexThreads", 3).toInt();
     ignoreStatus(g_api->SetIntraOpNumThreads(opts, threads)); // 0 = all cores
     ignoreStatus(g_api->SetInterOpNumThreads(opts, 1));
+    // RSS was ~2GB: ORT arenas hoard. Trade tiny speed for memory.
+    if (g_api->DisableCpuMemArena) ignoreStatus(g_api->DisableCpuMemArena(opts));
+    if (g_api->DisableMemPattern) ignoreStatus(g_api->DisableMemPattern(opts));
     QByteArray path = modelPath(file).toUtf8();
     OrtStatus *st = g_api->CreateSession(g_env, path.constData(), opts, &slot);
     g_api->ReleaseSessionOptions(opts);
