@@ -6017,31 +6017,9 @@ protected:
         update();
     }
     void keyReleaseEvent(QKeyEvent *ev) override {
-        if ((ev->key() == Qt::Key_R || ev->key() == Qt::Key_T) && !ev->isAutoRepeat()) {
-            if (m_rtPending == ev->key() && m_rtTimer.elapsed() <= 250 &&
-                !m_rHeld && !m_tHeld)
-                typeAhead(ev->key() == Qt::Key_R ? "r" : "t");
-            m_rtPending = 0;
-            if (ev->key() == Qt::Key_R) m_rHeld = false; else m_tHeld = false;
-            m_relatedHeld = m_rHeld || m_tHeld;
-            if (m_relatedHeld) computeRelated();
-            else { m_related.clear(); update(); }
-        }
         QWidget::keyReleaseEvent(ev);
     }
     void keyPressEvent(QKeyEvent *ev) override {
-        if ((ev->key() == Qt::Key_R || ev->key() == Qt::Key_T) && !ev->isAutoRepeat() &&
-            !(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier)) &&
-            !(m_typeTimer.isValid() && m_typeTimer.elapsed() <= 900 && !m_typeBuffer.isEmpty())) {
-            // Tap = type-ahead, hold (>250ms) = related.
-            m_rtPending = ev->key(); m_rtTimer.restart();
-            QTimer::singleShot(250, this, [this] {
-                if (!m_rtPending) return;
-                if (m_rtPending == Qt::Key_R) m_rHeld = true; else m_tHeld = true;
-                m_relatedHeld = true; computeRelated();
-            });
-            return;
-        }
         if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
             m_hoverTimer.stop();
             m_preview->closePreview();
@@ -6128,11 +6106,18 @@ protected:
         if (m_typeTimer.elapsed() > 900) m_typeBuffer.clear();
         m_typeBuffer += text.toLower();
         m_typeTimer.restart();
-        for (int i = 0; i < m_entries.size(); ++i) {
-            if (m_entries[i].name.toLower().startsWith(m_typeBuffer)) {
-                m_selected = i; ensureVisible(i); update();
-                break;
-            }
+        int found = -1;
+        for (int i = 0; i < m_entries.size() && found < 0; ++i)
+            if (m_entries[i].name.toLower().startsWith(m_typeBuffer)) found = i;
+        if (found < 0)
+            for (int i = 0; i < m_entries.size() && found < 0; ++i)
+                if (m_entries[i].name.toLower().contains(m_typeBuffer)) found = i;
+        if (found >= 0) {
+            m_selected = found;
+            setSingleSelection(found);
+            int row = m_grid ? found / cols() : found;
+            m_offset = qMax(0, row * (m_grid ? 120 : 25));
+            updateScroll(); update(); requestVisibleThumbs();
         }
     }
 
@@ -6181,6 +6166,18 @@ protected:
             watcher->setFuture(QtConcurrent::run([path = e.path] { return pinboardAdd(path); }));
         });
         menu.addAction("Filter by Similarity", this, [this, e] { setSimilarityRef(e.path); });
+        menu.addAction("Select Matching Name", this, [this] {
+            m_rHeld = true; m_tHeld = false; computeRelated();
+            m_selection = m_related; update();
+        });
+        menu.addAction("Select Matching Time (2m)", this, [this] {
+            m_rHeld = false; m_tHeld = true; computeRelated();
+            m_selection = m_related; update();
+        });
+        menu.addAction("Select Matching Name + Time", this, [this] {
+            m_rHeld = true; m_tHeld = true; computeRelated();
+            m_selection = m_related; update();
+        });
         if (!e.faceEmbs.isEmpty())
             menu.addAction("👤 Find This Person", this, [this, e] {
                 QVector<float> ref = e.faceEmbs.first();
