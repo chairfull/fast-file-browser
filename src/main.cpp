@@ -1205,6 +1205,13 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
         return QImage(out);
     return {};
 }
+static int pdfPageCount(const QString &path) {
+    QByteArray out = runCapture("pdfinfo", {path}, 3000, 64 * 1024);
+    for (const QByteArray &line : out.split('\n'))
+        if (line.startsWith("Pages:"))
+            return line.mid(6).trimmed().toInt();
+    return 0;
+}
 static QStringList archiveListing(const QString &path) {
     // Only the tool that can actually read this extension: trying all three
     // tripled the worst case (3 x 2s) on formats none of them handle (7z/rar
@@ -3952,6 +3959,8 @@ public:
         m_brainLabel = new QLabel("🧠", m_filterBar);
         m_brainLabel->setToolTip("Indexing state for this pane's folder");
         m_paneColorBtn = new QPushButton("🎨", m_filterBar);
+        m_paneColorBtn->setFixedWidth(34);
+        m_paneColorBtn->setStyleSheet("background:transparent;border:2px solid red;padding:0;");
         m_paneColorBtn->setCheckable(true);
         m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
         m_paneColorBtn->setToolTip("Colour filter for this pane");
@@ -4124,12 +4133,12 @@ public:
         if (!m_paneColorBtn) return;
         m_paneColorBtn->setChecked(on);
         m_paneColorBtn->setText("🎨");
-        m_paneColorBtn->setFixedWidth(44);
+        m_paneColorBtn->setFixedWidth(34);
         // Swatch via background; red border when none. (css carries the
         // actual colour; it must not overwrite the border.)
         m_paneColorBtn->setStyleSheet(on
-            ? css + "border:2px solid palette(mid);"
-            : "background:transparent;border:2px solid red;");
+            ? css + "border:2px solid palette(mid);padding:0;"
+            : "background:transparent;border:2px solid red;padding:0;");
     }
     QPushButton *paneColorBtn() const { return m_paneColorBtn; }
     int entryCount() const { return m_entries.size(); }
@@ -8142,13 +8151,33 @@ public:
         m_text->installEventFilter(this); // Space exits; wheel scrolls natively
         m_highlighter = new PhotonHighlighter(m_text->document());
         m_stack->addWidget(m_text);
-        // pdf page
-        m_pdfScroll = new QScrollArea(this);
-        m_pdfScroll->setWidgetResizable(true);
-        m_pdfInner = new QWidget(this);
-        m_pdfLayout = new QVBoxLayout(m_pdfInner);
-        m_pdfScroll->setWidget(m_pdfInner);
-        m_stack->addWidget(m_pdfScroll);
+        // pdf page: one page at a time
+        auto *pdfPage = new QWidget(this);
+        auto *play2 = new QVBoxLayout(pdfPage);
+        play2->setContentsMargins(0, 0, 0, 0);
+        m_pdfLabel = new QLabel(this);
+        m_pdfLabel->setAlignment(Qt::AlignCenter);
+        m_pdfLabel->setMouseTracking(true);
+        m_pdfLabel->installEventFilter(this);
+        play2->addWidget(m_pdfLabel, 1);
+        auto *pdfBar = new QHBoxLayout();
+        pdfBar->addStretch(1);
+        m_pdfPrev = new QPushButton("◀", this);
+        m_pdfNext = new QPushButton("▶", this);
+        m_pdfCount = new QLabel(this);
+        m_pdfCount->setStyleSheet("color:white;");
+        for (QPushButton *b : {m_pdfPrev, m_pdfNext}) {
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setStyleSheet("color:white;background:#333;border-radius:4px;padding:4px 12px;");
+        }
+        connect(m_pdfPrev, &QPushButton::clicked, this, [this] { pdfGo(m_pdfPage - 1); });
+        connect(m_pdfNext, &QPushButton::clicked, this, [this] { pdfGo(m_pdfPage + 1); });
+        pdfBar->addWidget(m_pdfPrev);
+        pdfBar->addWidget(m_pdfCount);
+        pdfBar->addWidget(m_pdfNext);
+        pdfBar->addStretch(1);
+        play2->addLayout(pdfBar);
+        m_stack->addWidget(pdfPage);
         // video page
         auto *videoPage = new QWidget(this);
         auto *vlay = new QVBoxLayout(videoPage);
@@ -8194,8 +8223,6 @@ public:
     }
     void openFocus(const Entry &e) {
         ++m_loadGen;
-        if (m_pdfCancel) m_pdfCancel->store(true);
-        m_pdfCancel.reset();
         const quint64 gen = m_loadGen;
         m_rot = 0; m_flipH = m_flipV = m_invert = false;
         m_zoom = 1.0; m_pan = QPoint();
@@ -8275,39 +8302,23 @@ public:
                 return QString::fromUtf8(f.read(512 * 1024));
             }));
         } else if (e.kind == Kind::Pdf) {
-            while (auto *item = m_pdfLayout->takeAt(0)) { delete item->widget(); delete item; }
             m_stack->setCurrentIndex(2);
-            m_hint->setText("Rendering PDF pages…");
-            auto cancel = std::make_shared<std::atomic<bool>>(false);
-            m_pdfCancel = cancel;
+            m_pdfPage = 1; m_pdfTotal = 0;
+            m_pdfZoom = 1.0; m_pdfPan = QPoint();
+            m_pdfCache.clear(); m_pdfInFlight.clear();
+            m_pdfImg = e.thumb.isNull() ? QImage() : e.thumb.toImage(); // instant placeholder
+            m_hint->setText("PgUp/PgDn · wheel scroll · Ctrl+wheel zoom · drag pan · Space/Esc close");
+            pdfUpdateCount();
+            QTimer::singleShot(0, this, [this] { pdfRender(); });
+            pdfRequest(1, true);
             const QString path = e.path;
-            auto *watcher = new QFutureWatcher<QVector<QImage>>(this);
-            connect(watcher, &QFutureWatcher<QVector<QImage>>::finished, this,
-                    [this, watcher, gen] {
-                        QVector<QImage> pages = watcher->result();
-                        watcher->deleteLater();
-                        if (gen != m_loadGen) return;
-                        m_pdfCancel.reset();
-                        while (auto *item = m_pdfLayout->takeAt(0)) { delete item->widget(); delete item; }
-                        for (const QImage &img : pages) {
-                            auto *l = new QLabel(this);
-                            l->setPixmap(QPixmap::fromImage(img));
-                            l->setAlignment(Qt::AlignCenter);
-                            m_pdfLayout->addWidget(l);
-                        }
-                        m_hint->setText(pages.isEmpty() ? "No pages"
-                                                         : "Scroll pages · Space/Esc close");
-                    });
-            watcher->setFuture(QtConcurrent::run([path, cancel] {
-                QVector<QImage> pages;
-                for (int page = 1; page <= 30; ++page) {
-                    if (cancel->load()) break;
-                    QImage img = makePdfThumb(path, 720, page);
-                    if (img.isNull()) break;
-                    pages.push_back(std::move(img));
-                }
-                return pages;
-            }));
+            auto *cw = new QFutureWatcher<int>(this);
+            connect(cw, &QFutureWatcher<int>::finished, this, [this, cw, gen] {
+                int total = cw->result(); cw->deleteLater();
+                if (gen != m_loadGen) return;
+                if (total > 0) { m_pdfTotal = total; pdfUpdateCount(); pdfPrefetch(); }
+            });
+            cw->setFuture(QtConcurrent::run([path] { return pdfPageCount(path); }));
         } else if (e.kind == Kind::Video || e.kind == Kind::Audio) {
             m_stack->setCurrentIndex(3);
             m_hint->setText("Space/Esc close");
@@ -8331,6 +8342,30 @@ public:
         m_mpv->setTransform(m_flipH, m_flipV, m_rot / 90, m_invert);
     }
     bool eventFilter(QObject *o, QEvent *e) override {
+        if (o == m_pdfLabel) {
+            if (e->type() == QEvent::Wheel) {
+                auto *we = static_cast<QWheelEvent *>(e);
+                int dy = we->angleDelta().y(), dx = we->angleDelta().x();
+                if (we->modifiers() & Qt::ControlModifier) {
+                    m_pdfZoom = qBound(0.2, m_pdfZoom * (dy > 0 ? 1.15 : 0.87), 8.0);
+                } else {
+                    m_pdfPan += QPoint(dx / 2, dy / 2); // wheel scrolls page
+                }
+                pdfRender();
+                return true;
+            }
+            if (e->type() == QEvent::MouseButtonPress) {
+                m_pdfDrag = static_cast<QMouseEvent *>(e)->pos();
+                m_pdfPanStart = m_pdfPan; m_pdfDragging = true;
+                return true;
+            }
+            if (e->type() == QEvent::MouseMove && m_pdfDragging) {
+                m_pdfPan = m_pdfPanStart + (static_cast<QMouseEvent *>(e)->pos() - m_pdfDrag);
+                pdfRender();
+                return true;
+            }
+            if (e->type() == QEvent::MouseButtonRelease) { m_pdfDragging = false; return true; }
+        }
         if (o == m_mpv && e->type() == QEvent::MouseButtonPress) {
             m_lastDrag = static_cast<QMouseEvent *>(e)->pos();
             m_dragging = true;
@@ -8365,8 +8400,6 @@ public:
     }
     void closeFocus() {
         ++m_loadGen;
-        if (m_pdfCancel) m_pdfCancel->store(true);
-        m_pdfCancel.reset();
         m_mpv->stop();
         hide();
         emit closed();
@@ -8379,6 +8412,8 @@ signals:
 protected:
     void keyPressEvent(QKeyEvent *e) override {
         if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Escape) closeFocus();
+        else if (m_stack->currentIndex() == 2 && e->key() == Qt::Key_PageDown) pdfGo(m_pdfPage + 1);
+        else if (m_stack->currentIndex() == 2 && e->key() == Qt::Key_PageUp) pdfGo(m_pdfPage - 1);
         else if (e->key() == Qt::Key_Q) { m_flipH = !m_flipH; applyTransform(); }
         else if (e->key() == Qt::Key_W) { m_flipV = !m_flipV; applyTransform(); }
         else if (e->key() == Qt::Key_E) { m_rot = (m_rot + 90) % 360; applyTransform(); }
@@ -8442,8 +8477,93 @@ protected:
             p.drawRect(QRect(m_selStart, m_selCur).normalized());
         }
     }
-    void resizeEvent(QResizeEvent *) override { renderImage(); }
+    void resizeEvent(QResizeEvent *) override { renderImage(); pdfRender(); }
 private:
+    void pdfUpdateCount() {
+        m_pdfCount->setText(m_pdfTotal > 0
+            ? QString("%1/%2").arg(m_pdfPage).arg(m_pdfTotal)
+            : QString("%1/?").arg(m_pdfPage));
+        m_pdfPrev->setEnabled(m_pdfPage > 1);
+        m_pdfNext->setEnabled(m_pdfTotal == 0 || m_pdfPage < m_pdfTotal);
+    }
+    void pdfGo(int page) {
+        if (page < 1 || (m_pdfTotal > 0 && page > m_pdfTotal) || page == m_pdfPage) return;
+        m_pdfPage = page;
+        m_pdfPan = QPoint();
+        auto it = m_pdfCache.find(page);
+        if (it != m_pdfCache.end()) m_pdfImg = it.value(); // else hold previous as placeholder
+        pdfUpdateCount();
+        pdfRender();
+        pdfRequest(page, true);
+    }
+    void pdfPrefetch() {
+        if (m_pdfPage > 1) pdfRequest(m_pdfPage - 1, false);
+        if (m_pdfTotal == 0 || m_pdfPage < m_pdfTotal) pdfRequest(m_pdfPage + 1, false);
+    }
+    void pdfRequest(int page, bool current) {
+        if (page < 1 || m_pdfCache.contains(page) || m_pdfInFlight.contains(page)) {
+            if (current) pdfPrefetch();
+            return;
+        }
+        m_pdfInFlight.insert(page);
+        const quint64 gen = m_loadGen;
+        const QString path = m_path;
+        auto *w = new QFutureWatcher<QImage>(this);
+        connect(w, &QFutureWatcher<QImage>::finished, this, [this, w, gen, page] {
+            QImage img = w->result(); w->deleteLater();
+            if (gen != m_loadGen) return;
+            m_pdfInFlight.remove(page);
+            if (img.isNull()) {
+                if (page > 1 && m_pdfTotal == 0) { // past end, count unknown
+                    m_pdfTotal = page - 1;
+                    if (m_pdfPage > m_pdfTotal) pdfGo(m_pdfTotal);
+                    pdfUpdateCount();
+                } else if (page == m_pdfPage) {
+                    m_hint->setText("No preview · Space/Esc close");
+                }
+                return;
+            }
+            if (img.height() > 6000)
+                img = img.scaledToHeight(6000, Qt::SmoothTransformation);
+            m_pdfCache.insert(page, img);
+            while (m_pdfCache.size() > 5) { // keep current +- neighbours
+                int far = -1, dist = -1;
+                for (int k : m_pdfCache.keys())
+                    if (k != m_pdfPage && qAbs(k - m_pdfPage) > dist) { dist = qAbs(k - m_pdfPage); far = k; }
+                if (far < 0) break;
+                m_pdfCache.remove(far);
+            }
+            if (page == m_pdfPage) {
+                m_pdfImg = img;
+                pdfRender();
+                pdfPrefetch();
+            }
+        });
+        w->setFuture(QtConcurrent::run([path, page] {
+            return makePdfThumb(path, 1400, page);
+        }));
+    }
+    void pdfRender() {
+        if (m_stack->currentIndex() != 2 || m_pdfImg.isNull()) return;
+        QSize avail = m_pdfLabel->size();
+        if (avail.isEmpty()) avail = QSize(900, 650);
+        QSize fit = m_pdfImg.size().scaled(avail, Qt::KeepAspectRatio);
+        QSize shown(qMax(1, int(fit.width() * m_pdfZoom)),
+                    qMax(1, int(fit.height() * m_pdfZoom)));
+        const qint64 key = m_pdfImg.cacheKey();
+        if (m_pdfRenderKey != key || m_pdfRenderShown != shown) {
+            m_pdfPixmap = QPixmap::fromImage(m_pdfImg.scaled(
+                shown, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+            m_pdfRenderKey = key; m_pdfRenderShown = shown;
+        }
+        QPixmap canvas(avail);
+        canvas.fill(Qt::transparent);
+        QPainter p(&canvas);
+        p.drawPixmap(QPoint((avail.width() - shown.width()) / 2 + m_pdfPan.x(),
+                            (avail.height() - shown.height()) / 2 + m_pdfPan.y()),
+                     m_pdfPixmap);
+        m_pdfLabel->setPixmap(canvas);
+    }
     void renderImage() {
         if (m_img.isNull() || m_stack->currentIndex() != 0) return;
         QSize avail = m_imageLabel->size();
@@ -8494,9 +8614,18 @@ private:
     QStackedWidget *m_stack;
     QTextEdit *m_text;
     PhotonHighlighter *m_highlighter = nullptr;
-    QScrollArea *m_pdfScroll;
-    QWidget *m_pdfInner;
-    QVBoxLayout *m_pdfLayout;
+    QLabel *m_pdfLabel = nullptr, *m_pdfCount = nullptr;
+    QPushButton *m_pdfPrev = nullptr, *m_pdfNext = nullptr;
+    int m_pdfPage = 1, m_pdfTotal = 0;
+    double m_pdfZoom = 1.0;
+    QPoint m_pdfPan, m_pdfPanStart, m_pdfDrag;
+    bool m_pdfDragging = false;
+    QImage m_pdfImg;
+    QMap<int, QImage> m_pdfCache;
+    QSet<int> m_pdfInFlight;
+    qint64 m_pdfRenderKey = -1;
+    QSize m_pdfRenderShown;
+    QPixmap m_pdfPixmap;
     MpvWidget *m_mpv;
     QSlider *m_seek;
     double m_dur = 0, m_zoom = 1.0;
@@ -8506,7 +8635,6 @@ private:
     QSize m_shownSize;
     bool m_selecting = false;
     quint64 m_loadGen = 0;
-    std::shared_ptr<std::atomic<bool>> m_pdfCancel;
     qint64 m_renderImgKey = -1;
     QSize m_renderShown;
     int m_renderRot = 0;
@@ -8519,6 +8647,13 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     void hoverFile(const QString &path) { view()->hoverPath(path); }
+    void focusFile(const QString &path) {
+        Entry e; e.path = path; e.name = QFileInfo(path).fileName();
+        e.kind = kindOf(e.name, false);
+        if (!m_focus) m_focus = new FocusOverlay(this);
+        m_focus->openFocus(e);
+    }
+    FocusOverlay *focusOverlay() const { return m_focus; }
     void clearColorFilter() {
         m_colorBucket = -1;
         m_colorBtn->setChecked(false);
@@ -10934,6 +11069,29 @@ int main(int argc, char **argv) {
             QPixmap pm = win.grab();
             pm.save(out);
             printf("hover shot saved: %s\n", qPrintable(out));
+            QApplication::quit();
+        });
+    }
+    if (args.contains("--focus-shot")) {
+        int i = args.indexOf("--focus-shot");
+        QString file = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        QString out = args.value(i + 2);
+        QElapsedTimer ft;
+        QTimer::singleShot(1200, &win, [&win, file, &ft] {
+            ft.start(); win.focusFile(file);
+            fprintf(stderr, "focus opened\n");
+        });
+        QTimer::singleShot(2000, &app, [&win, out, &ft] {
+            win.grab().save(out);
+            printf("focus shot saved: %s at %lld ms\n", qPrintable(out),
+                   (long long)ft.elapsed());
+            // PgDn then second shot
+            QKeyEvent pg(QEvent::KeyPress, Qt::Key_PageDown, Qt::NoModifier);
+            QApplication::sendEvent(win.focusOverlay(), &pg);
+        });
+        QTimer::singleShot(2800, &app, [&win, out] {
+            win.grab().save(out + ".pg2.png");
+            printf("focus pg2 saved\n");
             QApplication::quit();
         });
     }
