@@ -2585,7 +2585,7 @@ static void pruneListingCacheLocked() {
     // Bound by total cached entries, not just folder count: 32 folders
     // of 100k entries is not a cache, it is a memory leak with a cap.
     const int kMaxFolders = 32;
-    const qint64 kMaxEntries = 200000;
+    const qint64 kMaxEntries = 60000;
     auto totalEntries = [] {
         qint64 n = 0;
         for (const auto &v : g_listingCache) n += v.second.size();
@@ -2595,7 +2595,7 @@ static void pruneListingCacheLocked() {
            (g_listingCache.size() > kMaxFolders || totalEntries() > kMaxEntries)) {
         auto oldest = g_listingCache.begin();
         for (auto it = g_listingCache.begin(); it != g_listingCache.end(); ++it)
-            if (it->first < oldest->first) oldest = it;
+            if (it.value().first < oldest.value().first) oldest = it;
         g_listingCache.erase(oldest);
     }
 }
@@ -6536,7 +6536,7 @@ protected:
                 cancelled = cancelled2;
             }
         }
-        if (!undo.isEmpty()) undoStack().push_back(undo);
+        if (!undo.isEmpty()) { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
         for (const UndoOp &op : undo)
             if (!op.wasCopy) pinboardMoved(op.src, op.dst);
         invalidateIndex();
@@ -9328,7 +9328,7 @@ int main(int argc, char **argv) {
         QVector<UndoOp> undo;
         auto r1 = transferPaths({a + "/one.txt"}, b, false, &undo);
         check(r1.first == 1 && QFile::exists(b + "/one.txt") && !QFile::exists(a + "/one.txt"), "move file");
-        undoStack().push_back(undo);
+        { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
         undoLastTransfer();
         check(QFile::exists(a + "/one.txt") && !QFile::exists(b + "/one.txt"), "undo move");
         write(b + "/one.txt", "existing");
@@ -9340,7 +9340,7 @@ int main(int argc, char **argv) {
         QVector<UndoOp> undo2;
         auto r4 = transferPaths({a + "/sub"}, b, true, &undo2);
         check(r4.first == 1 && QFile::exists(b + "/sub/two.txt") && QFile::exists(a + "/sub/two.txt"), "copy folder recursive");
-        undoStack().push_back(undo2);
+        { undoStack().push_back(undo2); while (undoStack().size() > 50) undoStack().removeFirst(); }
         undoLastTransfer();
         check(!QFile::exists(b + "/sub") && QFile::exists(a + "/sub/two.txt"), "undo copy removes copy only");
         auto r5 = transferPaths({a + "/link.txt"}, b, false, nullptr, true);
@@ -9365,7 +9365,7 @@ int main(int argc, char **argv) {
         QFile bf(b + "/dup.txt"); bf.open(QIODevice::ReadOnly);
         check(r9.first == 1 && bf.readAll() == "incoming" && !undo3.isEmpty() &&
               !undo3[0].trashed.isEmpty(), "conflict replace, original in trash");
-        undoStack().push_back(undo3);
+        { undoStack().push_back(undo3); while (undoStack().size() > 50) undoStack().removeFirst(); }
         undoLastTransfer();
         QFile bf2(b + "/dup.txt"); bf2.open(QIODevice::ReadOnly);
         check(bf2.readAll() == "existing", "undo replace restores original");
@@ -9376,7 +9376,7 @@ int main(int argc, char **argv) {
         QHash<QString, int> decMv{{a + "/mv.txt", ConflictReplace}};
         QVector<UndoOp> undoMv;
         auto r9b = transferPaths({a + "/mv.txt"}, b, false, &undoMv, false, &decMv);
-        undoStack().push_back(undoMv);
+        { undoStack().push_back(undoMv); while (undoStack().size() > 50) undoStack().removeFirst(); }
         undoLastTransfer();
         QFile amv(a + "/mv.txt"), bmv(b + "/mv.txt");
         amv.open(QIODevice::ReadOnly); bmv.open(QIODevice::ReadOnly);
@@ -9455,7 +9455,7 @@ int main(int argc, char **argv) {
         auto r15 = transferPaths({a + "/ren.txt"}, b, false, &undoRen, false, &decRen);
         bool renMoved = r15.first == 1 && !QFile::exists(a + "/ren.txt") &&
                         QFile::exists(b + "/ren (2).txt");
-        undoStack().push_back(undoRen);
+        { undoStack().push_back(undoRen); while (undoStack().size() > 50) undoStack().removeFirst(); }
         undoLastTransfer();
         check(renMoved && QFile::exists(a + "/ren.txt") &&
               !QFile::exists(b + "/ren (2).txt") && QFile::exists(b + "/ren.txt"),
