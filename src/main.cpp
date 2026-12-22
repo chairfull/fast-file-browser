@@ -3715,7 +3715,23 @@ public:
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
         setAcceptDrops(true);
-        m_paneFilter = new QLineEdit(this);
+        m_filterBar = new QWidget(this);
+        m_filterBar->setAutoFillBackground(true);
+        m_filterBar->setStyleSheet("background:palette(window);border-top:1px solid palette(mid);");
+        auto *barLay = new QHBoxLayout(m_filterBar);
+        barLay->setContentsMargins(4, 2, 4, 2);
+        barLay->setSpacing(4);
+        m_brainLabel = new QLabel("🧠", m_filterBar);
+        m_brainLabel->setToolTip("Indexing state for this pane's folder");
+        barLay->addWidget(m_brainLabel);
+        m_paneColorBtn = new QPushButton("🎨", m_filterBar);
+        m_paneColorBtn->setCheckable(true);
+        m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
+        m_paneColorBtn->setToolTip("Colour filter for this pane");
+        connect(m_paneColorBtn, &QPushButton::clicked, this,
+                [this] { emit colorFilterRequested(); });
+        barLay->addWidget(m_paneColorBtn);
+        m_paneFilter = new QLineEdit(m_filterBar);
         m_paneFilter->setPlaceholderText("Filter…");
         m_paneFilter->setClearButtonEnabled(true);
         connect(m_paneFilter, &QLineEdit::textChanged, this,
@@ -3724,6 +3740,10 @@ public:
                 [this] { setFocus(); });
         m_paneFilter->setAcceptDrops(true);
         m_paneFilter->installEventFilter(this);
+        barLay->addWidget(m_paneFilter, 1);
+        m_filterBar->installEventFilter(this);
+        for (QWidget *w : m_filterBar->findChildren<QWidget *>())
+            w->installEventFilter(this);
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
@@ -3845,6 +3865,14 @@ public:
     }
 
     QString dir() const { return m_dir; }
+    void setBrainText(const QString &t) { if (m_brainLabel) m_brainLabel->setText(t); }
+    void setPaneColorState(bool on, const QString &name, const QString &css) {
+        if (!m_paneColorBtn) return;
+        m_paneColorBtn->setChecked(on);
+        m_paneColorBtn->setText(on ? "🎨 " + name : "🎨");
+        m_paneColorBtn->setStyleSheet(css);
+    }
+    QPushButton *paneColorBtn() const { return m_paneColorBtn; }
     int entryCount() const { return m_entries.size(); }
     int hiddenDotCount() const { return m_hiddenDotFiles; }
     int embDone() const { return m_embDone; }
@@ -4534,6 +4562,12 @@ public:
         if (m_paneFilter) { m_paneFilter->setFocus(); m_paneFilter->selectAll(); }
     }
     bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (m_filterBar && (obj == m_filterBar ||
+            m_filterBar->isAncestorOf(qobject_cast<QWidget *>(obj))) &&
+            (ev->type() == QEvent::Enter || ev->type() == QEvent::MouseMove ||
+             ev->type() == QEvent::FocusIn)) {
+            closePreviewNow();
+        }
         if (obj == m_paneFilter) {
             if (ev->type() == QEvent::KeyPress &&
                 static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Escape) {
@@ -5206,6 +5240,7 @@ signals:
                             const QVector<float> &emb);
     void duplicatesReady(const QHash<QString, int> &groups,
                          const QVector<Entry> &entries);
+    void colorFilterRequested();
 
 protected:
     // ---- layout helpers
@@ -5833,8 +5868,15 @@ protected:
     }
 
     // ---- hover / Imagus
+    static FileView *&previewOwner() { static FileView *o = nullptr; return o; }
     void showHover() {
         if (m_menuOpen) return;
+        if (!window()->isActiveWindow()) return;
+        QPoint cp = QCursor::pos();
+        if (!QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) return;
+        if (m_filterBar && m_filterBar->geometry().contains(mapFromGlobal(cp))) return;
+        if (previewOwner() && previewOwner() != this) previewOwner()->closePreviewNow();
+        previewOwner() = this;
         if (m_hover < 0 || m_hover >= m_entries.size()) return;
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
@@ -5853,6 +5895,7 @@ protected:
     void closePreviewNow() {
         m_hoverTimer.stop();
         m_preview->closePreview();
+        if (previewOwner() == this) previewOwner() = nullptr;
     }
     void refreshHoverAtCursor() {
         if (m_paneFilter && (m_paneFilter->hasFocus() ||
@@ -5936,6 +5979,9 @@ protected:
     }
     // ---- input
     void mouseMoveEvent(QMouseEvent *ev) override {
+        if (m_filterBar && m_filterBar->geometry().contains(ev->pos())) {
+            closePreviewNow(); return;
+        }
         if (anyDragging()) return;
         if (barHeight() > 0 && ev->pos().y() < barHeight()) {
             m_hoverTimer.stop();
@@ -6066,7 +6112,7 @@ protected:
         update();
     }
     void resizeEvent(QResizeEvent *) override {
-        if (m_paneFilter) m_paneFilter->setGeometry(width()-260, height()-32, 240, 26);
+        if (m_filterBar) { m_filterBar->setGeometry(0, height()-32, width(), 32); m_filterBar->raise(); }
         updateScroll(); requestVisibleThumbs();
     }
 
@@ -7101,6 +7147,9 @@ private:
     std::atomic<quint64> m_generation{0};
     QScrollBar *m_scroll;
     QLineEdit *m_paneFilter = nullptr;
+    QWidget *m_filterBar = nullptr;
+    QLabel *m_brainLabel = nullptr;
+    QPushButton *m_paneColorBtn = nullptr;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
     int m_savedScroll = -1; // scroll before filter/search, restored on clear
     bool m_filterWasActive = false;
@@ -7939,7 +7988,9 @@ public:
         m_colorBtn->setChecked(false);
         m_colorBtn->setText("🎨 Colour");
         m_colorBtn->setStyleSheet("");
-        view()->setColorFilter(-1, 0.15f, "");
+        FileView *t = m_colorTarget ? m_colorTarget : view();
+        t->setColorFilter(-1, 0.15f, "");
+        t->setPaneColorState(false, "", "");
     }
     explicit MainWindow(const QString &startDir) {
         setWindowTitle("Photon");
@@ -8038,10 +8089,15 @@ public:
                     m_colorBtn->setStyleSheet(
                         QString("background:%1;color:%2;")
                             .arg(col.name(), col.lightness() > 140 ? "#000" : "#fff"));
-                    view()->setColorFilter(bucket, m_colorPopup->amount(), name);
+                    FileView *t = m_colorTarget ? m_colorTarget : view();
+                    t->setColorFilter(bucket, m_colorPopup->amount(), name);
+                    t->setPaneColorState(true, name,
+                        QString("background:%1;color:%2;").arg(col.name(),
+                            col.lightness() > 140 ? "#000" : "#fff"));
                 });
         connect(m_colorPopup, &ColorPopup::amountChanged, this, [this](float frac) {
-            if (m_colorBucket >= 0) view()->setColorFilter(m_colorBucket, frac, m_colorName);
+            if (m_colorBucket >= 0) (m_colorTarget ? m_colorTarget : view())
+                ->setColorFilter(m_colorBucket, frac, m_colorName);
         });
         connect(m_colorPopup, &ColorPopup::cleared, this, [this] { clearColorFilter(); });
 
@@ -8096,7 +8152,7 @@ public:
         m_simChip->hide();
         connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
         statusBar()->addPermanentWidget(m_simChip, 0);
-        statusBar()->addPermanentWidget(m_colorBtn, 0);
+        m_colorBtn->hide();
         auto *splitBtn = new QPushButton("◫ Split", this);
         splitBtn->setToolTip("Split view (Ctrl+\\)");
         connect(splitBtn, &QPushButton::clicked, this, [this] { toggleSplit(); });
@@ -8110,10 +8166,27 @@ public:
         m_embLabel = new QLabel(this);
         m_embLabel->setToolTip("Embedding indexing progress");
         m_embLabel->installEventFilter(this);
-        statusBar()->addPermanentWidget(m_embLabel, 0);
+        m_embLabel->hide();
         buildMenus();
         applyTheme(settings.value("theme", "System").toString());
         qApp->installEventFilter(this);
+        auto *previewGuard = new QTimer(this);
+        connect(previewGuard, &QTimer::timeout, this, [this] {
+            QPoint cp = QCursor::pos();
+            bool bad = !isActiveWindow() ||
+                !QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp);
+            if (!bad) {
+                QWidget *w = QApplication::widgetAt(cp);
+                // Over filter bar / places / toolbar / status: no preview.
+                bool overGrid = false;
+                for (QWidget *a = w; a; a = a->parentWidget())
+                    if (qobject_cast<FileView *>(a)) { overGrid = true; break; }
+                if (w && qobject_cast<QLineEdit *>(w)) overGrid = false;
+                bad = !overGrid;
+            }
+            if (bad) forEachView([](FileView *fv) { fv->closePreviewNow(); });
+        });
+        previewGuard->start(150);
         // A folder argument must open that folder: previously a
         // non-home startDir added no tab at all, leaving a totally
         // empty window (Places sidebar only).
@@ -8453,6 +8526,11 @@ public:
                     }
                 });
             }
+            if (total == -3) v->setBrainText("🧠 not opted in");
+            else if (total == -2) v->setBrainText("🧠 off");
+            else if (total < 0) v->setBrainText("🧠 no models");
+            else if (total == 0) v->setBrainText("🧠");
+            else v->setBrainText(QString("🧠 %1/%2").arg(done).arg(total));
             if (v != view()) return;
             if (total == -3) m_embLabel->setText("🧠 folder not opted in (right-click tab)");
             else if (total == -2) m_embLabel->setText("🧠 indexing off");
@@ -8485,6 +8563,21 @@ public:
                 }
                 m_embLabel->setText(QString("🧠 %1/%2%3").arg(done).arg(total).arg(avg));
             }
+        });
+        connect(v, &FileView::colorFilterRequested, this, [this, v] {
+            m_colorTarget = v;
+            m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
+            syncChrome();
+            if (m_colorBucket >= 0 && !v->paneColorBtn()->isChecked()) {
+                clearColorFilter(); return;
+            }
+            v->paneColorBtn()->setChecked(m_colorBucket >= 0);
+            QPoint pos = v->paneColorBtn()->mapToGlobal(
+                QPoint(0, -m_colorPopup->sizeHint().height()));
+            m_colorPopup->move(pos);
+            g_colorPopupOpen = true;
+            forEachView([](FileView *fv) { fv->closePreviewNow(); });
+            m_colorPopup->show(); m_colorPopup->raise();
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
         connect(v, &FileView::personTabRequested, this,
@@ -8567,6 +8660,16 @@ private:
         update();
     }
     void syncChrome() {
+        for (QTabWidget *tw : {m_tabs, m_tabs2}) {
+            if (!tw) continue;
+            bool active = (tw == m_activeTabs);
+            tw->setStyleSheet(active
+                ? "QTabWidget::pane{border:2px solid palette(highlight);}"
+                  "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
+                : "QTabWidget::pane{border:2px solid palette(mid);}"
+                  "QTabBar::tab:selected{background:palette(mid);color:palette(text);}");
+            tw->setToolTip(active ? "Active pane — Places applies here" : "Click to make active");
+        }
         if (!view()) return;
         QString path = view()->dir();
         QStringList dirs;
@@ -9263,6 +9366,7 @@ private:
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
+    FileView *m_colorTarget = nullptr;
     QLabel *m_memLabel = nullptr;
     QPushButton *m_simChip = nullptr;
     QLabel *m_embLabel = nullptr;
