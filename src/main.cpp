@@ -3778,7 +3778,14 @@ public:
         auto *clearBtn = new QPushButton("✕", m_filterBar);
         clearBtn->setFocusPolicy(Qt::NoFocus);
         clearBtn->setToolTip("Clear filter");
-        connect(clearBtn, &QPushButton::clicked, this, [this] { m_paneFilter->clear(); });
+        connect(clearBtn, &QPushButton::clicked, this, [this] {
+            m_paneFilter->clear(); clearSimilarity();
+        });
+        m_simClearBtn = new QPushButton("✕ similar", m_filterBar);
+        m_simClearBtn->setFocusPolicy(Qt::NoFocus);
+        m_simClearBtn->hide();
+        connect(m_simClearBtn, &QPushButton::clicked, this, [this] { clearSimilarity(); });
+        barLay->addWidget(m_simClearBtn);
         barLay->addWidget(clearBtn);
         barLay->addWidget(m_paneColorBtn);
         barLay->addWidget(m_brainLabel);
@@ -6857,7 +6864,7 @@ public:
                 m_simDesc = desc;
                 m_simDino = dino;
                 m_simClip = clip;
-                m_simActive = true;
+                m_simActive = true; if (m_simClearBtn) m_simClearBtn->show();
                 emit similarityChanged(path, QPixmap::fromImage(img));
                 applyFilters();
             }, Qt::QueuedConnection);
@@ -6903,7 +6910,7 @@ public:
                 m_simDesc = desc;
                 m_simDino = dino;
                 m_simClip = clip;
-                m_simActive = true;
+                m_simActive = true; if (m_simClearBtn) m_simClearBtn->show();
                 emit similarityChanged(path, QPixmap::fromImage(img));
                 applyFilters();
             }, Qt::QueuedConnection);
@@ -6911,6 +6918,7 @@ public:
     }
     void clearSimilarity() {
         m_simActive = false; m_simRefPath.clear();
+        if (m_simClearBtn) m_simClearBtn->hide();
         emit similarityChanged(QString(), QPixmap());
         applyFilters();
     }
@@ -7305,6 +7313,7 @@ private:
     QScrollBar *m_scroll;
     QLineEdit *m_paneFilter = nullptr;
     QWidget *m_filterBar = nullptr;
+    QPushButton *m_simClearBtn = nullptr;
     QLabel *m_brainLabel = nullptr;
     QPushButton *m_paneColorBtn = nullptr;
     int m_lastDeselected = -1;
