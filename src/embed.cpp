@@ -568,7 +568,7 @@ void warmup() {
         tiny.fill(Qt::gray);
         if (modelAvailable(Model::Dino)) image(tiny, Model::Dino);
         if (modelAvailable(Model::Clip)) image(tiny, Model::Clip);
-        text("warmup");
+        // text tower loads lazily for labels/queries, then unloads
     });
 }
 } // namespace Embed
