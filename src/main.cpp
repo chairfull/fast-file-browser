@@ -3767,7 +3767,7 @@ public:
                 [this] { emit colorFilterRequested(); });
         m_paneFilter = new QLineEdit(m_filterBar);
         m_paneFilter->setPlaceholderText("Filter…");
-        m_paneFilter->setClearButtonEnabled(true);
+        m_paneFilter->setClearButtonEnabled(false); // explicit ✕ beside it
         connect(m_paneFilter, &QLineEdit::textChanged, this,
                 [this](const QString &t) { setFilter(t); });
         connect(m_paneFilter, &QLineEdit::returnPressed, this,
@@ -3907,16 +3907,16 @@ public:
 
     QString dir() const { return m_dir; }
     void setBrainText(const QString &t) { if (m_brainLabel) m_brainLabel->setText(t); }
-    void setPaneColorState(bool on, const QString &name, const QString &css) {
+    void setPaneColorState(bool on, const QString & /*name*/, const QString &css) {
         if (!m_paneColorBtn) return;
         m_paneColorBtn->setChecked(on);
         m_paneColorBtn->setText("🎨");
         m_paneColorBtn->setFixedWidth(44);
-        // Swatch via background; red strikeout when none (border trick).
+        // Swatch via background; red border when none. (css carries the
+        // actual colour; it must not overwrite the border.)
         m_paneColorBtn->setStyleSheet(on
-            ? QString("background:%1;border:2px solid palette(mid);").arg(name.toLower())
+            ? css + "border:2px solid palette(mid);"
             : "background:transparent;border:2px solid red;");
-        m_paneColorBtn->setStyleSheet(css);
     }
     QPushButton *paneColorBtn() const { return m_paneColorBtn; }
     int entryCount() const { return m_entries.size(); }
@@ -4637,8 +4637,9 @@ public:
     // Ctrl+I fuzzy filter + colour filter over the current listing
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
-        QSettings("photon", "photon").setValue(
-            "folderFilter/" + folderKey(m_dir), query.trimmed());
+        if (!m_searchMode && !m_dir.isEmpty())
+            QSettings("photon", "photon").setValue(
+                "folderFilter/" + folderKey(m_dir), query.trimmed());
         if (query.trimmed().isEmpty()) { m_dupGroup.clear(); if (m_dupCancel) m_dupCancel->store(true); }
         m_filterQuery = query.trimmed();
         if (m_filterForceSem != m_filterQuery) m_filterForceSem.clear();
@@ -5958,16 +5959,29 @@ protected:
         m_preview->setClipEmb(e.clipEmb);
         m_preview->setFaceEmbs(e.faceEmbs);
         if (e.kind == Kind::Dir) {
-            if (m_folderPreviewDir != e.path) {
+            // Inner file's info, not the folder entry's.
+            m_preview->setClipEmb({});
+            m_preview->setFaceEmbs({});
+            if (!m_preview->isVisible() || m_folderPreviewDir != e.path) {
                 m_folderPreviewDir = e.path;
                 m_folderFiles.clear(); m_folderIdx = 0;
-                QDir d(e.path);
-                for (const QFileInfo &fi : d.entryInfoList(
-                         QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
-                    if (kindOf(fi.fileName(), false) != Kind::Other)
-                        m_folderFiles << fi.absoluteFilePath();
-                    if (m_folderFiles.size() >= 5000) break;
+                // Bounded, name-only scan on the GUI thread: entryInfoList
+                // stats+sorts the whole folder (gocryptfs freeze). Cap
+                // scanned entries too, not just collected ones.
+                QDirIterator it(e.path, QDir::Files | QDir::NoDotAndDotDot);
+                int scanned = 0;
+                while (it.hasNext() && scanned < 20000 &&
+                       m_folderFiles.size() < 5000) {
+                    ++scanned;
+                    QString fp = it.next();
+                    if (kindOf(QFileInfo(fp).fileName(), false) != Kind::Other)
+                        m_folderFiles << fp;
                 }
+                std::sort(m_folderFiles.begin(), m_folderFiles.end(),
+                          [](const QString &a, const QString &b) {
+                              return QFileInfo(a).fileName().toLower() <
+                                     QFileInfo(b).fileName().toLower();
+                          });
             }
             showFolderFile();
         }
@@ -6244,11 +6258,19 @@ protected:
             int us = n.lastIndexOf('_');
             if (us > 0) {
                 QString tail = n.mid(us + 1);
-                bool hashy = tail.size() >= 6;
-                for (QChar c : tail) if (!c.isLetterOrNumber()) hashy = false;
-                bool hasDigit = false;
-                for (QChar c : tail) if (c.isDigit()) hasDigit = true;
-                if (hashy && hasDigit) n = n.left(us);
+                bool hashy = tail.size() >= 10;
+                int digits = 0, letters = 0, transitions = 0;
+                bool prevDigit = false, first = true;
+                for (QChar c : tail) {
+                    if (c.isDigit()) { ++digits; if (!first && !prevDigit) ++transitions; prevDigit = true; }
+                    else if (c.isLetter()) { ++letters; if (!first && prevDigit) ++transitions; prevDigit = false; }
+                    else hashy = false;
+                    first = false;
+                }
+                // Hash tails interleave digits/letters; word+year tails
+                // (vacation_2024photos) have one transition, keep them.
+                if (hashy && digits >= 3 && letters >= 3 && transitions >= 3)
+                    n = n.left(us);
             }
             return n;
         };
@@ -6281,7 +6303,6 @@ protected:
             m_selected = qBound(0, m_selected + d, int(m_entries.size()) - 1);
             if (QGuiApplication::keyboardModifiers() & Qt::ShiftModifier) {
                 int from = m_anchor >= 0 ? m_anchor : m_selected;
-                m_selection.clear();
                 for (int k = qMin(from, m_selected); k <= qMax(from, m_selected); ++k)
                     m_selection.insert(k);
             } else setSingleSelection(m_selected);
@@ -6697,6 +6718,9 @@ protected:
         if (!undo.isEmpty()) { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
         for (const UndoOp &op : undo)
             if (!op.wasCopy) pinboardMoved(op.src, op.dst);
+        invalidateListingCache(dest);
+        for (const QString &p : paths)
+            invalidateListingCache(QFileInfo(p).absolutePath());
         invalidateIndex();
         refresh();
         if (cancelled)
@@ -6902,14 +6926,16 @@ public:
             QVector<QString> stack{root};
             while (!stack.isEmpty()) {
                 QString dir = stack.takeLast();
-                if (!folderIndexingAllowed(dir)) { ++skipped; continue; }
-                ++folders;
+                const bool allowed = folderIndexingAllowed(dir);
+                if (!allowed) ++skipped; else ++folders;
                 { QMutexLocker l(&g_treeMutex); g_treeDir = dir; }
                 PreviewPack dinoPack, clipPack, ocrPack, thumbPack;
-                dinoPack.load(dir, ".embeddings-dino.pack");
-                clipPack.load(dir, ".embeddings-clip.pack");
-                ocrPack.load(dir, ".ocr.pack");
-                thumbPack.load(dir);
+                if (allowed) {
+                    dinoPack.load(dir, ".embeddings-dino.pack");
+                    clipPack.load(dir, ".embeddings-clip.pack");
+                    ocrPack.load(dir, ".ocr.pack");
+                    thumbPack.load(dir);
+                }
                 const bool dinoAvail = downloadedVariantMatches(true) &&
                                        Embed::modelAvailable(Embed::Model::Dino);
                 const bool clipAvail = downloadedVariantMatches(false) &&
@@ -6919,6 +6945,7 @@ public:
                          QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden, QDir::NoSort)) {
                     if (isPackFile(fi.fileName())) continue;
                     if (fi.isDir() && !fi.isSymLink()) { stack.push_back(fi.filePath()); continue; }
+                    if (!allowed) continue; // still descended above
                     Kind kind = kindOf(fi.fileName(), false);
                     if (kind != Kind::Image && kind != Kind::Video) continue;
                     qint64 mt = fi.lastModified().toSecsSinceEpoch();
@@ -8460,7 +8487,7 @@ public:
             idxAct->setChecked(folderIndexingAllowed(v->dir()));
             connect(idxAct, &QAction::toggled, this, [v](bool on) {
                 setFolderIndexingAllowed(v->dir(), on);
-                if (on) v->queueEmbeddings(); else v->stopIndexing();
+                if (on) v->indexTree(); else v->stopIndexing();
             });
             menu.addAction(tw == m_tabs ? "Split: move tab to right pane"
                                          : "Move tab to left pane",
@@ -8782,7 +8809,7 @@ private:
                 ? "QTabWidget::pane{border:2px solid palette(highlight);}"
                   "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
                 : "");
-            tw->setToolTip(active ? "Active pane — Places applies here" : "Click to make active");
+            tw->setToolTip(QString());
         }
         if (!view()) return;
         QString path = view()->dir();
