@@ -1169,12 +1169,20 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     if (!tmp.isValid()) return {};
     QString prefix = tmp.path() + "/page";
     QString out = prefix + ".png";
+    bool timedOut = false;
     auto run = [&](const QString &prog, const QStringList &args) {
+        QFile::remove(out); // a failed attempt must not pass off a stale file
         QProcess proc;
         proc.start(prog, args);
         HelperGuard guard(proc);
-        if (!proc.waitForFinished(10000)) { proc.kill(); proc.waitForFinished(1000); return false; }
-        return proc.exitStatus() == QProcess::NormalExit && QFile::exists(out);
+        if (!proc.waitForFinished(4000)) {
+            proc.kill(); proc.waitForFinished(1000);
+            timedOut = true; return false;
+        }
+        // exitStatus alone is not success: pdftoppm exits 99 for a bad
+        // page range, and a partial PNG must not block the fallback.
+        return proc.exitStatus() == QProcess::NormalExit &&
+               proc.exitCode() == 0 && !QImage(out).isNull();
     };
     // -scale-to-x bounds output whatever the page size (dpi assumed a
     // 612pt page: large-format PDFs rendered huge, timed out, or blew
@@ -1182,8 +1190,12 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
     QStringList poppler = {"-png", "-f", QString::number(page), "-l",
         QString::number(page), "-scale-to-x", QString::number(width),
         "-scale-to-y", "-1", "-singlefile", path, prefix};
-    if (run("pdftoppm", poppler) || run("pdftocairo", poppler))
+    // No fallback after a timeout: pdftocairo is the same poppler render
+    // and gs a third 4s -- a wedged PDF must not hold a worker 12s+.
+    if (run("pdftoppm", poppler) ||
+        (!timedOut && run("pdftocairo", poppler)))
         return QImage(out);
+    if (timedOut) return {};
     int dpi = qMax(10, width * 72 / 612);
     if (run("gs", {"-sDEVICE=png16m", "-dBATCH", "-dNOPAUSE", "-dSAFER",
                    QString("-r%1").arg(dpi),
@@ -2267,21 +2279,25 @@ public:
             m_image->setText(QString());
             setFixedSize(expect);
             placeAt(cursor);
+        } else {
+            placeAt(cursor); // held frame, but info/anchor are the new file's
         }
         show(); raise();
         endSwap();
         const quint64 gen = ++m_previewGen;
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor] {
+        bool hadThumb = !thumb.isNull();
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, hadThumb] {
             QImage img = watcher->result();
             watcher->deleteLater();
             if (m_path != p || m_isVideo || !isVisible()) return;
             beginSwap();
             if (img.isNull()) {
-                // Render failed: keep placeholder + info as-is (was:
-                // shrink to 320x120, properties jump/clear).
-                if (m_image->pixmap().isNull()) {
+                // Render failed: keep this file's placeholder + info.
+                // A held previous frame is NOT a placeholder -- keeping
+                // it would show the wrong file under the new name/index.
+                if (!hadThumb || m_image->pixmap().isNull()) {
                     m_image->setText(m_name + "\n(no preview)");
                     setFixedSize(320, 120);
                     placeAt(m_anchorCursor);
@@ -2289,6 +2305,11 @@ public:
                 endSwap();
                 return;
             }
+            // Tall-page PDFs render width-bounded but height-unbounded
+            // (200x5000pt at 900 wide = 900x22500): cap to the window.
+            if (img.width() > cap.width() || img.height() > cap.height())
+                img = img.scaled(cap, Qt::KeepAspectRatio,
+                                 Qt::SmoothTransformation);
             m_basePixmap = QPixmap::fromImage(img);
             m_image->setText(QString());
             m_image->setPixmap(m_basePixmap);
@@ -6250,6 +6271,10 @@ protected:
             showFolderFile();
         }
         else {
+            if (!m_folderPreviewDir.isEmpty()) {
+                saveFolderIdx();
+                m_folderPreviewDir.clear(); m_folderFiles.clear();
+            }
             m_preview->setIndex(m_hover + 1, int(m_entries.size()));
             if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
             else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos(), e.thumb);
