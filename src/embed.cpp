@@ -14,6 +14,9 @@
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <malloc.h>
+#include <QDateTime>
 
 namespace Embed {
 static void ignoreStatus(OrtStatus *s) { if (s) { /* best-effort calls */ } }
@@ -23,6 +26,12 @@ static OrtEnv *g_env = nullptr;
 static OrtSession *g_dino = nullptr, *g_clipVision = nullptr, *g_clipText = nullptr;
 static OrtSession *g_yunet = nullptr, *g_sface = nullptr;
 static bool g_triedLoad = false;
+static std::atomic<qint64> g_lastUsedMs{0};
+static void touchUsed() { g_lastUsedMs = QDateTime::currentMSecsSinceEpoch(); }
+qint64 lastUsedMs() { return g_lastUsedMs.load(); }
+bool sessionsLoaded() {
+    return g_dino || g_clipVision || g_clipText || g_yunet || g_sface;
+}
 static int g_clipSize = -1;
 
 QString modelsDir() {
@@ -106,6 +115,11 @@ void resetSessions() {
         *slot = nullptr;
     }
     g_clipSize = -1;
+}
+void unloadSessions() {
+    if (!sessionsLoaded()) return;
+    resetSessions(); // locks g_mutex: waits out any in-flight inference
+    malloc_trim(0);
 }
 void unloadTextSession() {
     QMutexLocker lock(&g_mutex);
@@ -192,6 +206,7 @@ static QVector<float> runImage(OrtSession *sess, QVector<float> &input, int crop
     return result;
 }
 QVector<float> image(const QImage &img, Model m) {
+    touchUsed();
     if (img.isNull()) return {};
     QMutexLocker lock(&g_mutex);
     if (m == Model::Dino) {
@@ -288,6 +303,7 @@ static QVector<int64_t> tokenize(const QString &query) {
     return ids;
 }
 QVector<float> text(const QString &query) {
+    touchUsed();
     QMutexLocker lock(&g_mutex);
     OrtSession *sess = session(g_clipText, "clip-text.onnx");
     if (!sess) return {};
@@ -473,6 +489,7 @@ static QVector<float> alignFace(const QImage &rgb, const QPointF kps[5]) {
     return out;
 }
 QVector<Face> faces(const QImage &img) {
+    touchUsed();
     QVector<Face> result;
     if (img.isNull()) return result;
     QMutexLocker lock(&g_mutex);

@@ -4042,6 +4042,13 @@ public:
         connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
         connect(m_preview, &HoverPreview::closed, this, [this] { saveFolderIdx(); });
     }
+    bool modelBusy() {
+        return m_embIndexing || m_embPending.load() > 0 ||
+               !m_textRunning.isEmpty() ||
+               m_embPool.activeThreadCount() > 0 ||
+               m_facePool.activeThreadCount() > 0 ||
+               m_textPool.activeThreadCount() > 0;
+    }
     bool poolsIdle() {
         return m_embPool.activeThreadCount() == 0 &&
                m_textPool.activeThreadCount() == 0 &&
@@ -7228,6 +7235,7 @@ public:
     }
     bool similarityActive() const { return m_simActive; }
     void stopIndexing() {
+        m_embIndexing = false;
         ++m_embGen;
         m_embPool.clear();
         m_facePool.clear();
@@ -8639,6 +8647,9 @@ public:
         auto *memTimer = new QTimer(this);
         connect(memTimer, &QTimer::timeout, this, [this] { refreshMemory(); });
         memTimer->start(3000);
+        auto *modelTimer = new QTimer(this);
+        connect(modelTimer, &QTimer::timeout, this, [this] { maybeUnloadModels(); });
+        modelTimer->start(30000); // unload models: indexing off / 5min idle
         QTimer::singleShot(0, this, [this] { refreshMemory(); });
         m_embLabel = new QLabel(this);
         m_embLabel->setToolTip("Embedding indexing progress");
@@ -8746,6 +8757,22 @@ public:
         for (QTabWidget *tw : {m_tabs, m_tabs2})
             for (int i = 0; i < tw->count(); ++i)
                 fn(static_cast<FileView *>(tw->widget(i)));
+    }
+    // Models are the RAM: DINO-B ~347MB + CLIP vision ~143MB + text
+    // ~254MB (already unloaded after labels) + SFace ~38MB + ORT
+    // arenas. Unload when indexing off, or 5 min after last inference;
+    // sessions reload lazily on next index/query/similarity/face use.
+    void maybeUnloadModels() {
+        if (!Embed::sessionsLoaded()) return;
+        const qint64 idleMs = QDateTime::currentMSecsSinceEpoch() -
+                              Embed::lastUsedMs();
+        if (g_indexingEnabled && idleMs < 5 * 60 * 1000) return;
+        { QMutexLocker l(&g_treeMutex); if (g_treeActive) return; }
+        bool busy = false;
+        forEachView([&](FileView *fv) { if (fv->modelBusy()) busy = true; });
+        if (busy) return; // timer retries; never unload mid-index/query
+        Embed::unloadSessions();
+        g_embedWarmStarted = false; // warmup reloads on demand
     }
     void setupTabWidget(QTabWidget *tw) {
         tw->setTabsClosable(true);
@@ -9854,6 +9881,7 @@ private:
             forEachView([on](FileView *fv) {
                 if (on) fv->queueEmbeddings(); else fv->stopIndexing();
             });
+            if (!on) QTimer::singleShot(2000, this, [this] { maybeUnloadModels(); });
         });
         m_iconsBtn = new QPushButton(g_iconsEnabled ? "🖼 Icons" : "🖼 Icons off", this);
         m_iconsBtn->setCheckable(true);
