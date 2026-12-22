@@ -176,6 +176,16 @@ static QString folderSettingsKey(const QString &path) {
 // verbatim, while an absent old value means "never chose" -> default on.
 static bool folderIndexingAllowed(const QString &dir) {
     QSettings settings("photon", "photon");
+    // Recursive: nearest explicit ancestor wins, so marking a folder
+    // indexes its children (present and future) too.
+    QString cur = QDir::cleanPath(dir);
+    while (true) {
+        const QString k = "indexOptOut/" + folderSettingsKey(cur);
+        if (settings.contains(k)) return !settings.value(k).toBool();
+        QString parent = QFileInfo(cur).absolutePath();
+        if (parent == cur || parent.isEmpty()) break;
+        cur = parent;
+    }
     const QString key = "indexOptOut/" + folderSettingsKey(dir);
     if (settings.contains(key)) return !settings.value(key).toBool();
     const QString oldKey = "indexOptIn/" + QString::number(qHash(dir));
@@ -8707,6 +8717,7 @@ private:
             p.setColor(QPalette::Highlight, QColor(60, 110, 180));
             qApp->setPalette(p);
         }
+        qApp->setStyleSheet("QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
         update();
     }
     void syncChrome() {
