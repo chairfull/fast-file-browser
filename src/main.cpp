@@ -6045,9 +6045,9 @@ protected:
         update();
         m_hoverTimer.stop();
         if (wasPreviewing) {
-            if (i >= 0 && m_entries[i].true) showHover();
+            if (i >= 0 && true) showHover();
             else m_preview->closePreview();
-        } else if (i >= 0 && m_entries[i].true) {
+        } else if (i >= 0 && true) {
             m_hoverTimer.start();
         }
     }
@@ -6069,7 +6069,7 @@ protected:
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
             i = (i + delta + int(m_entries.size())) % int(m_entries.size());
-            if (m_entries[i].true) {
+            if (true) {
                 m_hover = i;
                 ensureVisible(i);
                 update();
@@ -6145,7 +6145,7 @@ protected:
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
                 if (!sameItem) m_preview->closePreview();
             }
-            if (i >= 0 && m_entries[i].true
+            if (i >= 0 && true
                 && !m_preview->isVisible()) {
                 // Sweeping across items while previewing swaps instantly;
                 // first hover still needs the dwell so it doesn't flash.
@@ -7277,7 +7277,7 @@ public:
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
         int i = indexAt(pos);
-        if (i >= 0 && m_entries[i].true) {
+        if (i >= 0 && true) {
             m_hover = i;
             update();
             showHover();
