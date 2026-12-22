@@ -120,6 +120,7 @@ static bool isPackFile(const QString &name) {
 }
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
+static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
@@ -1325,10 +1326,10 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     p.drawImage(0, 0, img.scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
     return out;
 }
-static QImage makeSystemIconThumb(const QString &path) {
-    // Real desktop icon for types Photon has no preview for (Breeze etc).
-    // Offscreen/VM theme may be empty/hicolor (no mimetypes); on Kubuntu
-    // Breeze is set. If current theme can't resolve, try installed ones.
+static QIcon formatIconFor(const QString &path, bool isDir, Kind kind) {
+    // Real desktop icon by format (Breeze etc). Offscreen/VM theme may be
+    // empty/hicolor (no mimetypes); on Kubuntu Breeze is set. If current
+    // theme can't resolve, try installed ones.
     if (!QIcon::themeSearchPaths().contains("/usr/share/icons"))
         QIcon::setThemeSearchPaths(QIcon::themeSearchPaths()
                                    << "/usr/share/icons"
@@ -1339,25 +1340,39 @@ static QImage makeSystemIconThumb(const QString &path) {
     if (!tryTheme(QIcon::themeName()) || QIcon::themeName() == "hicolor")
         for (const char *t : {"breeze", "Adwaita", "Humanity"})
             if (tryTheme(t)) { QIcon::setThemeName(t); break; }
-    QMimeDatabase db;
-    QMimeType mt = db.mimeTypeForFile(path, QMimeDatabase::MatchExtension);
-    QStringList names = {mt.iconName(), mt.genericIconName(),
-                         "application-x-executable", "text-x-generic"};
+    QStringList names;
+    if (isDir) names = {"folder", "inode-directory"};
+    else {
+        QMimeDatabase db;
+        QMimeType mt = db.mimeTypeForFile(path, QMimeDatabase::MatchExtension);
+        names = {mt.iconName(), mt.genericIconName()};
+        switch (kind) {
+        case Kind::Image: names << "image-x-generic"; break;
+        case Kind::Video: names << "video-x-generic"; break;
+        case Kind::Audio: names << "audio-x-generic"; break;
+        case Kind::Text: names << "text-x-generic"; break;
+        case Kind::Pdf: names << "application-pdf"; break;
+        case Kind::Archive: names << "package-x-generic"; break;
+        default: break;
+        }
+        names << "application-x-executable" << "text-x-generic";
+    }
     for (const QString &n : names) {
         if (n.isEmpty()) continue;
         QIcon icon = QIcon::fromTheme(n);
-        if (icon.isNull()) continue;
-        QPixmap pm = icon.pixmap(96, 96);
-        if (!pm.isNull()) {
-            QImage canvas(150, 118, QImage::Format_RGB32);
-            canvas.fill(qApp->palette().color(QPalette::Base));
-            QPainter cp(&canvas);
-            cp.setRenderHint(QPainter::SmoothPixmapTransform);
-            cp.drawPixmap((150 - pm.width()) / 2, (118 - pm.height()) / 2, pm);
-            return canvas;
-        }
+        if (!icon.isNull()) return icon;
     }
     return {};
+}
+static QImage makeSystemIconThumb(const QString &path) {
+    QPixmap pm = formatIconFor(path, false, Kind::Other).pixmap(96, 96);
+    if (pm.isNull()) return {};
+    QImage canvas(150, 118, QImage::Format_RGB32);
+    canvas.fill(qApp->palette().color(QPalette::Base));
+    QPainter cp(&canvas);
+    cp.setRenderHint(QPainter::SmoothPixmapTransform);
+    cp.drawPixmap((150 - pm.width()) / 2, (118 - pm.height()) / 2, pm);
+    return canvas;
 }
 static bool textPreviewDark() {
     QSettings st("photon", "photon");
@@ -2113,11 +2128,23 @@ public:
         QSize cap = capSize();
         m_image->setPixmap(QPixmap());
         m_image->setText(QString());
-        if (!placeholder.isNull()) {
-            QPixmap pm = placeholder.scaled(fitSize(placeholder.size(), cap),
-                                            Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            m_image->setPixmap(pm);
-            setFixedSize(pm.size());
+        // Geometry decided once, from the natural size (header only):
+        // placeholder thumb aspect/size differs from the decoded image
+        // (cropped/even-rounded/small), and recomputing fit on decode
+        // finish shifted/re-centred the preview. Final decode is scaled
+        // into this exact target, so nothing moves.
+        QSize target;
+        {
+            QImageReader reader(path);
+            reader.setAutoTransform(true);
+            if (reader.size().isValid()) target = fitSize(reader.size(), cap);
+        }
+        if (target.isEmpty() && !placeholder.isNull())
+            target = fitSize(placeholder.size(), cap);
+        if (!placeholder.isNull() && !target.isEmpty()) {
+            m_image->setPixmap(placeholder.scaled(target,
+                Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+            setFixedSize(target);
         }
         placeAt(cursor);
         show(); raise();
@@ -2129,8 +2156,9 @@ public:
         QString p = path;
         if (m_hoverCache.contains(p)) {
             m_basePixmap = m_hoverCache[p];
-            QPixmap pm = m_basePixmap.scaled(fitSize(m_basePixmap.size(), cap),
-                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = m_basePixmap.scaled(
+                target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
+                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             setFixedSize(pm.size());
             placeAt(cursor);
@@ -2138,15 +2166,16 @@ public:
             return;
         }
         auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap] {
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, target] {
             QImage img = watcher->result();
             watcher->deleteLater();
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
             if (m_hoverCache.size() > 24) m_hoverCache.erase(m_hoverCache.begin());
             m_hoverCache[p] = m_basePixmap;
-            QPixmap pm = m_basePixmap.scaled(fitSize(img.size(), cap),
-                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = m_basePixmap.scaled(
+                target.isEmpty() ? fitSize(img.size(), cap) : target,
+                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             setFixedSize(pm.size());
             placeAt(cursor);
@@ -3951,6 +3980,12 @@ public:
 
     QString dir() const { return m_dir; }
     void setBrainText(const QString &t) { if (m_brainLabel) m_brainLabel->setText(t); }
+    int faceCheckedCount() const {
+        int n = 0;
+        for (const auto &e : m_baseEntries)
+            if ((e.kind == Kind::Image || e.kind == Kind::Video) && e.faceChecked) ++n;
+        return n;
+    }
     void setPaneColorState(bool on, const QString & /*name*/, const QString &css) {
         if (!m_paneColorBtn) return;
         m_paneColorBtn->setChecked(on);
@@ -5274,6 +5309,7 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                                     en.faceChecked = true;
                                                 }
                                         update();
+                                        emit embedProgress(m_embDone, m_embTotal);
                                     }, Qt::QueuedConnection);
                                 });
                             } else if (needFace) {
@@ -5501,7 +5537,9 @@ protected:
             }
             if (m_grid) {
                 QRect box = r;
-                if (!e.thumb.isNull() && e.isDir) {
+                if (!g_iconsEnabled) {
+                    drawFormatIcon(p, box, e);
+                } else if (!e.thumb.isNull() && e.isDir) {
                     // Montage clipped into a folder silhouette: tab + body,
                     // with a darker folder plate peeking out behind.
                     QRect body = box.adjusted(5, 16, -5, -5);
@@ -5591,16 +5629,16 @@ protected:
                         p.save();
                         p.setRenderHint(QPainter::Antialiasing, true);
                         p.setBrush(QColor(0, 0, 0, 110)); p.setPen(Qt::NoPen);
-                        p.drawEllipse(box.center() + QPoint(0, -10), 19, 19);
+                        p.drawEllipse(box.center(), 19, 19);
                         p.setBrush(QColor(255, 255, 255, 200));
                         QPolygonF tri;
-                        QPointF c = box.center() + QPoint(0, -10);
+                        QPointF c = box.center();
                         tri << c + QPointF(-6, -10) << c + QPointF(-6, 10) << c + QPointF(11, 0);
                         p.drawPolygon(tri);
                         p.restore();
                     }
                 } else {
-                    drawGeneric(p, box, e);
+                    drawFormatIcon(p, box, e);
                 }
                 if (e.faceChecked) { // cyan halo: face-checked (sanity)
                     p.setPen(Qt::NoPen);
@@ -5658,6 +5696,7 @@ protected:
                     p.drawText(rect, align, txt);
                 };
                 QColor nameFg = sel ? palette().highlight().color()
+                    : !g_iconsEnabled ? palette().text().color()
                     : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
                 shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
                            Qt::AlignLeft | Qt::AlignVCenter,
@@ -5665,6 +5704,7 @@ protected:
                            nameFg);
                 if (!meta.isEmpty()) {
                     QColor metaFg = sel ? palette().highlight().color()
+                        : !g_iconsEnabled ? palette().text().color()
                         : QColor(255, 255, 255, e.isDir ? 230 : 180);
                     shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
@@ -5695,11 +5735,12 @@ protected:
                 }
             } else {
                 QRect box(r.x() + 2, r.y() + 2, 36, 24);
-                if (!e.thumb.isNull()) {
+                if (!g_iconsEnabled) drawFormatIcon(p, box, e);
+                else if (!e.thumb.isNull()) {
                     QSize s = e.thumb.size().scaled(box.size(), Qt::KeepAspectRatio);
                     p.drawPixmap(QRect(QPoint(box.center().x() - s.width() / 2,
                                               box.center().y() - s.height() / 2), s), e.thumb);
-                } else drawGeneric(p, box, e);
+                } else drawFormatIcon(p, box, e);
                 p.setPen(fg);
                 p.drawText(QRect(r.x() + 46, r.y(), r.width() - 260, r.height()),
                            Qt::AlignVCenter | Qt::AlignLeft, displayName(e));
@@ -5766,6 +5807,29 @@ protected:
     static QString elideMiddle(const QString &s, int max) {
         if (s.size() <= max) return s;
         return s.left(max / 2 - 1) + "…" + s.right(max / 2 - 1);
+    }
+    void drawFormatIcon(QPainter &p, const QRect &box, const Entry &e) {
+        static QHash<QString, QIcon> cache; // GUI thread only (paint/drag)
+        QString key = e.isDir ? QStringLiteral("/")
+            : QFileInfo(e.name).suffix().toLower() + QChar(0x1f) +
+              QString::number(int(e.kind));
+        auto it = cache.find(key);
+        if (it == cache.end())
+            it = cache.insert(key, formatIconFor(e.path, e.isDir, e.kind));
+        int side = qMin(96, qMin(box.width(), box.height()) - 8);
+        QPixmap pm = side > 0 ? it->pixmap(side, side) : QPixmap();
+        if (pm.isNull()) { drawGeneric(p, box, e); return; }
+        p.drawPixmap(QPoint(box.center().x() - pm.width() / 2,
+                            box.center().y() - pm.height() / 2), pm);
+    }
+    void setIconsEnabled(bool on) {
+        if (!on) m_pool.clear(); // queued thumbs never start
+        else {
+            for (auto &e : m_entries) if (e.thumb.isNull()) e.thumbRequested = false;
+            for (auto &e : m_baseEntries) if (e.thumb.isNull()) e.thumbRequested = false;
+        }
+        update();
+        if (on) requestVisibleThumbs();
     }
     void drawGeneric(QPainter &p, const QRect &box, const Entry &e) {
         p.setPen(Qt::NoPen);
@@ -5881,6 +5945,7 @@ protected:
                     }, Qt::QueuedConnection);
                 });
             }
+            if (!g_iconsEnabled) continue;
             if (e.thumbRequested || !e.thumb.isNull()) continue;
             if (e.kind == Kind::Other) {
                 // QIcon/QPixmap are GUI-thread only: resolve here, cache by ext.
@@ -5911,6 +5976,7 @@ protected:
             ++g_thumbPending;
             m_pool.start([this, gen, packCopy, packWasReady, name, path, mtime, size, kind, searchMode, force] {
                 struct Guard { ~Guard() { --g_thumbPending; } } guard;
+                if (!g_iconsEnabled) return; // toggled off while queued
                 if (gen != m_generation) return; // scrolled away: drop, don't generate
                 QImage img;
                 if (searchMode) {
@@ -6168,7 +6234,8 @@ protected:
         for (int k = 0; k < n; ++k) {
             const Entry &e = m_entries[idx[k]];
             QRect r((k % colsN) * 62 + 1, (k / colsN) * 50 + 1, 60, 48);
-            if (!e.thumb.isNull()) {
+            if (!g_iconsEnabled) drawFormatIcon(p, r, e);
+            else if (!e.thumb.isNull()) {
                 QSize sz = e.thumb.size().scaled(r.size(), Qt::KeepAspectRatio);
                 QRect tr(QPoint(r.center().x()-sz.width()/2, r.center().y()-sz.height()/2), sz);
                 p.drawPixmap(tr, e.thumb);
@@ -8264,6 +8331,7 @@ public:
         QSettings settings("photon", "photon");
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
+        g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
@@ -8803,7 +8871,8 @@ public:
             else if (total == -2) v->setBrainText("🧠 off");
             else if (total < 0) v->setBrainText("🧠 no models");
             else if (total == 0) v->setBrainText("🧠");
-            else v->setBrainText(QString("🧠 %1/%2").arg(done).arg(total));
+            else v->setBrainText(QString("🧠 %1/%2/%3")
+                                     .arg(v->faceCheckedCount()).arg(done).arg(total));
             if (v != view()) return;
             if (total == -3) m_embLabel->setText("🧠 folder not opted in (right-click tab)");
             else if (total == -2) m_embLabel->setText("🧠 indexing off");
@@ -8834,7 +8903,8 @@ public:
                     avg = ms >= 1000 ? QString(" · %1s/file").arg(ms / 1000, 0, 'f', 1)
                                      : QString(" · %1ms/file").arg(int(ms));
                 }
-                m_embLabel->setText(QString("🧠 %1/%2%3").arg(done).arg(total).arg(avg));
+                m_embLabel->setText(QString("🧠 %1/%2/%3%4")
+                                        .arg(v->faceCheckedCount()).arg(done).arg(total).arg(avg));
             }
         });
         connect(v, &FileView::colorFilterRequested, this, [this, v] {
@@ -9033,6 +9103,32 @@ protected:
         return QMainWindow::eventFilter(obj, ev);
     }
 private:
+    void setIconsEnabled(bool on) {
+        g_iconsEnabled = on;
+        QSettings("photon", "photon").setValue("iconsEnabled", on);
+        if (m_iconsBtn) {
+            QSignalBlocker b(m_iconsBtn);
+            m_iconsBtn->setChecked(on);
+            m_iconsBtn->setText(on ? "🖼 Icons" : "🖼 Icons off");
+        }
+        if (m_iconsAct) {
+            QSignalBlocker b(m_iconsAct);
+            m_iconsAct->setChecked(on);
+        }
+        forEachView([on](FileView *fv) { fv->setIconsEnabled(on); });
+    }
+    void setHwDecode(bool on) {
+        // mpv reads this on each new file (playFile); default off (R9 VAAPI).
+        QSettings("photon", "photon").setValue("hwdec", on);
+        if (m_hwBtn) {
+            QSignalBlocker b(m_hwBtn);
+            m_hwBtn->setChecked(on);
+        }
+        if (m_hwAct) {
+            QSignalBlocker b(m_hwAct);
+            m_hwAct->setChecked(on);
+        }
+    }
     void buildMenus() {
         QMenu *file = menuBar()->addMenu("&File");
         QMenu *edit = menuBar()->addMenu("&Edit");
@@ -9531,13 +9627,17 @@ private:
             QSettings("photon", "photon").setValue("blurAdult", on);
             forEachView([](FileView *fv) { fv->update(); });
         });
-        QAction *hwAct = viewMenu->addAction("Hardware Video Decode");
-        hwAct->setCheckable(true);
-        hwAct->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
-        hwAct->setToolTip("VAAPI decode. Off by default: R9 driver rejects "
-                          "command streams on some videos and aborts.");
-        connect(hwAct, &QAction::toggled, this, [](bool on) {
-            QSettings("photon", "photon").setValue("hwdec", on);
+        m_iconsAct = viewMenu->addAction("Icons", QKeySequence("F3"));
+        m_iconsAct->setCheckable(true);
+        m_iconsAct->setChecked(g_iconsEnabled);
+        connect(m_iconsAct, &QAction::toggled, this, [this](bool on) {
+            setIconsEnabled(on);
+        });
+        m_hwAct = viewMenu->addAction("Hardware Video Decode");
+        m_hwAct->setCheckable(true);
+        m_hwAct->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
+        connect(m_hwAct, &QAction::toggled, this, [this](bool on) {
+            setHwDecode(on);
         });
         viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
@@ -9614,11 +9714,29 @@ private:
                 if (on) fv->queueEmbeddings(); else fv->stopIndexing();
             });
         });
+        m_iconsBtn = new QPushButton(g_iconsEnabled ? "🖼 Icons" : "🖼 Icons off", this);
+        m_iconsBtn->setCheckable(true);
+        m_iconsBtn->setChecked(g_iconsEnabled);
+        m_iconsBtn->setFlat(true);
+        m_iconsBtn->setFocusPolicy(Qt::NoFocus);
+        connect(m_iconsBtn, &QPushButton::toggled, this, [this](bool on) {
+            setIconsEnabled(on);
+        });
+        m_hwBtn = new QPushButton("HW decode", this);
+        m_hwBtn->setCheckable(true);
+        m_hwBtn->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
+        m_hwBtn->setFlat(true);
+        m_hwBtn->setFocusPolicy(Qt::NoFocus);
+        connect(m_hwBtn, &QPushButton::toggled, this, [this](bool on) {
+            setHwDecode(on);
+        });
         auto *corner = new QWidget(this);
         auto *cornerLay = new QHBoxLayout(corner);
         cornerLay->setContentsMargins(0, 0, 0, 0);
         cornerLay->setSpacing(2);
         cornerLay->addWidget(indexBtn);
+        cornerLay->addWidget(m_iconsBtn);
+        cornerLay->addWidget(m_hwBtn);
         cornerLay->addWidget(soundBtn);
         menuBar()->setCornerWidget(corner, Qt::TopRightCorner);
         QMenu *help = menuBar()->addMenu("&Help");
@@ -9647,6 +9765,8 @@ private:
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
+    QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr;
+    QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
     FileView *m_colorTarget = nullptr;
     QLabel *m_memLabel = nullptr;
     QPushButton *m_simChip = nullptr;
