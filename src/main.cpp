@@ -1995,15 +1995,17 @@ public:
         QStringList lines;
         lines << fi.fileName();
         if (!fi.isDir()) lines << humanSize(fi.size());
-        if (m_vw > 0 && m_vh > 0) lines << QString("%1×%2").arg(m_vw).arg(m_vh);
-        else if (!m_basePixmap.isNull())
+        Kind k = kindOf(fi.fileName(), fi.isDir());
+        bool visual = k == Kind::Image || k == Kind::Video;
+        if (visual && m_vw > 0 && m_vh > 0) lines << QString("%1×%2").arg(m_vw).arg(m_vh);
+        else if (visual && !m_basePixmap.isNull())
             lines << QString("%1×%2").arg(m_basePixmap.width()).arg(m_basePixmap.height());
         if (m_isVideo && m_mpv && m_mpv->duration() > 0) {
             int t = int(m_mpv->duration());
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
         }
-        {
+        if (visual) {
             QStringList labels = m_clipEmb.isEmpty()
                 ? QStringList() : zeroShotLabels(m_clipEmb);
             lines << "🏷 " + (labels.isEmpty() ? QString("(none)") : labels.join(", "));
@@ -2173,6 +2175,7 @@ public:
                                                &m_previewGen, gen)
                  : mode == 2 ? makePdfThumb(p, cap.width())
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
+                 : mode == 4 ? QImage(360, 240, QImage::Format_RGB32)
                              : makeTextThumb(p, QSize(cap.width(), cap.height()));
         }));
     }
@@ -6007,6 +6010,7 @@ protected:
         else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
         else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
         else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
+        else m_preview->showGenerated(e.path, QCursor::pos(), 4);
     }
     void closePreviewNow() {
         m_folderPreviewDir.clear(); m_folderFiles.clear();
@@ -6041,9 +6045,9 @@ protected:
         update();
         m_hoverTimer.stop();
         if (wasPreviewing) {
-            if (i >= 0 && m_entries[i].kind != Kind::Other) showHover();
+            if (i >= 0 && m_entries[i].true) showHover();
             else m_preview->closePreview();
-        } else if (i >= 0 && m_entries[i].kind != Kind::Other) {
+        } else if (i >= 0 && m_entries[i].true) {
             m_hoverTimer.start();
         }
     }
@@ -6065,7 +6069,7 @@ protected:
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
             i = (i + delta + int(m_entries.size())) % int(m_entries.size());
-            if (m_entries[i].kind != Kind::Other) {
+            if (m_entries[i].true) {
                 m_hover = i;
                 ensureVisible(i);
                 update();
@@ -6141,7 +6145,7 @@ protected:
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
                 if (!sameItem) m_preview->closePreview();
             }
-            if (i >= 0 && m_entries[i].kind != Kind::Other
+            if (i >= 0 && m_entries[i].true
                 && !m_preview->isVisible()) {
                 // Sweeping across items while previewing swaps instantly;
                 // first hover still needs the dwell so it doesn't flash.
@@ -7273,7 +7277,7 @@ public:
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
         int i = indexAt(pos);
-        if (i >= 0 && m_entries[i].kind != Kind::Other) {
+        if (i >= 0 && m_entries[i].true) {
             m_hover = i;
             update();
             showHover();
