@@ -3122,14 +3122,18 @@ static bool verifyTree(const QString &a, const QString &b) {
         if (!verifyTree(QDir(a).filePath(n), QDir(b).filePath(n))) return false;
     return true;
 }
-static qint64 treeSize(const QString &p, const std::atomic<bool> *cancel = nullptr) {
+static qint64 treeSize(const QString &p, const std::atomic<bool> *cancel = nullptr,
+                       qint64 *filesOut = nullptr) {
     if (cancel && cancel->load()) return 0;
     QFileInfo fi(p);
-    if (fi.isSymLink() || !fi.isDir()) return fi.size();
+    if (fi.isSymLink() || !fi.isDir()) {
+        if (filesOut) ++*filesOut;
+        return fi.size();
+    }
     qint64 total = 0;
     for (const QFileInfo &c : QDir(p).entryInfoList(
              QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System))
-        total += treeSize(c.filePath(), cancel);
+        total += treeSize(c.filePath(), cancel, filesOut);
     return total;
 }
 // Returns {done, skipped}; fills undo record for completed ops.
@@ -3212,7 +3216,8 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
                                      const QHash<QString, int> *decisions = nullptr,
                                      QStringList *newConflicts = nullptr,
                                      TransferProgress *prog = nullptr,
-                                     const QHash<QString, qint64> *knownSizes = nullptr) {
+                                     const QHash<QString, qint64> *knownSizes = nullptr,
+                                     const QHash<QString, qint64> *knownFiles = nullptr) {
     int done = 0, skipped = 0;
     QString dest = QDir::cleanPath(destDir);
     if (!QFileInfo(dest).isDir()) return {0, int(paths.size())};
@@ -3249,13 +3254,10 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
                 prog->setCurrent(src);
                 prog->doneBytes += knownSizes ? knownSizes->value(src, 0)
                                                : (sfi.isDir() ? 0 : sfi.size());
-                // Renamed tree: count its files as done in one go.
-                if (sfi.isDir() && !sfi.isSymLink()) {
-                    QDirIterator it(src, QDir::Files | QDir::Hidden |
-                                             QDir::NoDotAndDotDot,
-                                    QDirIterator::Subdirectories);
-                    while (it.hasNext()) { it.next(); ++prog->doneFiles; }
-                } else ++prog->doneFiles;
+                // Renamed tree: files counted in the caller's sizing
+                // walk. (Walking src here counted nothing: it was
+                // just renamed away.)
+                prog->doneFiles += knownFiles ? knownFiles->value(src, 1) : 1;
             }
         } else if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
             if (!trashed.isEmpty()) movePathNoOverwrite(trashed, dst);
@@ -4322,8 +4324,10 @@ public:
                m_facePool.activeThreadCount() > 0 ||
                m_textPool.activeThreadCount() > 0;
     }
+    bool m_transferActive = false; // non-modal panel: tab may close mid-transfer
     bool poolsIdle() {
-        return m_embPool.activeThreadCount() == 0 &&
+        return !m_transferActive &&
+               m_embPool.activeThreadCount() == 0 &&
                m_textPool.activeThreadCount() == 0 &&
                m_pool.activeThreadCount() == 0 &&
                m_queryPool.activeThreadCount() == 0 &&
@@ -7419,24 +7423,21 @@ protected:
         watcher.setFuture(QtConcurrent::run(
             [paths, dest, move, &undo, decisions, &newConflicts, &prog] {
                 qint64 total = 0, files = 0;
-                QHash<QString, qint64> knownSizes;
+                QHash<QString, qint64> knownSizes, knownFiles;
                 for (const QString &p : paths) {
                     if (prog.cancelled) break;
-                    const qint64 sz = treeSize(p, &prog.cancelled);
+                    qint64 f = 0;
+                    const qint64 sz = treeSize(p, &prog.cancelled, &f);
                     knownSizes.insert(QDir::cleanPath(p), sz);
+                    knownFiles.insert(QDir::cleanPath(p), f);
                     total += sz;
-                    QFileInfo pfi(p);
-                    if (pfi.isDir() && !pfi.isSymLink()) {
-                        QDirIterator it(p, QDir::Files | QDir::Hidden |
-                                               QDir::NoDotAndDotDot,
-                                        QDirIterator::Subdirectories);
-                        while (it.hasNext()) { it.next(); ++files; }
-                    } else ++files;
+                    files += f;
                 }
                 prog.totalBytes = total;
                 prog.totalFiles = files;
                 return transferPaths(paths, dest, !move, &undo, false, &decisions,
-                                     &newConflicts, &prog, &knownSizes);
+                                     &newConflicts, &prog, &knownSizes,
+                                     &knownFiles);
             }));
         panel->show();
         panel->raise();
@@ -7455,8 +7456,12 @@ protected:
             emit status("Transfer already running");
             return false;
         }
-        struct Guard { bool &f; ~Guard() { f = false; } } guard{transferActive};
+        struct Guard {
+            bool &f; bool &mine;
+            ~Guard() { f = false; mine = false; }
+        } guard{transferActive, m_transferActive};
         transferActive = true;
+        m_transferActive = true; // closeViewAsync waits on poolsIdle()
         QString dest = destDir.isEmpty() ? m_dir : destDir;
         // Pre-scan: find every conflict BEFORE anything moves.
         QStringList conflicts;
@@ -7515,21 +7520,44 @@ protected:
                 if (QFileInfo(p).absolutePath() == m_dir) affectsThis = true;
         if (affectsThis || m_searchMode) {
             refresh();
-        } else {
+        } else if (r.first > 0) {
+            // Counts are recursive: a moved folder changes an ancestor
+            // by its whole file count, not 1. Mark affected folder
+            // cells unknown; the count pool recounts just those,
+            // icons untouched.
+            QHash<QString, qint64> changed;
+            // String-prefix ancestor test (all absolute): canonicalising
+            // per cell would stat the whole listing on the UI thread.
+            auto inside = [](const QString &child, const QString &parent) {
+                return child == parent || child.startsWith(parent + "/");
+            };
+            const QString cleanDest = QDir::cleanPath(dest);
+            QStringList srcParents;
+            if (move)
+                for (const QString &p : paths)
+                    srcParents << QDir::cleanPath(QFileInfo(p).absolutePath());
             for (int i = 0; i < m_entries.size(); ++i) {
                 Entry &e = m_entries[i];
                 if (!e.isDir || e.dirCount < 0) continue;
-                if (e.path == dest) e.dirCount += r.first;
-                else if (move) {
-                    for (const QString &p : paths)
-                        if (QFileInfo(p).absolutePath() == e.path)
-                            e.dirCount = qMax<qint64>(0, e.dirCount - 1);
-                } else continue;
+                const QString ep = QDir::cleanPath(e.path);
+                bool hit = inside(cleanDest, ep);
+                if (!hit)
+                    for (const QString &sp : srcParents)
+                        if (inside(sp, ep)) hit = true;
+                if (!hit) continue;
+                e.dirCount = -1;
+                e.countRequested = false;
+                changed.insert(e.path, -1);
                 update(cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect()));
             }
-            for (auto &b : m_baseEntries)
-                for (const auto &e : m_entries)
-                    if (b.path == e.path) b.dirCount = e.dirCount;
+            if (!changed.isEmpty()) {
+                for (auto &b : m_baseEntries)
+                    if (changed.contains(b.path)) {
+                        b.dirCount = -1;
+                        b.countRequested = false;
+                    }
+                requestVisibleThumbs(); // kicks count pool for unknown cells
+            }
         }
         if (cancelled)
             emit status("Transfer cancelled — completed files kept, Ctrl+Z undoes");
