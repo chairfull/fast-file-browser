@@ -5253,6 +5253,11 @@ protected:
                 p.drawRoundedRect(r, 4, 4);
             }
             QColor fg = (m_selection.contains(i)) ? palette().highlightedText().color() : palette().text().color();
+            if (m_related.contains(i)) {
+                p.setPen(QPen(QColor(255, 170, 0), 3));
+                p.setBrush(Qt::NoBrush);
+                p.drawRoundedRect(r.adjusted(1,1,-1,-1), 8, 8);
+            }
             if (m_grid) {
                 QRect box = r;
                 if (!e.thumb.isNull() && e.isDir) {
@@ -5761,6 +5766,9 @@ protected:
         m_preview->closePreview();
     }
     void refreshHoverAtCursor() {
+        if (!window()->geometry().contains(QCursor::pos())) {
+            closePreviewNow(); return;
+        }
         if (g_colorPopupOpen) { closePreviewNow(); return; }
         if (QApplication::keyboardModifiers() &
             (Qt::ShiftModifier | Qt::ControlModifier)) {
@@ -5975,7 +5983,40 @@ protected:
         }
     }
 
+    QSet<int> m_related;
+    void computeRelated() {
+        m_related.clear();
+        int src = m_hover >= 0 ? m_hover : m_selected;
+        if (src < 0 || src >= m_entries.size()) { update(); return; }
+        const Entry &a = m_entries[src];
+        auto stem = [](QString n) {
+            n = QFileInfo(n).completeBaseName().toLower();
+            while (!n.isEmpty() && (n.back().isDigit() || n.back()=='_' || n.back()=='-' || n.back()==' '))
+                n.chop(1);
+            return n;
+        };
+        QString sa = stem(a.name);
+        for (int i = 0; i < m_entries.size(); ++i) {
+            const Entry &b = m_entries[i];
+            qint64 dt = qAbs(b.mtime - a.mtime);
+            bool nameRel = !sa.isEmpty() && stem(b.name) == sa;
+            if ((nameRel && dt <= 600) || dt <= 120) m_related.insert(i);
+        }
+        emit status(QString("Related: %1 file(s) (name stem + modified within 2m, stem within 10m)")
+                    .arg(m_related.size()));
+        update();
+    }
+    void keyReleaseEvent(QKeyEvent *ev) override {
+        if (ev->key() == Qt::Key_R && !ev->isAutoRepeat()) {
+            m_related.clear(); update();
+        }
+        QWidget::keyReleaseEvent(ev);
+    }
     void keyPressEvent(QKeyEvent *ev) override {
+        if (ev->key() == Qt::Key_R && !ev->isAutoRepeat() &&
+            !(ev->modifiers() & (Qt::ControlModifier | Qt::AltModifier))) {
+            computeRelated(); return;
+        }
         if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
             m_hoverTimer.stop();
             m_preview->closePreview();
@@ -7023,8 +7064,19 @@ public:
                                  QDir::homePath() + "/.local/share"})
             if (QFileInfo(d).isDir()) m_watcher->addPath(d);
         connect(m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] { refresh(); });
+        // SiriKali mounts appear anywhere: poll mountinfo hash.
+        auto *mountTimer = new QTimer(this);
+        connect(mountTimer, &QTimer::timeout, this, [this] {
+            QFile f("/proc/self/mountinfo");
+            if (!f.open(QIODevice::ReadOnly)) return;
+            QByteArray h = QCryptographicHash::hash(f.readAll(),
+                                QCryptographicHash::Md5);
+            if (h != m_mountHash) { m_mountHash = h; refresh(); }
+        });
+        mountTimer->start(3000);
         QTimer::singleShot(0, this, [this] { refresh(); }); // after first paint
     }
+    QByteArray m_mountHash;
     struct PlaceRow {
         bool header = false;
         QString text, path, icon;
@@ -7877,6 +7929,16 @@ public:
         connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
         statusBar()->addPermanentWidget(m_simChip, 0);
         statusBar()->addPermanentWidget(m_colorBtn, 0);
+        auto *splitBtn = new QPushButton("◫ Split", this);
+        splitBtn->setToolTip("Split view (Ctrl+\\)");
+        connect(splitBtn, &QPushButton::clicked, this, [this] { toggleSplit(); });
+        statusBar()->addPermanentWidget(splitBtn, 0);
+        m_memLabel = new QLabel(this);
+        statusBar()->addPermanentWidget(m_memLabel, 0);
+        auto *memTimer = new QTimer(this);
+        connect(memTimer, &QTimer::timeout, this, [this] { refreshMemory(); });
+        memTimer->start(3000);
+        QTimer::singleShot(0, this, [this] { refreshMemory(); });
         m_embLabel = new QLabel(this);
         m_embLabel->setToolTip("Embedding indexing progress");
         m_embLabel->installEventFilter(this);
@@ -8089,6 +8151,30 @@ public:
         if (from == m_tabs2 && from->count() == 0) from->hide();
         m_paneSplit->setSizes({width() / 2, width() / 2});
         syncChrome();
+    }
+    void refreshMemory() {
+        qint64 rss = 0;
+        QFile f("/proc/self/status");
+        if (f.open(QIODevice::ReadOnly))
+            for (const QByteArray &line : f.readAll().split('\n'))
+                if (line.startsWith("VmRSS:"))
+                    rss = line.split(' ').value(1).toLongLong() * 1024;
+        if (m_memLabel)
+            m_memLabel->setText(QString("RAM %1").arg(humanSize(rss)));
+        // Per-tab tooltip: entries + thumbs estimate, Chrome-style.
+        for (QTabWidget *tw : {m_tabs, m_tabs2})
+            for (int i = 0; i < tw->count(); ++i) {
+                auto *v = qobject_cast<FileView *>(tw->widget(i));
+                if (!v) continue;
+                qint64 bytes = 0;
+                for (const Entry &e : v->entriesSnapshot()) {
+                    bytes += 512 + e.dinoEmb.size()*4 + e.clipEmb.size()*4;
+                    if (!e.thumb.isNull())
+                        bytes += qint64(e.thumb.width()) * e.thumb.height() * 4;
+                }
+                tw->tabBar()->setTabToolTip(i, QString("%1\nTab data ~%2 · Photon total %3")
+                    .arg(v->dir()).arg(humanSize(bytes)).arg(humanSize(rss)));
+            }
     }
     void toggleSplit() {
         if (m_tabs2->isHidden()) {
@@ -9008,6 +9094,7 @@ private:
     TerminalPanel *m_terminal;
     PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
+    QLabel *m_memLabel = nullptr;
     QPushButton *m_simChip = nullptr;
     QLabel *m_embLabel = nullptr;
     ColorPopup *m_colorPopup = nullptr;
