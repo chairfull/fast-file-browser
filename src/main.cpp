@@ -5426,6 +5426,11 @@ protected:
                 p.drawRoundedRect(r, 4, 4);
             }
             QColor fg = (m_selection.contains(i)) ? palette().highlightedText().color() : palette().text().color();
+            if (i == m_lastDeselected && !m_selection.contains(i)) {
+                p.setPen(QPen(QColor(80, 140, 255), 3));
+                p.setBrush(Qt::NoBrush);
+                p.drawRoundedRect(r.adjusted(1,1,-1,-1), 8, 8);
+            }
             if (m_related.contains(i)) {
                 p.setPen(QPen(QColor(255, 170, 0), 3));
                 p.setBrush(QColor(255, 140, 0, 70));
@@ -6070,7 +6075,7 @@ protected:
         int n = qMin(int(idx.size()), 9);
         int colsN = n <= 1 ? 1 : n <= 4 ? 2 : 3;
         int rows = (n + colsN - 1) / colsN;
-        QPixmap pm(colsN * 62, rows * 50 + (idx.size() > 9 ? 16 : 0));
+        QPixmap pm(colsN * 62, rows * 50 + 16);
         pm.fill(Qt::transparent);
         QPainter p(&pm);
         for (int k = 0; k < n; ++k) {
@@ -6085,11 +6090,11 @@ protected:
             p.setPen(QColor(255, 255, 255, 200)); p.setBrush(Qt::NoBrush);
             p.drawRect(r);
         }
-        if (idx.size() > 9) {
-            p.setPen(Qt::white);
-            p.drawText(QRect(0, rows * 50, pm.width(), 16), Qt::AlignCenter,
-                       QString("+ %1 more").arg(idx.size() - 9));
-        }
+        p.setPen(Qt::white);
+        p.fillRect(QRect(0, rows * 50, pm.width(), 16), QColor(0,0,0,160));
+        p.drawText(QRect(0, rows * 50, pm.width(), 16), Qt::AlignCenter,
+                   idx.size() > 9 ? QString("%1 files (+%2 more)").arg(idx.size()).arg(idx.size()-9)
+                                  : QString("%1 file%2").arg(idx.size()).arg(idx.size()==1?"":"s"));
         return pm;
     }
     // ---- input
@@ -6180,7 +6185,7 @@ protected:
                                 for (int k = qMin(from, i); k <= qMax(from, i); ++k) m_selection.insert(k);
                 m_selected = i;
             } else if (ev->modifiers() & Qt::ControlModifier) {
-                if (m_selection.contains(i)) m_selection.remove(i);
+                if (m_selection.contains(i)) { m_selection.remove(i); m_lastDeselected = i; }
                 else m_selection.insert(i);
                 m_selected = i; m_anchor = i;
             } else if (!m_selection.contains(i)) {
@@ -7302,6 +7307,7 @@ private:
     QWidget *m_filterBar = nullptr;
     QLabel *m_brainLabel = nullptr;
     QPushButton *m_paneColorBtn = nullptr;
+    int m_lastDeselected = -1;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
     int m_savedScroll = -1; // scroll before filter/search, restored on clear
     bool m_filterWasActive = false;
