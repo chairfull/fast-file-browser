@@ -1165,18 +1165,33 @@ static QImage makeImageThumb(const QString &path) {
 static QByteArray runCapture(const QString &prog, const QStringList &args, int timeoutMs,
                              int maxBytes = 16 * 1024 * 1024);
 static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
-    // First page via pdftoppm (poppler-utils, usually present with KDE).
-    int dpi = qMax(10, width * 72 / 612);
     QTemporaryDir tmp;
     if (!tmp.isValid()) return {};
     QString prefix = tmp.path() + "/page";
-    QProcess proc;
-    proc.start("pdftoppm", {"-png", "-f", QString::number(page), "-l",
-                            QString::number(page), "-r", QString::number(dpi),
-                            "-singlefile", path, prefix});
-    HelperGuard guard(proc);
-    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
-    return QImage(prefix + ".png");
+    QString out = prefix + ".png";
+    auto run = [&](const QString &prog, const QStringList &args) {
+        QProcess proc;
+        proc.start(prog, args);
+        HelperGuard guard(proc);
+        if (!proc.waitForFinished(10000)) { proc.kill(); proc.waitForFinished(1000); return false; }
+        return proc.exitStatus() == QProcess::NormalExit && QFile::exists(out);
+    };
+    // -scale-to-x bounds output whatever the page size (dpi assumed a
+    // 612pt page: large-format PDFs rendered huge, timed out, or blew
+    // Qt's image allocation limit and came back null).
+    QStringList poppler = {"-png", "-f", QString::number(page), "-l",
+        QString::number(page), "-scale-to-x", QString::number(width),
+        "-scale-to-y", "-1", "-singlefile", path, prefix};
+    if (run("pdftoppm", poppler) || run("pdftocairo", poppler))
+        return QImage(out);
+    int dpi = qMax(10, width * 72 / 612);
+    if (run("gs", {"-sDEVICE=png16m", "-dBATCH", "-dNOPAUSE", "-dSAFER",
+                   QString("-r%1").arg(dpi),
+                   QString("-dFirstPage=%1").arg(page),
+                   QString("-dLastPage=%1").arg(page),
+                   "-sOutputFile=" + out, path}))
+        return QImage(out);
+    return {};
 }
 static QStringList archiveListing(const QString &path) {
     // Only the tool that can actually read this extension: trying all three
@@ -1890,17 +1905,12 @@ public:
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setAttribute(Qt::WA_ShowWithoutActivating); // never steal focus/activate
         setFocusPolicy(Qt::NoFocus);
-        auto *lay = new QVBoxLayout(this);
-        lay->setContentsMargins(0, 0, 0, 0);
-        lay->setSpacing(0);
         m_image = new AlphaLabel(this);
         m_image->setAutoFillBackground(false);
         setAutoFillBackground(false);
         m_image->setAlignment(Qt::AlignCenter);
         m_image->setAttribute(Qt::WA_NoSystemBackground, true);
         m_bar = new ProgressBar(this);
-        lay->addWidget(m_image);
-        lay->addWidget(m_bar);
         connect(m_bar, &ProgressBar::seekTo, this,
                 [this](double f) { if (m_mpv) m_mpv->seekFraction(f); });
         m_info = new QLabel(this);
@@ -1926,7 +1936,6 @@ public:
         if (m_mpv) return m_mpv;
         m_mpv = new MpvWidget(this);
         m_mpv->setAttribute(Qt::WA_TransparentForMouseEvents);
-        static_cast<QVBoxLayout *>(layout())->insertWidget(1, m_mpv);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
             m_bar->frac = dur > 0 ? pos / dur : 0;
             auto fmt = [](double sec) {
@@ -1940,8 +1949,11 @@ public:
         });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             m_vw = w; m_vh = h;
-            if (w > 0 && h > 0 && m_isVideo)
+            if (w > 0 && h > 0 && m_isVideo) {
+                beginSwap();
                 resizeToFit(m_rot % 2 ? h : w, m_rot % 2 ? w : h);
+                endSwap();
+            }
         });
         return m_mpv;
     }
@@ -1969,7 +1981,9 @@ public:
     }
     void setIndex(int i, int total) {
         if (total <= 0) { m_indexLabel->hide(); return; }
-        m_indexLabel->setText(QString("%1/%2").arg(i).arg(total));
+        QString t = QString("%1/%2").arg(i).arg(total);
+        if (m_indexLabel->text() == t && m_indexLabel->isVisible()) return;
+        m_indexLabel->setText(t);
         m_indexLabel->adjustSize();
         m_indexLabel->move(6, 6);
         m_indexLabel->show(); m_indexLabel->raise();
@@ -2017,7 +2031,15 @@ public:
     }
     void updateInfo() {
         if (!m_info) return;
-        if (!g_previewInfo || m_path.isEmpty()) { m_info->hide(); return; }
+        if (!g_previewInfo || m_path.isEmpty()) { m_info->hide(); m_infoKey.clear(); return; }
+        QString key = m_path + "|" + QString::number(width()) + "x" +
+            QString::number(height()) + "|" + QString::number(m_vw) + "x" +
+            QString::number(m_vh) + "|" + QString::number(m_basePixmap.width()) +
+            "|" + QString::number(m_clipEmb.size()) + "|" +
+            QString::number(m_faceEmbs.size()) + "|" +
+            QString::number(m_mpv ? int(m_mpv->duration()) : 0);
+        if (key == m_infoKey && m_info->isVisible()) { positionInfo(); return; }
+        m_infoKey = key;
         QFileInfo fi(m_path);
         QStringList lines;
         lines << fi.fileName();
@@ -2060,11 +2082,19 @@ public:
         m_info->raise();
     }
     void resizeEvent(QResizeEvent *) override {
+        // Synchronous child geometry: layout activation would lag a frame.
+        int barH = (m_bar && m_bar->isVisible()) ? 18 : 0;
+        if (m_image) m_image->setGeometry(0, 0, width(), height() - barH);
+        if (m_mpv) m_mpv->setGeometry(0, 0, width(), height() - barH);
+        if (m_bar) m_bar->setGeometry(0, height() - barH, width(), barH);
         if (m_indexLabel && m_indexLabel->isVisible()) {
             m_indexLabel->move(6, 6); m_indexLabel->raise();
         }
         positionInfo();
     }
+    // One-frame swap: all mutations with updates off, single repaint.
+    void beginSwap() { setUpdatesEnabled(false); }
+    void endSwap() { setUpdatesEnabled(true); repaint(); }
     void positionInfo() {
         if (!m_info) return;
         QSize s = m_info->sizeHint();
@@ -2149,29 +2179,27 @@ public:
         if (target.isEmpty() && !placeholder.isNull())
             target = fitSize(placeholder.size(), cap);
         if (!target.isEmpty()) setFixedSize(target); // never inherit prev size
-        if (!placeholder.isNull() && !target.isEmpty())
-            m_image->setPixmap(placeholder.scaled(target,
-                Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-        placeAt(cursor);
-        show(); raise();
-        setUpdatesEnabled(true);
-        // Decode full image scaled to fit, off the UI thread, on a
-        // dedicated 2-thread preview pool; stale hovers drop out before
-        // decoding instead of queueing full decodes on the global pool.
-        const quint64 gen = ++m_previewGen;
-        QString p = path;
-        if (m_hoverCache.contains(p)) {
-            m_basePixmap = m_hoverCache[p];
+        bool cached = m_hoverCache.contains(path);
+        if (cached) {
+            m_basePixmap = m_hoverCache[path];
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
                 Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
                 qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
-            placeAt(m_anchorCursor);
-            updateInfo();
-            return;
-        }
+        } else if (!placeholder.isNull() && !target.isEmpty())
+            m_image->setPixmap(placeholder.scaled(target,
+                Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        placeAt(cursor);
+        show(); raise();
+        endSwap();
+        if (cached) return;
+        // Decode full image scaled to fit, off the UI thread, on a
+        // dedicated 2-thread preview pool; stale hovers drop out before
+        // decoding instead of queueing full decodes on the global pool.
+        const quint64 gen = ++m_previewGen;
+        QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, target] {
             QImage img = watcher->result();
@@ -2183,10 +2211,12 @@ public:
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(img.size(), cap) : target,
                 Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            beginSwap();
             m_image->setPixmap(pm);
             if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
                 qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
             placeAt(m_anchorCursor); // mouse may have followed since show
+            endSwap();
         });
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap] {
             if (m_previewGen.load() != gen) return QImage();
@@ -2207,19 +2237,39 @@ public:
             return decodeImage(path, qMax(cap.width(), cap.height()));
         }));
     }
-    void showGenerated(const QString &path, const QPoint &cursor, int mode) { // 0 text, 1 folder, 2 pdf
-        setUpdatesEnabled(false);
+    void showGenerated(const QString &path, const QPoint &cursor, int mode,
+                       const QPixmap &thumb = QPixmap()) {
+        beginSwap();
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
         if (!g_previewFill) cap.setWidth(qMin(760, cap.width()));
-        m_image->setPixmap(QPixmap());
-        m_image->setText(QString());
-        setFixedSize(cap.width() / 2, cap.height() / 2);
-        placeAt(cursor);
+        // Placeholder: entry thumb (PDF page/text/archive) scaled to the
+        // expected final box, so first frame already has content+size;
+        // no thumb + already visible: hold previous frame until ready.
+        // Either way no blank half-cap box snapping to final size.
+        QSize expect = mode == 4 ? QSize(360, 240)
+                     : mode == 2 ? QSize(qMin(cap.width(), 900),
+                                         qMin(cap.height(), qMin(cap.width(), 900) * 11 / 8))
+                     : QSize(cap.width() / 2, cap.height() / 2);
+        if (!thumb.isNull()) {
+            QSize t = fitSize(thumb.size(), expect);
+            // PDF thumb aspect is the page aspect: size box from it.
+            if (mode == 2) expect = t;
+            m_image->setPixmap(thumb.scaled(expect, Qt::IgnoreAspectRatio,
+                                            Qt::SmoothTransformation));
+            m_image->setText(QString());
+            setFixedSize(expect);
+            placeAt(cursor);
+        } else if (!isVisible() || m_image->pixmap().isNull()) {
+            m_image->setPixmap(QPixmap());
+            m_image->setText(QString());
+            setFixedSize(expect);
+            placeAt(cursor);
+        }
         show(); raise();
-        setUpdatesEnabled(true);
+        endSwap();
         const quint64 gen = ++m_previewGen;
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
@@ -2227,16 +2277,24 @@ public:
             QImage img = watcher->result();
             watcher->deleteLater();
             if (m_path != p || m_isVideo || !isVisible()) return;
-            if (img.isNull()) { // empty folder / unreadable: say so, don't keep old preview
-                m_image->setText(m_name + "\n(no preview)");
-                setFixedSize(320, 120);
-                placeAt(cursor);
+            beginSwap();
+            if (img.isNull()) {
+                // Render failed: keep placeholder + info as-is (was:
+                // shrink to 320x120, properties jump/clear).
+                if (m_image->pixmap().isNull()) {
+                    m_image->setText(m_name + "\n(no preview)");
+                    setFixedSize(320, 120);
+                    placeAt(m_anchorCursor);
+                }
+                endSwap();
                 return;
             }
             m_basePixmap = QPixmap::fromImage(img);
+            m_image->setText(QString());
             m_image->setPixmap(m_basePixmap);
             setFixedSize(img.size());
             placeAt(m_anchorCursor);
+            endSwap();
         });
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode] {
             if (m_previewGen.load() != gen) return QImage();
@@ -2262,20 +2320,23 @@ public:
         m_bar->show();
         placeAt(cursor);
         show(); raise();
-        setUpdatesEnabled(true);
+        endSwap();
         ensureMpv()->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
-    void showVideo(const QString &path, const QPoint &cursor) {
-        setUpdatesEnabled(false);
+    void showVideo(const QString &path, const QPoint &cursor,
+                   const QPixmap &thumb = QPixmap()) {
+        beginSwap();
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform();
         m_image->hide(); ensureMpv()->show(); m_bar->show();
         m_bar->label = m_name;
-        resizeToFit(854, 480);
+        // Poster aspect = video aspect: no 854x480 -> real-size snap.
+        if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
+        else resizeToFit(854, 480);
         placeAt(cursor);
         show(); raise();
-        setUpdatesEnabled(true);
+        endSwap();
         ensureMpv()->setMuted(!g_soundEnabled);
         m_mpv->playFile(path);
     }
@@ -2380,6 +2441,7 @@ private:
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
+    QString m_infoKey;
     QLabel *m_indexLabel = nullptr;
     QVector<float> m_clipEmb;
     QVector<QVector<float>> m_faceEmbs;
@@ -3957,6 +4019,7 @@ public:
         });
         m_preview = new HoverPreview(nullptr);
         connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
+        connect(m_preview, &HoverPreview::closed, this, [this] { saveFolderIdx(); });
     }
     bool poolsIdle() {
         return m_embPool.activeThreadCount() == 0 &&
@@ -4706,7 +4769,11 @@ public:
     }
     bool hoverPath(const QString &path) { // for --hover-shot diagnostics
         for (int i = 0; i < m_entries.size(); ++i)
-            if (m_entries[i].path == path) { m_hover = i; m_selected = i; showHover(); return true; }
+            if (m_entries[i].path == path) {
+                m_hover = i; m_selected = i;
+                QCursor::setPos(mapToGlobal(cellRect(i).center()));
+                showHover(); return true;
+            }
         return false;
     }
     void focusPaneFilter() {
@@ -6095,12 +6162,17 @@ protected:
     QString m_folderPreviewDir;
     void showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
         if (kind == Kind::Image) m_preview->showImage(path, thumb, QCursor::pos());
-        else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos());
-        else if (kind == Kind::Text) m_preview->showGenerated(path, QCursor::pos(), 0);
+        else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos(), thumb);
+        else if (kind == Kind::Text) m_preview->showGenerated(path, QCursor::pos(), 0, thumb);
         else if (kind == Kind::Audio) m_preview->showAudio(path, thumb, QCursor::pos());
-        else if (kind == Kind::Pdf) m_preview->showGenerated(path, QCursor::pos(), 2);
-        else if (kind == Kind::Archive) m_preview->showGenerated(path, QCursor::pos(), 3);
+        else if (kind == Kind::Pdf) m_preview->showGenerated(path, QCursor::pos(), 2, thumb);
+        else if (kind == Kind::Archive) m_preview->showGenerated(path, QCursor::pos(), 3, thumb);
         else m_preview->showImage(path, thumb, QCursor::pos());
+    }
+    void saveFolderIdx() {
+        if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty())
+            QSettings().setValue("folderPreviewIdx/" + folderKey(m_folderPreviewDir),
+                                 m_folderIdx);
     }
     void showFolderFile() {
         if (m_folderFiles.isEmpty()) {
@@ -6121,8 +6193,8 @@ protected:
                 fi.lastModified().toSecsSinceEpoch(), fi.size());
             if (!t.isNull()) ph = QPixmap::fromImage(t);
         }
-        showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
         m_preview->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
+        showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
         int n = m_folderFiles.size();
         for (int d : {-1, 1, 2}) {
             QString np = m_folderFiles[(m_folderIdx + d + n) % n];
@@ -6133,7 +6205,8 @@ protected:
     void showHover() {
         if (!g_iconsEnabled) { m_preview->closePreview(); return; }
         if (m_menuOpen) return;
-        if (!window()->isActiveWindow()) return;
+        if (!window()->isActiveWindow() &&
+            !qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT")) return;
         QPoint cp = QCursor::pos();
         if (!QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) return;
         if (m_filterBar && m_filterBar->geometry().contains(mapFromGlobal(cp))) return;
@@ -6151,8 +6224,11 @@ protected:
             m_preview->setClipEmb({});
             m_preview->setFaceEmbs({});
             if (!m_preview->isVisible() || m_folderPreviewDir != e.path) {
+                saveFolderIdx();
                 m_folderPreviewDir = e.path;
-                m_folderFiles.clear(); m_folderIdx = 0;
+                m_folderFiles.clear();
+                m_folderIdx = QSettings().value(
+                    "folderPreviewIdx/" + folderKey(e.path), 0).toInt();
                 // Bounded, name-only scan on the GUI thread: entryInfoList
                 // stats+sorts the whole folder (gocryptfs freeze). Cap
                 // scanned entries too, not just collected ones.
@@ -6173,17 +6249,19 @@ protected:
             }
             showFolderFile();
         }
-        else if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
-        else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos());
-        else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0);
-        else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
-        else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2);
-        else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3);
-        else m_preview->showGenerated(e.path, QCursor::pos(), 4);
-        if (e.kind != Kind::Dir)
+        else {
             m_preview->setIndex(m_hover + 1, int(m_entries.size()));
+            if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
+            else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos(), e.thumb);
+            else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0, e.thumb);
+            else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
+            else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2, e.thumb);
+            else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3, e.thumb);
+            else m_preview->showGenerated(e.path, QCursor::pos(), 4, e.thumb);
+        }
     }
     void closePreviewNow() {
+        saveFolderIdx();
         m_folderPreviewDir.clear(); m_folderFiles.clear();
         m_hoverTimer.stop();
         m_preview->closePreview();
@@ -6511,6 +6589,10 @@ protected:
             }
             if (ev->key() == Qt::Key_Right) { stepHover(1); return; }
             if (ev->key() == Qt::Key_Left) { stepHover(-1); return; }
+            if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty()) {
+                if (ev->key() == Qt::Key_Up) { stepHover(-10); return; }
+                if (ev->key() == Qt::Key_Down) { stepHover(10); return; }
+            }
             if (ev->key() == Qt::Key_P) { m_preview->toggleInfo(); return; }
             if (ev->key() == Qt::Key_Q || ev->key() == Qt::Key_W ||
                 ev->key() == Qt::Key_E || ev->key() == Qt::Key_I) {
@@ -8543,7 +8625,8 @@ public:
         auto *previewGuard = new QTimer(this);
         connect(previewGuard, &QTimer::timeout, this, [this] {
             QPoint cp = QCursor::pos();
-            bool bad = !isActiveWindow() ||
+            bool bad = qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT") ? false
+                : !isActiveWindow() ||
                 !QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp);
             if (!bad) {
                 QWidget *w = QApplication::widgetAt(cp);
@@ -10730,6 +10813,7 @@ int main(int argc, char **argv) {
     MainWindow win(startDir);
     win.show();
     if (args.contains("--hover-shot")) {
+        qputenv("PHOTON_HOVER_SHOT", "1");
         int i = args.indexOf("--hover-shot");
         QString file = QFileInfo(args.value(i + 1)).absoluteFilePath();
         QString out = args.value(i + 2);
