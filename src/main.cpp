@@ -4518,7 +4518,7 @@ public:
         ++m_indexGen;
         ++m_searchGen; ++m_filterGen; // stale query results never land
         m_indexSemanticReady = m_indexSemanticLoading = m_indexSemanticWant = false;
-        m_index.clear();
+        m_index.clear(); m_index.squeeze();
         m_indexRoot.clear();
         m_pendingQuery.clear();
         m_searchSemWant.clear();
@@ -9296,6 +9296,7 @@ static int runPackLockChild(int argc, char **argv, int i) {
 }
 
 int main(int argc, char **argv) {
+    mallopt(M_ARENA_MAX, 2); // many pools: cap glibc arena retention
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
             return runPackLockChild(argc, argv, i);
