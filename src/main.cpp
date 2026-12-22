@@ -624,7 +624,7 @@ private:
                     const auto &it = items[i];
                     const QString k = packOverlayKey(path, it.key);
                     pendingPackRecords().remove(k);
-                    if (committedPackRecords().size() >= 50000)
+                    if (committedPackRecords().size() >= 10000)
                         committedPackRecords().clear();
                     committedPackRecords().insert(
                         k, PackRecord{offsets[i] + it.header,
@@ -822,7 +822,7 @@ struct PreviewPack {
             packCacheRecords() += set->records;
             // Bound by total records (~100 B/record in RAM), LRU eviction;
             // never evict the folder just loaded.
-            const qint64 kMaxCachedRecords = 400000;
+            const qint64 kMaxCachedRecords = 120000;
             while (packCacheRecords() > kMaxCachedRecords &&
                    packCacheOrder().size() > 1) {
                 const QString victim = packCacheOrder().takeFirst();
