@@ -4617,6 +4617,8 @@ public:
     // Ctrl+I fuzzy filter + colour filter over the current listing
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
+        QSettings("photon", "photon").setValue(
+            "folderFilter/" + folderKey(m_dir), query.trimmed());
         if (query.trimmed().isEmpty()) { m_dupGroup.clear(); if (m_dupCancel) m_dupCancel->store(true); }
         m_filterQuery = query.trimmed();
         if (m_filterForceSem != m_filterQuery) m_filterForceSem.clear();
@@ -5551,7 +5553,7 @@ protected:
                     if (e.isDir)
                         meta = e.dirCount < 0 ? "…"
                              : e.dirCount >= 100000 ? "100k+ files"
-                             : QString("%1 file%2").arg(e.dirCount).arg(e.dirCount == 1 ? "" : "s");
+                             : QString("%1 file%2").arg(QLocale().toString(e.dirCount)).arg(e.dirCount == 1 ? "" : "s");
                     else meta = entrySizeText(e);
                 }
                 int metaW = meta.isEmpty() ? 0 : p.fontMetrics().horizontalAdvance(meta) + 8;
@@ -5612,7 +5614,7 @@ protected:
                 p.drawText(QRect(r.right() - 210, r.y(), 90, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            e.isDir
-                               ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(e.dirCount))
+                               ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(QLocale().toString(e.dirCount)))
                                : m_showSize ? entrySizeText(e) : "");
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
@@ -5991,7 +5993,11 @@ protected:
         for (int k = 0; k < n; ++k) {
             const Entry &e = m_entries[idx[k]];
             QRect r((k % colsN) * 62 + 1, (k / colsN) * 50 + 1, 60, 48);
-            if (!e.thumb.isNull()) p.drawPixmap(r, e.thumb);
+            if (!e.thumb.isNull()) {
+                QSize sz = e.thumb.size().scaled(r.size(), Qt::KeepAspectRatio);
+                QRect tr(QPoint(r.center().x()-sz.width()/2, r.center().y()-sz.height()/2), sz);
+                p.drawPixmap(tr, e.thumb);
+            }
             else { p.setBrush(QColor(120, 125, 135, 200)); p.drawRect(r); }
             p.setPen(QColor(255, 255, 255, 200)); p.setBrush(Qt::NoBrush);
             p.drawRect(r);
@@ -6088,8 +6094,7 @@ protected:
         if (i >= 0 && ev->button() == Qt::LeftButton) {
             if (ev->modifiers() & Qt::ShiftModifier) {
                 int from = m_anchor >= 0 ? m_anchor : i;
-                m_selection.clear();
-                for (int k = qMin(from, i); k <= qMax(from, i); ++k) m_selection.insert(k);
+                                for (int k = qMin(from, i); k <= qMax(from, i); ++k) m_selection.insert(k);
                 m_selected = i;
             } else if (ev->modifiers() & Qt::ControlModifier) {
                 if (m_selection.contains(i)) m_selection.remove(i);
@@ -6166,6 +6171,16 @@ protected:
             n = QFileInfo(n).completeBaseName().toLower();
             while (!n.isEmpty() && (n.back().isDigit() || n.back()=='_' || n.back()=='-' || n.back()==' '))
                 n.chop(1);
+            // Strip trailing hash/id segment: Gemini_Generated_Image_<hash>
+            int us = n.lastIndexOf('_');
+            if (us > 0) {
+                QString tail = n.mid(us + 1);
+                bool hashy = tail.size() >= 6;
+                for (QChar c : tail) if (!c.isLetterOrNumber()) hashy = false;
+                bool hasDigit = false;
+                for (QChar c : tail) if (c.isDigit()) hasDigit = true;
+                if (hashy && hasDigit) n = n.left(us);
+            }
             return n;
         };
         QString sa = stem(a.name);
@@ -8692,8 +8707,7 @@ private:
             tw->setStyleSheet(active
                 ? "QTabWidget::pane{border:2px solid palette(highlight);}"
                   "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
-                : "QTabWidget::pane{border:2px solid palette(mid);}"
-                  "QTabBar::tab:selected{background:palette(mid);color:palette(text);}");
+                : "");
             tw->setToolTip(active ? "Active pane — Places applies here" : "Click to make active");
         }
         if (!view()) return;
