@@ -2270,26 +2270,44 @@ public:
     void cacheInsert(const QString &path, const QPixmap &pm) {
         m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
         m_hoverCache[path] = pm;
-        while (m_hoverCache.size() > 24 && !m_cacheOrder.isEmpty())
+        // Byte cap, not count: 24 full-window pixmaps is ~200 MB at
+        // 1080p (the Dec 21 RAM cap was 6). 96 MB keeps current +-2
+        // neighbours plus a few back-steps at any window size.
+        auto bytes = [this] {
+            qint64 b = 0;
+            for (const QPixmap &q : m_hoverCache)
+                b += qint64(q.width()) * q.height() * 4;
+            return b;
+        };
+        while (m_hoverCache.size() > 5 && bytes() > 96LL * 1024 * 1024 &&
+               !m_cacheOrder.isEmpty())
             m_hoverCache.remove(m_cacheOrder.takeFirst());
     }
-    void prefetchImage(const QString &path) {
-        // Separate pool: prefetches must never queue ahead of the decode
-        // the user is waiting on. Dedup in-flight (every step re-asks
-        // for overlapping neighbours).
-        if (path.isEmpty() || m_hoverCache.contains(path) ||
-            m_prefetching.contains(path)) return;
-        m_prefetching.insert(path);
+    // One batch per hover/step: only the latest batch's neighbours are
+    // wanted. Queued tasks from older batches drop out before decoding
+    // (sweeping the grid otherwise queues a full-window decode for
+    // every cell crossed, on top of thumbs/indexing/video).
+    void prefetchImages(const QStringList &paths) {
+        const quint64 gen = ++m_prefetchGen;
         QSize cap = capSize();
-        auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, path] {
-            QImage img = watcher->result(); watcher->deleteLater();
-            m_prefetching.remove(path);
-            if (!img.isNull()) cacheInsert(path, QPixmap::fromImage(img));
-        });
-        watcher->setFuture(QtConcurrent::run(prefetchPool(), [path, cap] {
-            return decodeImage(path, qMax(cap.width(), cap.height()));
-        }));
+        for (const QString &path : paths) {
+            if (path.isEmpty() || m_hoverCache.contains(path) ||
+                m_prefetching.value(path, 0) == gen) continue;
+            m_prefetching[path] = gen;
+            auto *watcher = new QFutureWatcher<QImage>(this);
+            connect(watcher, &QFutureWatcher<QImage>::finished,
+                    this, [this, watcher, path, gen] {
+                QImage img = watcher->result(); watcher->deleteLater();
+                if (m_prefetching.value(path, 0) == gen)
+                    m_prefetching.remove(path);
+                if (!img.isNull()) cacheInsert(path, QPixmap::fromImage(img));
+            });
+            watcher->setFuture(QtConcurrent::run(prefetchPool(),
+                [this, gen, path, cap] {
+                    if (m_prefetchGen.load() != gen) return QImage();
+                    return decodeImage(path, qMax(cap.width(), cap.height()));
+                }));
+        }
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode,
                        const QPixmap &thumb = QPixmap()) {
@@ -2519,7 +2537,8 @@ private:
     QVector<QVector<float>> m_faceEmbs;
     QHash<QString, QPixmap> m_hoverCache;
     QStringList m_cacheOrder;
-    QSet<QString> m_prefetching;
+    QHash<QString, quint64> m_prefetching;
+    std::atomic<quint64> m_prefetchGen{0};
     MpvWidget *m_mpv = nullptr;
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
@@ -6533,11 +6552,13 @@ protected:
         m_preview->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
         showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
         int n = m_folderFiles.size();
+        QStringList neighbours;
         for (int d : {-2, -1, 1, 2}) {
             QString np = m_folderFiles[(m_folderIdx + d + n) % n];
             if (kindOf(QFileInfo(np).fileName(), false) == Kind::Image)
-                m_preview->prefetchImage(np);
+                neighbours << np;
         }
+        m_preview->prefetchImages(neighbours);
     }
     void showHover() {
         if (!g_iconsEnabled) { m_preview->closePreview(); return; }
@@ -6593,12 +6614,14 @@ protected:
                 m_folderPreviewDir.clear(); m_folderFiles.clear();
             }
             m_preview->setIndex(m_hover + 1, int(m_entries.size()));
+            QStringList neighbours;
             for (int d : {-2, -1, 1, 2}) {
                 int j = m_hover + d;
                 if (j >= 0 && j < m_entries.size() &&
                     m_entries[j].kind == Kind::Image)
-                    m_preview->prefetchImage(m_entries[j].path);
+                    neighbours << m_entries[j].path;
             }
+            m_preview->prefetchImages(neighbours);
             if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
             else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos(), e.thumb);
             else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0, e.thumb);
