@@ -1174,7 +1174,7 @@ static QImage makePdfThumb(const QString &path, int width = 168, int page = 1) {
                             QString::number(page), "-r", QString::number(dpi),
                             "-singlefile", path, prefix});
     HelperGuard guard(proc);
-    if (!proc.waitForFinished(4000)) { proc.kill(); return {}; }
+    if (!proc.waitForFinished(10000)) { proc.kill(); return {}; }
     return QImage(prefix + ".png");
 }
 static QStringList archiveListing(const QString &path) {
@@ -2205,7 +2205,7 @@ public:
             if (m_previewGen.load() != gen) return QImage();
             return mode == 1 ? makeFolderThumb(p, 4, QSize(qMin(cap.width(), cap.height()) / 2, qMin(cap.width(), cap.height()) / 2),
                                                &m_previewGen, gen)
-                 : mode == 2 ? makePdfThumb(p, cap.width())
+                 : mode == 2 ? makePdfThumb(p, qMin(cap.width(), 900))
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
                  : mode == 4 ? QImage(360, 240, QImage::Format_RGB32)
                              : makeTextThumb(p, QSize(cap.width(), cap.height()));
