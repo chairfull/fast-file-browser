@@ -4104,6 +4104,7 @@ public:
                 // View may not have final geometry yet at load: retry once
                 // settled so visible thumbs/icons actually get requested.
                 QTimer::singleShot(120, this, [this] { requestVisibleThumbs(); update(); });
+                if (!m_filterQuery.isEmpty()) applyFilters();
                 queueEmbeddings();
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
@@ -5780,6 +5781,10 @@ protected:
         m_preview->closePreview();
     }
     void refreshHoverAtCursor() {
+        if (m_paneFilter && (m_paneFilter->hasFocus() ||
+            m_paneFilter->geometry().contains(mapFromGlobal(QCursor::pos())))) {
+            closePreviewNow(); return;
+        }
         if (!window()->geometry().contains(QCursor::pos())) {
             closePreviewNow(); return;
         }
@@ -5987,7 +5992,7 @@ protected:
         update();
     }
     void resizeEvent(QResizeEvent *) override {
-        if (m_paneFilter) m_paneFilter->setGeometry(width()-260, 4, 240, 26);
+        if (m_paneFilter) m_paneFilter->setGeometry(width()-260, height()-32, 240, 26);
         updateScroll(); requestVisibleThumbs();
     }
 
