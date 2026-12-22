@@ -2137,15 +2137,21 @@ public:
         {
             QImageReader reader(path);
             reader.setAutoTransform(true);
-            if (reader.size().isValid()) target = fitSize(reader.size(), cap);
+            if (reader.size().isValid()) {
+                // size() is pre-transform: EXIF-rotated photos report
+                // landscape while decoding portrait. Swap for 90/270.
+                QSize nat = reader.size();
+                if (reader.transformation() >= QImageIOHandler::TransformationRotate90)
+                    nat.transpose();
+                target = fitSize(nat, cap);
+            }
         }
         if (target.isEmpty() && !placeholder.isNull())
             target = fitSize(placeholder.size(), cap);
-        if (!placeholder.isNull() && !target.isEmpty()) {
+        if (!target.isEmpty()) setFixedSize(target); // never inherit prev size
+        if (!placeholder.isNull() && !target.isEmpty())
             m_image->setPixmap(placeholder.scaled(target,
                 Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-            setFixedSize(target);
-        }
         placeAt(cursor);
         show(); raise();
         setUpdatesEnabled(true);
@@ -2158,10 +2164,11 @@ public:
             m_basePixmap = m_hoverCache[p];
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
-                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
-            setFixedSize(pm.size());
-            placeAt(cursor);
+            if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
+                qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
+            placeAt(m_anchorCursor);
             updateInfo();
             return;
         }
@@ -2175,10 +2182,11 @@ public:
             m_hoverCache[p] = m_basePixmap;
             QPixmap pm = m_basePixmap.scaled(
                 target.isEmpty() ? fitSize(img.size(), cap) : target,
-                Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
-            setFixedSize(pm.size());
-            placeAt(cursor);
+            if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
+                qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
+            placeAt(m_anchorCursor); // mouse may have followed since show
         });
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap] {
             if (m_previewGen.load() != gen) return QImage();
@@ -2228,7 +2236,7 @@ public:
             m_basePixmap = QPixmap::fromImage(img);
             m_image->setPixmap(m_basePixmap);
             setFixedSize(img.size());
-            placeAt(cursor);
+            placeAt(m_anchorCursor);
         });
         watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap, mode] {
             if (m_previewGen.load() != gen) return QImage();
@@ -5687,55 +5695,62 @@ protected:
                 auto shadowText = [&](QRect rect, int align, const QString &txt, QColor fg) {
                     QColor sh(0, 0, 0, qMin(200, fg.alpha()));
                     p.setPen(sh);
-                    p.drawText(rect.translated(1, 1), align, txt);
-                    p.setPen(QColor(0, 0, 0, 64));
+                    p.drawText(rect.translated(1, 1), align, txt); // down-right: strong
+                    p.setPen(QColor(0, 0, 0, 14));
                     for (QPoint o : {QPoint(-1,-1),QPoint(0,-1),QPoint(1,-1),QPoint(-1,0),
                                      QPoint(1,0),QPoint(-1,1),QPoint(0,1)})
-                        p.drawText(rect.translated(o), align, txt);
+                        p.drawText(rect.translated(o), align, txt); // outline: faint
                     p.setPen(fg);
                     p.drawText(rect, align, txt);
                 };
-                QColor nameFg = sel ? palette().highlight().color()
-                    : !g_iconsEnabled ? palette().text().color()
+                QColor nameFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
+                    : !g_iconsEnabled ? QColor(palette().text().color().red(),
+                        palette().text().color().green(), palette().text().color().blue(),
+                        e.isDir || i == m_hover ? 255 : 170)
                     : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
                 shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
                            Qt::AlignLeft | Qt::AlignVCenter,
                            p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6),
                            nameFg);
                 if (!meta.isEmpty()) {
-                    QColor metaFg = sel ? palette().highlight().color()
-                        : !g_iconsEnabled ? palette().text().color()
+                    QColor metaFg = (sel && m_selection.size() > 1) ? palette().highlight().color()
+                        : !g_iconsEnabled ? QColor(palette().text().color().red(),
+                            palette().text().color().green(), palette().text().color().blue(), 190)
                         : QColor(255, 255, 255, e.isDir ? 230 : 180);
                     shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
                                Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
                 }
                 if (m_selection.contains(i) || i == m_selected) {
-                    // Burn/shine selection: ColorDodge highlight wash +
-                    // diagonal shine band sweeping with the pulse, then
-                    // Overlay saturation. QPainter composition only.
+                    bool multi = m_selection.size() > 1;
+                    // Burn (multi only): multiply image with itself,
+                    // pulsing, colours burn; dodge wash blows lights.
                     double t = m_pulseClock.elapsed() / 140.0;
                     double phase = 0.5 + 0.5 * std::sin(t);
                     QColor hl = palette().highlight().color();
+                    if (multi) {
                     p.save();
                     QPainterPath clip;
                     clip.addRoundedRect(r, 8, 8);
                     p.setClipPath(clip);
+                    if (g_iconsEnabled && !e.thumb.isNull()) {
+                        QRect b2 = r.adjusted(5, 5, -5, -5);
+                        QSize sz = e.thumb.size().scaled(b2.size(),
+                            Qt::KeepAspectRatioByExpanding);
+                        QRect tr(QPoint(b2.center().x() - sz.width() / 2,
+                                        b2.center().y() - sz.height() / 2), sz);
+                        p.setOpacity(0.55 + 0.45 * phase);
+                        p.setCompositionMode(QPainter::CompositionMode_Multiply);
+                        p.drawPixmap(tr, e.thumb);
+                        p.setCompositionMode(QPainter::CompositionMode_ColorBurn);
+                        p.setOpacity(0.25 + 0.45 * phase);
+                        p.drawPixmap(tr, e.thumb);
+                        p.setOpacity(1.0);
+                    }
                     p.setCompositionMode(QPainter::CompositionMode_ColorDodge);
                     p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
-                                         int(90 + 90 * phase)));
-                    double sweep = std::fmod(t * 0.45, 2.4) - 0.7; // -0.7..1.7
-                    QLinearGradient shine(r.left() + sweep * r.width(), r.top(),
-                                          r.left() + (sweep + 0.55) * r.width(),
-                                          r.bottom());
-                    shine.setColorAt(0, QColor(255, 255, 255, 0));
-                    shine.setColorAt(0.5, QColor(255, 255, 255,
-                                                 int(70 + 110 * phase)));
-                    shine.setColorAt(1, QColor(255, 255, 255, 0));
-                    p.fillRect(r, shine);
-                    p.setCompositionMode(QPainter::CompositionMode_Overlay);
-                    p.fillRect(r, QColor(hl.red(), hl.green(), hl.blue(),
-                                         int(110 + 100 * phase)));
+                                         int(60 + 110 * phase)));
                     p.restore();
+                    }
                     p.setPen(QPen(hl, i == m_selected ? 3 : 2));
                     p.setBrush(QColor(hl.red(), hl.green(), hl.blue(),
                                       int(40 + 60 * phase)));
@@ -5840,7 +5855,7 @@ protected:
                             box.center().y() - pm.height() / 2), pm);
     }
     void setIconsEnabled(bool on) {
-        if (!on) m_pool.clear(); // queued thumbs never start
+        if (!on) { m_pool.clear(); closePreviewNow(); } // no previews either
         else {
             for (auto &e : m_entries) if (e.thumb.isNull()) e.thumbRequested = false;
             for (auto &e : m_baseEntries) if (e.thumb.isNull()) e.thumbRequested = false;
@@ -6095,7 +6110,7 @@ protected:
         m_folderIdx = (m_folderIdx % m_folderFiles.size() + m_folderFiles.size())
                       % m_folderFiles.size();
         QString p = m_folderFiles[m_folderIdx];
-        emit status(QString("%1  [%2/%3 ←→]")
+        emit status(QString("%1  %2/%3")
             .arg(QFileInfo(p).fileName()).arg(m_folderIdx + 1)
             .arg(m_folderFiles.size()));
         QPixmap ph;
@@ -6116,6 +6131,7 @@ protected:
         }
     }
     void showHover() {
+        if (!g_iconsEnabled) { m_preview->closePreview(); return; }
         if (m_menuOpen) return;
         if (!window()->isActiveWindow()) return;
         QPoint cp = QCursor::pos();
