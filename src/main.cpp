@@ -2291,7 +2291,7 @@ protected:
     void wheelEvent(QWheelEvent *e) override {
         if (!m_isVideo) return;
         double step = scrubStep(e->modifiers() & Qt::ShiftModifier);
-        if (m_mpv) m_mpv->seekRelative(e->angleDelta().y() > 0 ? step : -step);
+        if (m_mpv) m_mpv->seekRelative(e->angleDelta().y() > 0 ? -step : step);
         e->accept();
     }
     void keyPressEvent(QKeyEvent *e) override {
@@ -6301,7 +6301,7 @@ protected:
         if (m_preview->isVisible() && m_preview->isVideo()) {
             // Wheel over the grid while previewing scrubs the movie (Imagus-style).
             double step = m_preview->scrubStep(ev->modifiers() & Qt::ShiftModifier);
-            m_preview->mpv()->seekRelative(ev->angleDelta().y() > 0 ? step : -step);
+            m_preview->mpv()->seekRelative(ev->angleDelta().y() > 0 ? -step : step);
             ev->accept();
             return;
         }
