@@ -1909,18 +1909,16 @@ static QVector<IndexEntry> attachSemanticData(QVector<IndexEntry> index,
 class ProgressBar : public QWidget {
     Q_OBJECT
 public:
-    explicit ProgressBar(QWidget *p = nullptr) : QWidget(p) { setFixedHeight(18); setMouseTracking(true); }
+    explicit ProgressBar(QWidget *p = nullptr) : QWidget(p) { setFixedHeight(5); setMouseTracking(true); }
     double frac = 0;
-    QString label;
 signals:
     void seekTo(double frac);
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
-        p.fillRect(rect(), QColor(20, 20, 24, 220));
-        p.fillRect(0, height() - 4, int(width() * frac), 4, QColor(80, 180, 255));
-        p.setPen(Qt::white);
-        p.drawText(rect().adjusted(8, 0, -8, -2), Qt::AlignVCenter | Qt::AlignLeft, label);
+        p.fillRect(rect(), QColor(0, 0, 0, 140));
+        p.fillRect(0, 0, int(width() * qBound(0.0, frac, 1.0)), height(),
+                   QColor(80, 180, 255));
     }
     void mousePressEvent(QMouseEvent *e) override { emit seekTo(qBound(0.0, e->position().x() / width(), 1.0)); }
     void mouseMoveEvent(QMouseEvent *e) override {
@@ -1992,14 +1990,7 @@ public:
         m_mpv->setAttribute(Qt::WA_TransparentForMouseEvents);
         connect(m_mpv, &MpvWidget::positionChanged, this, [this](double pos, double dur) {
             m_bar->frac = dur > 0 ? pos / dur : 0;
-            auto fmt = [](double sec) {
-                int t = int(sec);
-                return QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0')).arg(t % 60, 2, 10, QChar('0'));
-            };
-            m_bar->label = m_name + "   " + fmt(pos) + " / " + fmt(dur) +
-                           (m_mpv->muted() ? "   [muted: M]" : "   [M mute]") +
-                           "   wheel=seek";
-            m_bar->update();
+            if (m_bar->isVisible()) m_bar->update();
         });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             m_vw = w; m_vh = h;
@@ -2137,10 +2128,9 @@ public:
     }
     void resizeEvent(QResizeEvent *) override {
         // Synchronous child geometry: layout activation would lag a frame.
-        int barH = (m_bar && m_bar->isVisible()) ? 18 : 0;
-        if (m_image) m_image->setGeometry(0, 0, width(), height() - barH);
-        if (m_mpv) m_mpv->setGeometry(0, 0, width(), height() - barH);
-        if (m_bar) m_bar->setGeometry(0, height() - barH, width(), barH);
+        if (m_image) m_image->setGeometry(0, 0, width(), height());
+        if (m_mpv) m_mpv->setGeometry(0, 0, width(), height());
+        if (m_bar) { m_bar->setGeometry(0, height() - 5, width(), 5); m_bar->raise(); }
         if (m_indexLabel && m_indexLabel->isVisible()) {
             m_indexLabel->move(6, 6); m_indexLabel->raise();
         }
@@ -2374,12 +2364,12 @@ public:
         m_isVideo = true; // scrub/pause/progress machinery applies
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); ensureMpv()->hide();
-        m_bar->label = m_name;
+        m_bar->frac = 0;
         if (!thumb.isNull())
             m_image->setPixmap(thumb.scaled(600, 300, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
         else { m_image->setPixmap(QPixmap()); m_image->setText("♪ " + m_name); }
         int aw = qMin(600, capSize().width());
-        setFixedSize(aw, aw / 2 + 18);
+        setFixedSize(aw, aw / 2);
         m_bar->show();
         placeAt(cursor);
         show(); raise();
@@ -2392,8 +2382,8 @@ public:
         beginSwap();
         m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform();
-        m_image->hide(); ensureMpv()->show(); m_bar->show();
-        m_bar->label = m_name;
+        m_image->hide(); ensureMpv()->show(); m_bar->show(); m_bar->raise();
+        m_bar->frac = 0;
         // Poster aspect = video aspect: no 854x480 -> real-size snap.
         if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
         else resizeToFit(854, 480);
@@ -2474,14 +2464,14 @@ private:
         return pool;
     }
     void resizeToFit(int w, int h) {
-        QSize cap = capSize(18);
+        QSize cap = capSize();
         QSize s = fitSize(QSize(w, h), cap);
         if (!g_previewFill && s.width() < 280) {
             QSize up = QSize(280, 280 * h / qMax(1, w));
             if (up.height() <= cap.height()) s = up;
         }
         ensureMpv()->setFixedSize(s);
-        setFixedSize(s.width(), s.height() + 18);
+        setFixedSize(s);
         if (isVisible()) placeAt(m_anchorCursor);
     }
     void placeAt(const QPoint &cursorGlobal) {
