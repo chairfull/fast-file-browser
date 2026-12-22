@@ -3743,20 +3743,18 @@ public:
         setAcceptDrops(true);
         m_filterBar = new QWidget(this);
         m_filterBar->setAutoFillBackground(true);
-        m_filterBar->setStyleSheet("background:palette(window);border-top:1px solid palette(mid);");
+        m_filterBar->setStyleSheet("background:palette(window);border:none;");
         auto *barLay = new QHBoxLayout(m_filterBar);
         barLay->setContentsMargins(4, 2, 4, 2);
         barLay->setSpacing(4);
         m_brainLabel = new QLabel("🧠", m_filterBar);
         m_brainLabel->setToolTip("Indexing state for this pane's folder");
-        barLay->addWidget(m_brainLabel);
         m_paneColorBtn = new QPushButton("🎨", m_filterBar);
         m_paneColorBtn->setCheckable(true);
         m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
         m_paneColorBtn->setToolTip("Colour filter for this pane");
         connect(m_paneColorBtn, &QPushButton::clicked, this,
                 [this] { emit colorFilterRequested(); });
-        barLay->addWidget(m_paneColorBtn);
         m_paneFilter = new QLineEdit(m_filterBar);
         m_paneFilter->setPlaceholderText("Filter…");
         m_paneFilter->setClearButtonEnabled(true);
@@ -3767,6 +3765,13 @@ public:
         m_paneFilter->setAcceptDrops(true);
         m_paneFilter->installEventFilter(this);
         barLay->addWidget(m_paneFilter, 1);
+        auto *clearBtn = new QPushButton("✕", m_filterBar);
+        clearBtn->setFocusPolicy(Qt::NoFocus);
+        clearBtn->setToolTip("Clear filter");
+        connect(clearBtn, &QPushButton::clicked, this, [this] { m_paneFilter->clear(); });
+        barLay->addWidget(clearBtn);
+        barLay->addWidget(m_paneColorBtn);
+        barLay->addWidget(m_brainLabel);
         m_filterBar->installEventFilter(this);
         for (QWidget *w : m_filterBar->findChildren<QWidget *>())
             w->installEventFilter(this);
@@ -6712,7 +6717,11 @@ protected:
         if (i >= 0 && m_entries[i].isDir && !paths.contains(m_entries[i].path))
             dest = m_entries[i].path;
         m_dropTarget = -1;
-        if (!paths.isEmpty()) pastePaths(paths, !copy, dest);
+        if (!paths.isEmpty()) {
+            invalidateListingCache(dest);
+            for (const QString &p : paths) invalidateListingCache(QFileInfo(p).absolutePath());
+            pastePaths(paths, !copy, dest);
+        }
         ev->setDropAction(copy ? Qt::CopyAction : Qt::MoveAction);
         ev->accept();
     }
