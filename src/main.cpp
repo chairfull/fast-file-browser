@@ -63,6 +63,7 @@
 #include <QtDBus/QDBusMessage>
 #include <QtDBus/QDBusObjectPath>
 #include <QtDBus/QDBusPendingCall>
+#include <QtDBus/QDBusPendingCallWatcher>
 #include <QHeaderView>
 #include <QStorageInfo>
 #include <QStandardPaths>
@@ -3039,27 +3040,53 @@ class KdeJobView : public QObject {
     Q_OBJECT
 public:
     explicit KdeJobView(TransferProgress *prog) : m_prog(prog) {}
-    ~KdeJobView() override { disconnectCancel(); }
-    bool start(bool move, const QString &dest) {
+    ~KdeJobView() override { abandonPending(); disconnectCancel(); }
+    // Async requestView: a blocking bus.call() here froze the GUI for
+    // up to 1 s on every long transfer whenever Plasma was slow to
+    // answer. onReady(true) once the view exists; onReady(false) on
+    // error or after 1 s, so the caller can show the panel instead.
+    // A view that arrives after the deadline is terminated at once,
+    // never shown alongside the panel.
+    void start(bool move, const QString &dest,
+               std::function<void(bool)> onReady) {
         QDBusConnection bus = QDBusConnection::sessionBus();
-        if (!bus.isConnected()) return false;
+        if (!bus.isConnected()) { onReady(false); return; }
         QDBusMessage msg = QDBusMessage::createMethodCall(
             "org.kde.JobViewServer", "/JobViewServer",
             "org.kde.JobViewServer", "requestView");
         // appName, appIconName, capabilities (1 = killable)
         msg << QString("Photon") << QString("system-file-manager") << int(1);
-        QDBusMessage reply = bus.call(msg, QDBus::Block, 1000);
-        if (reply.type() != QDBusMessage::ReplyMessage ||
-            reply.arguments().isEmpty())
-            return false;
-        m_path = reply.arguments().first().value<QDBusObjectPath>().path();
-        if (m_path.isEmpty()) return false;
-        bus.connect("org.kde.JobViewServer", m_path, "org.kde.JobViewV2",
-                    "cancelRequested", this, SLOT(onCancelRequested()));
-        call("setInfoMessage", {move ? QString("Moving") : QString("Copying")});
-        call("setDescriptionField",
-             {uint(0), QString("Destination"), dest});
-        return true;
+        m_onReady = std::move(onReady);
+        m_pending = new QDBusPendingCallWatcher(bus.asyncCall(msg, 1000), this);
+        connect(m_pending, &QDBusPendingCallWatcher::finished, this,
+                [this, move, dest](QDBusPendingCallWatcher *w) {
+            QDBusMessage reply = w->reply();
+            w->deleteLater();
+            if (m_pending == w) m_pending = nullptr;
+            QString path;
+            if (reply.type() == QDBusMessage::ReplyMessage &&
+                !reply.arguments().isEmpty())
+                path = reply.arguments().first().value<QDBusObjectPath>().path();
+            if (path.isEmpty()) { settle(false); return; }
+            if (!m_onReady) { // deadline passed / transfer over: kill it
+                QDBusMessage term = QDBusMessage::createMethodCall(
+                    "org.kde.JobViewServer", path, "org.kde.JobViewV2",
+                    "terminate");
+                term << QString();
+                QDBusConnection::sessionBus().asyncCall(term);
+                return;
+            }
+            m_path = path;
+            QDBusConnection::sessionBus().connect(
+                "org.kde.JobViewServer", m_path, "org.kde.JobViewV2",
+                "cancelRequested", this, SLOT(onCancelRequested()));
+            call("setInfoMessage",
+                 {move ? QString("Moving") : QString("Copying")});
+            call("setDescriptionField",
+                 {uint(0), QString("Destination"), dest});
+            settle(true);
+        });
+        QTimer::singleShot(1000, this, [this] { settle(false); });
     }
     void update() {
         if (m_path.isEmpty()) return;
@@ -3097,15 +3124,27 @@ public:
                   QString("%1/%2").arg(qMin(df, tf)).arg(tf)});
         }
     }
-    void finish(bool cancelled) {
+    void finish(bool cancelled, int failed = 0) {
+        abandonPending();
         if (m_path.isEmpty()) return;
-        if (!cancelled && m_lastTotal > 0) call("setPercent", {uint(100)});
-        call("terminate", {cancelled ? QString("Cancelled") : QString()});
+        // A partial failure must not read as a clean 100% success in
+        // the notification: terminate with the error instead.
+        if (!cancelled && failed == 0 && m_lastTotal > 0)
+            call("setPercent", {uint(100)});
+        call("terminate",
+             {cancelled ? QString("Cancelled")
+              : failed > 0
+                  ? QString("%1 item(s) failed").arg(failed)
+                  : QString()});
         disconnectCancel();
         m_path.clear();
     }
 public slots:
-    void onCancelRequested() { if (m_prog) m_prog->cancelled = true; }
+    void onCancelRequested() {
+        if (m_prog) m_prog->cancelled = true;
+        if (!m_path.isEmpty())
+            call("setInfoMessage", {QString("Cancelling\u2026")});
+    }
 private:
     void call(const QString &method, const QVariantList &args) {
         QDBusMessage msg = QDBusMessage::createMethodCall(
@@ -3119,7 +3158,45 @@ private:
                 "org.kde.JobViewServer", m_path, "org.kde.JobViewV2",
                 "cancelRequested", this, SLOT(onCancelRequested()));
     }
+    void settle(bool ok) {
+        if (!m_onReady) return;
+        auto cb = std::move(m_onReady);
+        m_onReady = nullptr;
+        cb(ok);
+    }
+    // Transfer ended (or we are dying) while requestView is still in
+    // flight: drop the callback so it never touches dead caller state;
+    // the late-reply path above terminates any view that shows up.
+    void abandonPending() {
+        m_onReady = nullptr;
+        if (!m_pending) return;
+        // We may be destroyed before the reply lands; hand the watcher
+        // to the app so a late view is terminated, not orphaned in
+        // Plasma's notification area forever.
+        auto *w = m_pending;
+        m_pending = nullptr;
+        disconnect(w, nullptr, this, nullptr);
+        w->setParent(qApp);
+        connect(w, &QDBusPendingCallWatcher::finished, qApp,
+                [](QDBusPendingCallWatcher *ww) {
+            QDBusMessage reply = ww->reply();
+            ww->deleteLater();
+            if (reply.type() != QDBusMessage::ReplyMessage ||
+                reply.arguments().isEmpty())
+                return;
+            QString path =
+                reply.arguments().first().value<QDBusObjectPath>().path();
+            if (path.isEmpty()) return;
+            QDBusMessage term = QDBusMessage::createMethodCall(
+                "org.kde.JobViewServer", path, "org.kde.JobViewV2",
+                "terminate");
+            term << QString();
+            QDBusConnection::sessionBus().asyncCall(term);
+        });
+    }
     TransferProgress *m_prog;
+    std::function<void(bool)> m_onReady;
+    QDBusPendingCallWatcher *m_pending = nullptr;
     QString m_path, m_lastUnit, m_lastCurrent;
     qint64 m_lastTotal = -1, m_lastDone = -1, m_lastDoneFiles = -1;
     uint m_lastPct = uint(-1);
@@ -7557,18 +7634,22 @@ protected:
         // spam for instant moves): KDE notification if available,
         // in-window panel otherwise.
         KdeJobView job(&prog);
-        bool uiShown = false, jobActive = false;
+        bool uiShown = false, jobActive = false, jobPending = false;
         QElapsedTimer uiClock;
         uiClock.start();
         QTimer poll;
         connect(&poll, &QTimer::timeout, this, [&] {
             if (!uiShown && uiClock.elapsed() >= 400) {
                 uiShown = true;
-                jobActive = job.start(move, dest);
-                if (!jobActive) { panel->show(); panel->raise(); }
+                jobPending = true;
+                job.start(move, dest, [&](bool ok) {
+                    jobPending = false;
+                    jobActive = ok;
+                    if (!ok) { panel->show(); panel->raise(); }
+                });
             }
             if (jobActive) { job.update(); return; }
-            if (!uiShown) return;
+            if (!uiShown || jobPending) return;
             qint64 total = prog.totalBytes.load();
             qint64 done = prog.doneBytes.load();
             if (prog.cancelled) {
@@ -7610,7 +7691,7 @@ protected:
             }));
         loop.exec();
         poll.stop();
-        if (jobActive) job.finish(prog.cancelled.load());
+        job.finish(prog.cancelled.load(), watcher.result().second);
         panel->hide();
         panel->deleteLater();
         bool cancelled = prog.cancelled.load();
