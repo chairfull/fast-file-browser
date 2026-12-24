@@ -9612,6 +9612,31 @@ public:
         }
         syncChrome();
     }
+    // Breadcrumb replacement: ancestors root->current in the tab
+    // menu. Ctrl+click opens a new tab (Places precedent, via
+    // navigatePlace). Current folder checked + disabled.
+    QMenu *buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
+        auto *menu = new QMenu("Path", parent);
+        menu->setObjectName("pathMenu");
+        QString path = v ? QDir::cleanPath(v->dir()) : QString();
+        if (path.isEmpty() || !path.startsWith('/')) return menu;
+        auto addAncestor = [&](const QString &label, const QString &target) {
+            QAction *a = menu->addAction(label);
+            a->setToolTip(target);
+            a->setCheckable(true);
+            a->setChecked(target == path);
+            a->setEnabled(target != path);
+            connect(a, &QAction::triggered, this,
+                    [this, target, v, tw] { navigatePlace(target, v, tw); });
+        };
+        addAncestor("/", "/");
+        QString acc;
+        for (const QString &part : path.split('/', Qt::SkipEmptyParts)) {
+            acc += "/" + part;
+            addAncestor(part, acc);
+        }
+        return menu;
+    }
     QMenu *buildPlacesMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         auto *menu = new QMenu("Places", parent);
         menu->setObjectName("placesMenu");
@@ -9657,13 +9682,6 @@ public:
         m_showSize = settings.value("showSize", true).toBool();
         m_hideExt = settings.value("hideExt", false).toBool();
 
-        auto *toolbar = addToolBar("main");
-        toolbar->setMovable(false);
-        m_crumbs = new QWidget(this);
-        m_crumbLayout = new QHBoxLayout(m_crumbs);
-        m_crumbLayout->setContentsMargins(4, 0, 4, 0);
-        m_crumbLayout->setSpacing(2);
-        toolbar->addWidget(m_crumbs);
         m_searchEdit = new QLineEdit(this);
         m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
         m_searchEdit->setMinimumWidth(180);
@@ -9914,6 +9932,8 @@ public:
             if (idx < 0) return;
             auto *v = qobject_cast<FileView *>(tw->widget(idx));
             QMenu menu(this);
+            if (v && v->dir().startsWith('/'))
+                menu.addMenu(buildPathMenu(v, tw, &menu));
             menu.addMenu(buildPlacesMenu(v, tw, &menu));
             menu.addAction("Go to Folder…\tCtrl+L", this,
                            [this, v] { showGoToFolder(v); });
@@ -10141,6 +10161,9 @@ public:
             int idx = owner->indexOf(v);
             QString name = QFileInfo(p).fileName();
             owner->setTabText(idx, name.isEmpty() ? p : name);
+            // Full path lives here now (no breadcrumb bar);
+            // refreshMemory appends tab-data stats below it.
+            owner->tabBar()->setTabToolTip(idx, p);
             owner->tabBar()->setTabTextColor(idx, p.startsWith("📌")
                 ? QColor(255, 80, 180) : QColor());
             if (v == view()) {
@@ -10324,7 +10347,6 @@ private:
             tw->setToolTip(QString());
         }
         if (!view()) return;
-        QString path = view()->dir();
         QStringList dirs;
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw || !tw->isVisible()) continue;
@@ -10333,17 +10355,6 @@ private:
         }
         setWindowTitle(dirs.isEmpty() ? "Photon" : dirs.join(", ") + " — Photon");
         if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
-        while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
-        QStringList parts = path.split('/', Qt::SkipEmptyParts);
-        auto addCrumb = [&](const QString &label, const QString &target) {
-            auto *b = new QPushButton(label, m_crumbs);
-            b->setFlat(true);
-            connect(b, &QPushButton::clicked, this, [this, target] { view()->navigate(target); });
-            m_crumbLayout->addWidget(b);
-        };
-        addCrumb("/", "/");
-        QString acc;
-        for (const QString &part : parts) { acc += "/" + part; addCrumb(part, acc); }
     }
 protected:
     void refreshEmbTooltip() {
@@ -11122,8 +11133,6 @@ private:
     QPoint m_tabDragStart;
     int m_tabDragIndex = -1;
     QTabWidget *m_tabDragSource = nullptr;
-    QWidget *m_crumbs;
-    QHBoxLayout *m_crumbLayout;
     QLineEdit *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
@@ -12228,18 +12237,70 @@ int main(int argc, char **argv) {
                 }
             }
             check(resolveOk && popupOk, "go to folder popup resolves/stays");
+            // Path submenu replaces the breadcrumb bar: ancestors
+            // root->current, current checked+disabled, each pane's
+            // menu reflects its own path, ancestor click navigates
+            // only that pane, full path in the tab tooltip.
+            bool pathOk = false;
+            bool noBar = win.findChildren<QToolBar *>().isEmpty();
+            if (left && right && tabs.size() >= 2) {
+                left->navigate(ui + "/left/inner", false);
+                right->navigate(ui + "/right/inner", false);
+                pumpUntil([&] { return left->dir() == ui + "/left/inner" &&
+                                       right->dir() == ui + "/right/inner"; }, 5000);
+                QMenu *lp = win.buildPathMenu(left, tabs[0], &win);
+                QMenu *rp = win.buildPathMenu(right, tabs[1], &win);
+                QAction *last = lp->actions().isEmpty()
+                    ? nullptr : lp->actions().last();
+                bool shape = lp->title() == "Path" && last &&
+                    lp->actions().first()->text() == "/" &&
+                    lp->actions().first()->toolTip() == "/" &&
+                    last->text() == "inner" && last->isChecked() &&
+                    !last->isEnabled() &&
+                    last->toolTip() == ui + "/left/inner";
+                bool splitPath = rp->actions().size() >= 2 &&
+                    rp->actions().at(rp->actions().size() - 2)->toolTip() ==
+                        ui + "/right" &&
+                    rp->actions().last()->toolTip() == ui + "/right/inner" &&
+                    rp->actions().last()->isChecked();
+                QAction *anc = nullptr;
+                for (QAction *a : lp->actions())
+                    if (a->toolTip() == ui + "/left") anc = a;
+                if (anc) anc->trigger();
+                bool nav = pumpUntil([&] {
+                    return left->dir() == ui + "/left" &&
+                           right->dir() == ui + "/right/inner";
+                }, 5000);
+                int li = tabs[0]->indexOf(left);
+                bool tip = li >= 0 && tabs[0]->tabBar()->tabToolTip(li)
+                                          .startsWith(ui + "/left");
+                pathOk = shape && splitPath && nav && tip;
+                delete lp; delete rp;
+                left->navigate(ui + "/left/inner", false);
+                pumpUntil([&] { return left->dir() == ui + "/left/inner"; }, 5000);
+            }
+            check(pathOk && noBar,
+                  "path submenu ancestors, split-correct, no breadcrumb bar");
             if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
                 QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
                 QDir().mkpath(dir);
                 win.grab().save(dir + "/after.png");
                 if (left && tabs.size() >= 2) {
                     QMenu menu(&win);
+                    menu.addMenu(win.buildPathMenu(left, tabs[0], &menu));
                     menu.addMenu(win.buildPlacesMenu(left, tabs[0], &menu));
                     menu.addAction("Go to Folder…\tCtrl+L");
                     menu.popup(win.mapToGlobal(QPoint(220, 90)));
                     QCoreApplication::processEvents();
                     menu.grab().save(dir + "/tab-menu.png");
-                    if (QAction *placesAct = menu.actions().value(0))
+                    if (QAction *pathAct = menu.actions().value(0))
+                        if (QMenu *sub = pathAct->menu()) {
+                            sub->popup(menu.mapToGlobal(QPoint(menu.width(), 0)));
+                            QCoreApplication::processEvents();
+                            sub->grab().save(dir + "/path-menu.png");
+                            sub->close();
+                        }
+                    if (QAction *placesAct = menu.actions().value(1))
                         if (QMenu *sub = placesAct->menu()) {
                             sub->popup(menu.mapToGlobal(QPoint(menu.width(), 0)));
                             QCoreApplication::processEvents();
@@ -12257,7 +12318,10 @@ int main(int argc, char **argv) {
                 printf("[ui-space] shots in %s\n", qPrintable(dir));
             }
             printf("[ui-space] window 1280x820 placesW=185 addrMinW=220 "
-                   "arrows=3 scrollbar 14->8(off)\n");
+                   "arrows=3 scrollbar 14->8(off) tabY=%d gridH=%d\n",
+                   tabs.isEmpty() ? -1
+                       : tabs[0]->mapTo(&win, QPoint(0, 0)).y(),
+                   left ? left->height() : -1);
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
