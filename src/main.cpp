@@ -11806,6 +11806,32 @@ int main(int argc, char **argv) {
                       "dotfile-only folder announces hidden files");
             }
         }
+        // mpv hover crash 2026-12-24: 2064x1088 + 720x1280 hwdec
+        // failures, then mp_image_crop assert. Render target must be
+        // even/capped, hw gate must reject both sizes, dimensions must
+        // not carry across loads.
+        {
+            bool geom = true;
+            for (QSize w : {QSize(2064, 1088), QSize(720, 1280),
+                            QSize(627, 418), QSize(1, 1), QSize(333, 999)})
+                for (int rot = 0; rot < 4; ++rot) {
+                    QSize s = MpvWidget::renderSizeFor(w, rot);
+                    geom &= s.width() % 2 == 0 && s.height() % 2 == 0 &&
+                            s.width() >= 2 && s.height() >= 2 &&
+                            qMax(s.width(), s.height()) <= 1280;
+                }
+            geom &= MpvWidget::renderSizeFor(QSize(720, 1280), 1) ==
+                    MpvWidget::renderSizeFor(QSize(1280, 720), 0);
+            bool gate = !MpvWidget::hwSizeOk(2064, 1088) &&
+                       !MpvWidget::hwSizeOk(720, 1280) &&
+                        MpvWidget::hwSizeOk(1920, 1080) &&
+                        !MpvWidget::hwSizeOk(32, 32);
+            MpvWidget mpv;
+            mpv.playFile(tmp.path() + "/nope.mp4");
+            bool reset = mpv.videoSize().isEmpty();
+            check(geom && gate && reset,
+                  "mpv render geometry clamped, hw gate, dims reset");
+        }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
     }

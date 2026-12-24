@@ -16,6 +16,21 @@ public:
     explicit MpvWidget(QWidget *parent = nullptr);
     ~MpvWidget() override;
     void playFile(const QString &path);
+    // SW render target: unrotated dims, capped, even (chroma-subsampled
+    // scaler crop rects round up past odd targets -> mp_image_crop assert).
+    static QSize renderSizeFor(QSize widget, int rot90) {
+        QSize s = (rot90 % 2) ? QSize(widget.height(), widget.width())
+                              : widget;
+        const int kMaxRender = 1280;
+        if (qMax(s.width(), s.height()) > kMaxRender)
+            s = s.scaled(kMaxRender, kMaxRender, Qt::KeepAspectRatio);
+        return QSize(qMax(2, s.width() & ~1), qMax(2, s.height() & ~1));
+    }
+    // R9/UVD VAAPI coded-size window; outside it hw setup fails.
+    static bool hwSizeOk(int w, int h) {
+        return w >= 64 && w <= 2048 && h >= 64 && h <= 1152;
+    }
+    QSize videoSize() const { return QSize(m_vw, m_vh); }
     void stop();
     void seekRelative(double seconds);
     void seekFraction(double frac); // 0..1
@@ -50,6 +65,7 @@ private:
     int m_vw = 0, m_vh = 0;
     QString m_currentPath;
     bool m_hwFallbackTried = false;
+    bool m_hwdecOn = false;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0;
     double m_zoom = 1.0;

@@ -82,16 +82,11 @@ void MpvWidget::renderFrame() {
     if (!m_render || width() <= 0 || height() <= 0) return;
     if (!(mpv_render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME)) return;
     // Render at unrotated dims; paint rotates. Rendering into the swapped
-    // widget size would warp the aspect ratio.
-    QSize renderSize = (m_rot % 2) ? QSize(height(), width()) : size();
-    // Cap SW render at 1280 long edge: mpv scales into this buffer on
-    // the GUI thread, then paint scales again. Full-window 1080p+
-    // double-scaling at 30-60fps saturates a 2GHz core; paint upscales
-    // the capped frame cheaply.
-    const int kMaxRender = 1280;
-    if (qMax(renderSize.width(), renderSize.height()) > kMaxRender)
-        renderSize = renderSize.scaled(kMaxRender, kMaxRender,
-                                       Qt::KeepAspectRatio);
+    // widget size would warp the aspect ratio. Capped at 1280 long edge
+    // (mpv scales into this buffer on the GUI thread) and even-sized:
+    // odd targets made mpv's scaler crop round past the frame
+    // (mp_image_crop assert, 2026-12-24 hover crash).
+    QSize renderSize = renderSizeFor(size(), m_rot);
     if (m_frame.size() != renderSize)
         m_frame = QImage(renderSize, QImage::Format_RGB32);
     int dims[2] = {renderSize.width(), renderSize.height()};
@@ -163,8 +158,11 @@ void MpvWidget::handleEvents() {
                 if (!m_hwFallbackTried && !m_currentPath.isEmpty() &&
                     end->error != MPV_ERROR_UNKNOWN_FORMAT) {
                     m_hwFallbackTried = true;
+                    m_hwdecOn = false;
                     fprintf(stderr, "[mpv] retrying with software decode\n");
                     mpv_set_property_string(m_mpv, "hwdec", "no");
+                    const char *stop[] = {"stop", nullptr};
+                    mpv_command_async(m_mpv, 0, stop);
                     playFile(m_currentPath);
                 }
             }
@@ -174,17 +172,31 @@ void MpvWidget::handleEvents() {
             if (!strcmp(prop->name, "time-pos")) m_pos = *static_cast<double *>(prop->data);
             else if (!strcmp(prop->name, "duration")) m_dur = *static_cast<double *>(prop->data);
             else if (!strcmp(prop->name, "pause")) m_paused = *static_cast<int *>(prop->data) != 0;
-            else if (!strcmp(prop->name, "dwidth")) { m_vw = int(*static_cast<int64_t *>(prop->data)); emit videoSizeChanged(m_vw, m_vh); }
-            else if (!strcmp(prop->name, "dheight")) {
-                m_vh = int(*static_cast<int64_t *>(prop->data));
-                emit videoSizeChanged(m_vw, m_vh);
-                // R9/UVD VAAPI caps height at 1152: tall videos fail hw setup
-                // repeatedly. Switch this file to software decode once.
-                if ((m_vh > 1152 || m_vw > 2048) && !m_hwFallbackTried &&
-                    !m_currentPath.isEmpty()) {
-                    m_hwFallbackTried = true;
-                    mpv_set_property_string(m_mpv, "hwdec", "no");
-                    playFile(m_currentPath);
+            else if (!strcmp(prop->name, "dwidth") ||
+                     !strcmp(prop->name, "dheight")) {
+                // Only emit a matched pair: dwidth/dheight arrive as
+                // separate events, and emitting new-width x stale-height
+                // (previous file, rapid hover) resized the preview to a
+                // bogus aspect and fed mpv a mismatched render target.
+                if (prop->name[1] == 'w')
+                    m_vw = int(*static_cast<int64_t *>(prop->data));
+                else
+                    m_vh = int(*static_cast<int64_t *>(prop->data));
+                if (m_vw > 0 && m_vh > 0) {
+                    emit videoSizeChanged(m_vw, m_vh);
+                    // Outside the VAAPI size window hw setup fails;
+                    // switch this file to software decode once, stopping
+                    // the failed load before reloading (reloading over a
+                    // half-initialised hw decoder aborted in mpv).
+                    if (!hwSizeOk(m_vw, m_vh) && m_hwdecOn &&
+                        !m_hwFallbackTried && !m_currentPath.isEmpty()) {
+                        m_hwFallbackTried = true;
+                        m_hwdecOn = false;
+                        mpv_set_property_string(m_mpv, "hwdec", "no");
+                        const char *stop[] = {"stop", nullptr};
+                        mpv_command_async(m_mpv, 0, stop);
+                        playFile(m_currentPath);
+                    }
                 }
             }
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -201,11 +213,14 @@ void MpvWidget::playFile(const QString &path) {
         // No synchronous ffprobe: mpv reports dwidth/dheight, and handleEvents
         // switches oversize/failed streams to software decode without
         // freezing the UI on slow or remote files.
-        mpv_set_property_string(m_mpv, "hwdec",
-            qEnvironmentVariable("PHOTON_HWDEC",
+        QString hw = qEnvironmentVariable("PHOTON_HWDEC",
             QSettings("photon", "photon").value("hwdec", false).toBool()
-                ? QString("vaapi-copy") : QString("no")).toUtf8().constData());
+                ? QString("vaapi-copy") : QString("no"));
+        m_hwdecOn = hw != "no";
+        mpv_set_property_string(m_mpv, "hwdec", hw.toUtf8().constData());
     }
+    // Never carry the previous file's dimensions into this load.
+    m_vw = 0; m_vh = 0;
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
     m_frame = QImage();
     QByteArray p = path.toUtf8();
