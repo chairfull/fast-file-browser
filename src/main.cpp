@@ -135,6 +135,7 @@ static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
+static bool g_previewWindowBounds = true; // View toggle: bound preview to window vs screen
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
 static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
@@ -2087,8 +2088,39 @@ public:
         return m_mpv;
     }
     void setAnchor(const QRect &globalRect) { m_anchor = globalRect; }
+    // Window bounds: child overlay, grid shows through unpainted alpha.
+    // Screen bounds: top-level translucent window, same unpainted alpha
+    // backing (WA_TranslucentBackground), sized/placed against the full
+    // screen rect instead of the app window.
     void attachTo(QWidget *win) {
-        if (win && parentWidget() != win) { setParent(win); hide(); }
+        m_host = win;
+        if (!g_previewWindowBounds) {
+            if (parentWidget() || !testAttribute(Qt::WA_TranslucentBackground)) {
+                hide();
+                setParent(nullptr);
+                setWindowFlags(Qt::Tool | Qt::FramelessWindowHint |
+                               Qt::WindowStaysOnTopHint |
+                               Qt::WindowTransparentForInput |
+                               Qt::WindowDoesNotAcceptFocus);
+                setAttribute(Qt::WA_TranslucentBackground, true);
+                setAttribute(Qt::WA_NoSystemBackground, true);
+                setAttribute(Qt::WA_TransparentForMouseEvents, true);
+                setAttribute(Qt::WA_ShowWithoutActivating, true);
+            }
+        } else if (win && (parentWidget() != win ||
+                           testAttribute(Qt::WA_TranslucentBackground))) {
+            hide();
+            setParent(win);
+            setAttribute(Qt::WA_TranslucentBackground, false);
+            setAttribute(Qt::WA_NoSystemBackground, true);
+        }
+    }
+    QRect previewBounds() const { return bounds(); }
+    bool alphaBacking() const {
+        // Nothing painted behind the image in either mode: child mode
+        // relies on no autofill, screen mode on the translucent window.
+        return !autoFillBackground() &&
+               (parentWidget() || testAttribute(Qt::WA_TranslucentBackground));
     }
 protected:
     void paintEvent(QPaintEvent *) override {
@@ -2262,9 +2294,20 @@ public:
         setFixedSize(pm.size());
         placeAt(m_anchorCursor);
     }
-    // Preview is locked inside the Photon window, never outside it.
+    // Bounds the preview is sized/placed within: the Photon window
+    // (default), or the full screen under the cursor when unbound.
     QRect bounds() const {
+        if (!g_previewWindowBounds) {
+            QPoint at = m_anchorCursor.isNull() ? QCursor::pos()
+                                                : m_anchorCursor;
+            QScreen *scr = QGuiApplication::screenAt(at);
+            if (!scr && m_host) scr = m_host->screen();
+            if (!scr) scr = QGuiApplication::primaryScreen();
+            return scr->geometry(); // total screen, not available area
+        }
         if (m_anchor.isValid() && m_anchor.width() > 100) return m_anchor;
+        if (m_host)
+            return QRect(m_host->mapToGlobal(QPoint(0, 0)), m_host->size());
         return QGuiApplication::primaryScreen()->availableGeometry();
     }
     QSize capSize(int barH = 0) const {
@@ -2689,6 +2732,7 @@ private:
     QString m_path, m_name;
     QRect m_anchor;
     QPoint m_anchorCursor;
+    QWidget *m_host = nullptr;
 };
 
 // --------------------------------------------------------------- F4 terminal
@@ -9493,6 +9537,7 @@ public:
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
+        g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
         g_ocrMode = settings.value("ocrMode", 0).toInt();
@@ -10840,6 +10885,15 @@ private:
             g_previewFill = on;
             QSettings().setValue("previewFill", on);
         });
+        QAction *boundsAct = viewMenu->addAction("Bound Preview to Window");
+        boundsAct->setCheckable(true);
+        boundsAct->setChecked(g_previewWindowBounds);
+        connect(boundsAct, &QAction::toggled, this, [this](bool on) {
+            g_previewWindowBounds = on;
+            QSettings().setValue("previewWindowBounds", on);
+            // Dismiss any visible preview; next hover uses new bounds.
+            forEachView([](FileView *fv) { fv->closePreviewNow(); });
+        });
         QAction *infoAct = viewMenu->addAction("Preview Information (P)");
         infoAct->setCheckable(true);
         infoAct->setChecked(g_previewInfo);
@@ -11831,6 +11885,53 @@ int main(int argc, char **argv) {
             bool reset = mpv.videoSize().isEmpty();
             check(geom && gate && reset,
                   "mpv render geometry clamped, hw gate, dims reset");
+        }
+        // Preview bounds toggle: window rect vs full screen, alpha
+        // backing in both modes.
+        {
+            QString img = tmp.path() + "/big.png";
+            QImage big(2400, 1600, QImage::Format_ARGB32);
+            big.fill(QColor(200, 40, 40, 128));
+            big.save(img);
+            QWidget host;
+            host.resize(640, 480);
+            host.move(60, 60);
+            host.show();
+            QCoreApplication::processEvents();
+            QRect winRect(host.mapToGlobal(QPoint(0, 0)), host.size());
+            QRect screenRect = QGuiApplication::primaryScreen()->geometry();
+            HoverPreview pv;
+            bool saved = g_previewWindowBounds;
+            g_previewWindowBounds = true;
+            pv.attachTo(&host);
+            pv.setAnchor(winRect);
+            pv.showImage(img, QPixmap(), winRect.center());
+            QCoreApplication::processEvents();
+            QRect inWin(host.mapToGlobal(pv.pos()), pv.size());
+            bool winOk = pv.parentWidget() == &host &&
+                         pv.previewBounds() == winRect &&
+                         winRect.contains(inWin) && pv.alphaBacking();
+            pv.closePreview();
+            g_previewWindowBounds = false;
+            pv.attachTo(&host);
+            pv.setAnchor(winRect);
+            pv.showImage(img, QPixmap(), winRect.center());
+            QCoreApplication::processEvents();
+            bool scrOk = !pv.parentWidget() &&
+                         pv.previewBounds() == screenRect &&
+                         screenRect.contains(pv.geometry()) &&
+                         pv.width() > winRect.width() && pv.alphaBacking() &&
+                         pv.testAttribute(Qt::WA_TranslucentBackground);
+            printf("[preview-bounds] window %dx%d preview %dx%d | "
+                   "screen %dx%d preview %dx%d\n",
+                   winRect.width(), winRect.height(),
+                   inWin.width(), inWin.height(),
+                   screenRect.width(), screenRect.height(),
+                   pv.width(), pv.height());
+            pv.closePreview();
+            g_previewWindowBounds = saved;
+            check(winOk && scrOk,
+                  "preview bounds toggle window vs screen, alpha kept");
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
