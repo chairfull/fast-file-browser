@@ -136,6 +136,7 @@ static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_previewWindowBounds = true; // View toggle: bound preview to window vs screen
+static bool g_scrollBars = false; // View toggle: scroll bars (off = wheel/keys only)
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
 static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
@@ -4524,7 +4525,7 @@ public:
         m_brainLabel->setToolTip("Indexing state for this pane's folder");
         m_paneColorBtn = new QPushButton("🎨", m_filterBar);
         m_paneColorBtn->setFixedWidth(34);
-        m_paneColorBtn->setStyleSheet("background:transparent;border:2px solid red;padding:0;");
+        m_paneColorBtn->setStyleSheet("background:transparent;border:2px solid palette(mid);padding:0;");
         m_paneColorBtn->setCheckable(true);
         m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
         m_paneColorBtn->setToolTip("Colour filter for this pane");
@@ -4762,13 +4763,16 @@ public:
         m_paneColorBtn->setChecked(on);
         m_paneColorBtn->setText("🎨");
         m_paneColorBtn->setFixedWidth(34);
-        // Swatch via background; red border when none. (css carries the
-        // actual colour; it must not overwrite the border.)
+        // Swatch via background when a colour is active. (css carries
+        // the actual colour; it must not overwrite the border.)
         m_paneColorBtn->setStyleSheet(on
             ? css + "border:2px solid palette(mid);padding:0;"
-            : "background:transparent;border:2px solid red;padding:0;");
+            : "background:transparent;border:2px solid palette(mid);padding:0;");
     }
     QPushButton *paneColorBtn() const { return m_paneColorBtn; }
+    void setScrollBarsVisible(bool on) { g_scrollBars = on; updateScroll(); }
+    bool scrollBarsVisible() const { return m_scroll->isVisible(); }
+    int scrollBarWidth() const { return m_scroll->width(); }
     int entryCount() const { return m_entries.size(); }
     int hiddenDotCount() const { return m_hiddenDotFiles; }
     int embDone() const { return m_embDone; }
@@ -6203,7 +6207,8 @@ protected:
         *last = qMin(n, (lastRow + 1) * colsN);
     }
     void updateScroll() {
-        m_scroll->setGeometry(width() - 14, 0, 14, qMax(0, height() - 32));
+        m_scroll->setVisible(g_scrollBars);
+        m_scroll->setGeometry(width() - 8, 0, 8, qMax(0, height() - 32));
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
         m_scroll->setPageStep(qMax(1, height() - 32));
         m_scroll->setSingleStep(m_grid ? 120 : 25);
@@ -8574,9 +8579,10 @@ private:
 };
 
 
-// ---------------------------------------------------------------- places bar
-// Dolphin-style sidebar: standard places, KDE bookmarks (user-places.xbel),
-// mounted drives, and SiriKali/FUSE encrypted mounts.
+// ---------------------------------------------------------------- places
+// Gathered fresh for the tab right-click Places submenu: standard
+// places, KDE bookmarks (user-places.xbel), mounted drives, and
+// SiriKali/FUSE encrypted mounts. (No sidebar.)
 class PlacesPanel : public QListWidget {
     Q_OBJECT
 public:
@@ -9153,7 +9159,7 @@ public:
         }
         if (parentWidget()) setGeometry(parentWidget()->rect());
         QTimer::singleShot(0, this, [this] { renderImage(); }); // layout settled
-        // (parent is the main window: full coverage incl. Places/toolbar)
+        // (parent is the main window: full coverage incl. toolbar)
         show();
         raise();
         setFocus();
@@ -9523,11 +9529,107 @@ public:
     void clearColorFilter() {
         m_colorBucket = -1;
         m_colorBtn->setChecked(false);
-        m_colorBtn->setText("🎨 Colour");
+        m_colorBtn->setText("🎨");
         m_colorBtn->setStyleSheet("");
         FileView *t = m_colorTarget ? m_colorTarget : view();
         t->setColorFilter(-1, 0.15f, "");
         t->setPaneColorState(false, "", "");
+    }
+    // "Go to Folder" resolution: ~ expands, a file goes to its folder,
+    // anything missing is an error and navigates nowhere.
+    static QString resolveGoToFolder(QString input, QString *error = nullptr) {
+        QString t = input.trimmed();
+        if (t == "~") t = QDir::homePath();
+        else if (t.startsWith("~/")) t = QDir::homePath() + t.mid(1);
+        QString clean = QDir::cleanPath(QFileInfo(t).absoluteFilePath());
+        QFileInfo fi(clean);
+        if (fi.isDir()) return clean;
+        if (fi.isFile()) return fi.absolutePath();
+        if (error) *error = "Not found: " + clean;
+        return QString();
+    }
+    bool goToFolderPath(const QString &input, FileView *target = nullptr) {
+        QString err;
+        QString dest = resolveGoToFolder(input, &err);
+        if (dest.isEmpty()) { statusBar()->showMessage(err, 3000); return false; }
+        FileView *v = target ? target : view();
+        m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
+        m_activeTabs->setCurrentWidget(v);
+        v->navigate(dest);
+        v->setFocus();
+        syncChrome();
+        return true;
+    }
+    void showGoToFolder(FileView *target = nullptr) {
+        FileView *v = target ? target : view();
+        auto *dlg = new QDialog(this);
+        dlg->setObjectName("goToFolderDialog");
+        dlg->setWindowTitle("Go to Folder");
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        auto *lay = new QVBoxLayout(dlg);
+        auto *edit = new QLineEdit(v->dir(), dlg);
+        edit->setObjectName("goToFolderEdit");
+        edit->setMinimumWidth(420);
+        edit->selectAll();
+        auto *err = new QLabel(dlg);
+        err->setObjectName("goToFolderError");
+        err->setStyleSheet("color: palette(mid);");
+        err->hide();
+        auto *buttons = new QDialogButtonBox(
+            QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+        lay->addWidget(edit);
+        lay->addWidget(err);
+        lay->addWidget(buttons);
+        auto tryGo = [this, dlg, edit, err, v] {
+            QString e;
+            if (resolveGoToFolder(edit->text(), &e).isEmpty()) {
+                err->setText(e); err->show(); edit->setFocus(); edit->selectAll();
+                return;
+            }
+            dlg->accept();
+            goToFolderPath(edit->text(), v);
+        };
+        connect(edit, &QLineEdit::returnPressed, dlg, tryGo);
+        connect(buttons, &QDialogButtonBox::accepted, dlg, tryGo);
+        connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+        dlg->show();
+        edit->setFocus();
+        edit->selectAll();
+    }
+    void navigatePlace(const QString &path, FileView *v, QTabWidget *tw) {
+        m_activeTabs = tw;
+        if (path == "photon://pinboard") {
+            addTab(QDir::homePath(), tw);
+            if (view()) view()->openPinboard();
+        } else if (QGuiApplication::keyboardModifiers() & Qt::ControlModifier) {
+            addTab(path, tw);
+        } else if (v && !v->pinboardName().isEmpty()) {
+            addTab(path, tw);
+        } else if (v) {
+            tw->setCurrentWidget(v);
+            v->navigate(path);
+            v->setFocus();
+        }
+        syncChrome();
+    }
+    QMenu *buildPlacesMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
+        auto *menu = new QMenu("Places", parent);
+        menu->setObjectName("placesMenu");
+        for (const auto &row : PlacesPanel::gatherPlaces()) {
+            if (row.header) {
+                menu->addSection(row.text);
+                continue;
+            }
+            QAction *a = menu->addAction(row.icon + "  " + row.text);
+            a->setToolTip(row.path == "photon://pinboard"
+                              ? QString("Pinned files (Ctrl+B)") : row.path);
+            a->setCheckable(true);
+            a->setChecked(v && v->dir() == row.path);
+            QString path = row.path;
+            connect(a, &QAction::triggered, this,
+                    [this, path, v, tw] { navigatePlace(path, v, tw); });
+        }
+        return menu;
     }
     explicit MainWindow(const QString &startDir) {
         setWindowTitle("Photon");
@@ -9538,6 +9640,7 @@ public:
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
+        g_scrollBars = settings.value("scrollBars", false).toBool();
         g_indexingEnabled = settings.value("indexingEnabled", true).toBool();
         g_indexPauseMs = settings.value("indexPauseMs", 250).toInt();
         g_ocrMode = settings.value("ocrMode", 0).toInt();
@@ -9556,23 +9659,11 @@ public:
 
         auto *toolbar = addToolBar("main");
         toolbar->setMovable(false);
-        toolbar->addAction("←", this, [this] { view()->goBack(); });
-        toolbar->addAction("→", this, [this] { view()->goForward(); });
-        toolbar->addAction("↑", this, [this] { view()->goUp(); });
         m_crumbs = new QWidget(this);
         m_crumbLayout = new QHBoxLayout(m_crumbs);
         m_crumbLayout->setContentsMargins(4, 0, 4, 0);
         m_crumbLayout->setSpacing(2);
         toolbar->addWidget(m_crumbs);
-        m_pathEdit = new QLineEdit(this);
-        m_pathEdit->setPlaceholderText("Path (Ctrl+L)");
-        m_pathEdit->setMinimumWidth(220);
-        toolbar->addWidget(m_pathEdit);
-        connect(m_pathEdit, &QLineEdit::returnPressed, this, [this] {
-            QString p = QDir::cleanPath(m_pathEdit->text().replace("~", QDir::homePath()));
-            if (QFileInfo(p).isDir()) { view()->navigate(p); view()->setFocus(); }
-            else statusBar()->showMessage("Not a directory: " + p, 3000);
-        });
         m_searchEdit = new QLineEdit(this);
         m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
         m_searchEdit->setMinimumWidth(180);
@@ -9660,30 +9751,7 @@ public:
         vsplit->addWidget(m_paneSplit);
         vsplit->addWidget(m_terminal);
         vsplit->setStretchFactor(0, 1);
-        m_places = new PlacesPanel(this);
-        connect(m_places, &PlacesPanel::navigateTo, this, [this](const QString &p) {
-            if (p == "photon://pinboard") {
-                addTab(QDir::homePath());
-                if (view()) view()->openPinboard();
-            } else if (m_tabs->count() == 0 && m_tabs2->count() == 0) addTab(p, m_tabs);
-            else if (view() && !view()->pinboardName().isEmpty()) addTab(p);
-            else { view()->navigate(p); view()->setFocus(); }
-        });
-        connect(m_places, &PlacesPanel::openInNewTab, this, [this](const QString &p) { addTab(p); });
-        auto *hsplit = new QSplitter(Qt::Horizontal, this);
-        hsplit->setHandleWidth(3);
-        vsplit->setHandleWidth(3);
-        hsplit->addWidget(m_places);
-        hsplit->addWidget(vsplit);
-        hsplit->setStretchFactor(0, 0);
-        hsplit->setStretchFactor(1, 1);
-        hsplit->setCollapsible(0, false);
-        int placesW = QSettings().value("placesWidth", 185).toInt();
-        hsplit->setSizes({placesW, 1100});
-        connect(hsplit, &QSplitter::splitterMoved, this, [hsplit] {
-            QSettings().setValue("placesWidth", hsplit->sizes().value(0));
-        });
-        setCentralWidget(hsplit);
+        setCentralWidget(vsplit);
 
         // Always-visible bottom line: filter, search, colour.
         m_filterEdit->hide();
@@ -9695,7 +9763,7 @@ public:
         connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
         statusBar()->addPermanentWidget(m_simChip, 0);
         m_colorBtn->hide();
-        auto *splitBtn = new QPushButton("◫ Split", this);
+        auto *splitBtn = new QPushButton("◫", this);
         splitBtn->setToolTip("Split view (Ctrl+\\)");
         connect(splitBtn, &QPushButton::clicked, this, [this] { toggleSplit(); });
         statusBar()->addPermanentWidget(splitBtn, 0);
@@ -9723,7 +9791,7 @@ public:
                 !QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp);
             if (!bad) {
                 QWidget *w = QApplication::widgetAt(cp);
-                // Over filter bar / places / toolbar / status: no preview.
+                // Over filter bar / toolbar / status: no preview.
                 bool overGrid = false;
                 for (QWidget *a = w; a; a = a->parentWidget())
                     if (qobject_cast<FileView *>(a)) { overGrid = true; break; }
@@ -9735,7 +9803,7 @@ public:
         previewGuard->start(150);
         // A folder argument must open that folder: previously a
         // non-home startDir added no tab at all, leaving a totally
-        // empty window (Places sidebar only).
+        // empty window (no tab at all).
         if (startDir != QDir::homePath())
             addTab(startDir);
         else if (!restoreSession())
@@ -9836,14 +9904,20 @@ public:
         tw->setMovable(true);
         tw->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
         tw->tabBar()->installEventFilter(this);
-        connect(tw->tabBar(), &QTabBar::tabBarClicked, this, [this, tw] {
-            m_activeTabs = tw; syncChrome();
+        connect(tw->tabBar(), &QTabBar::tabBarClicked, this, [this, tw](int idx) {
+            m_activeTabs = tw;
+            if (auto *v = qobject_cast<FileView *>(tw->widget(idx))) v->setFocus();
+            syncChrome();
         });
         connect(tw->tabBar(), &QWidget::customContextMenuRequested, this, [this, tw](const QPoint &pos) {
             int idx = tw->tabBar()->tabAt(pos);
             if (idx < 0) return;
             auto *v = qobject_cast<FileView *>(tw->widget(idx));
             QMenu menu(this);
+            menu.addMenu(buildPlacesMenu(v, tw, &menu));
+            menu.addAction("Go to Folder…\tCtrl+L", this,
+                           [this, v] { showGoToFolder(v); });
+            menu.addSeparator();
             if (v && !v->personEmb().isEmpty()) {
                 menu.addAction("👤 Rename Person…", this, [this, tw, idx, v] {
                     QString cur = tw->tabText(idx);
@@ -10032,10 +10106,12 @@ public:
             }
         }
         if (ev->type() == QEvent::MouseButtonPress) {
-            if (auto *v = qobject_cast<FileView *>(obj)) {
-                m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
-                syncChrome();
-            }
+            for (QWidget *w = qobject_cast<QWidget *>(obj); w; w = w->parentWidget())
+                if (auto *v = qobject_cast<FileView *>(w)) {
+                    m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
+                    syncChrome();
+                    break;
+                }
         }
         return false;
     }
@@ -10077,7 +10153,7 @@ public:
         connect(v, &FileView::focusRequested, this, [this, v](const Entry &e) {
             v->closePreviewIfAny();
             if (!m_focus) {
-                m_focus = new FocusOverlay(this); // covers Places too
+                m_focus = new FocusOverlay(this); // covers the whole window
                 connect(m_focus, &FocusOverlay::regionSearch, this,
                         [this](const QImage &region, const QString &path) {
                             view()->setSimilarityImage(region, path);
@@ -10257,8 +10333,6 @@ private:
         }
         setWindowTitle(dirs.isEmpty() ? "Photon" : dirs.join(", ") + " — Photon");
         if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
-        m_pathEdit->setText(path);
-        if (m_places) m_places->highlight(path);
         while (auto *item = m_crumbLayout->takeAt(0)) { delete item->widget(); delete item; }
         QStringList parts = path.split('/', Qt::SkipEmptyParts);
         auto addCrumb = [&](const QString &label, const QString &target) {
@@ -10300,6 +10374,32 @@ protected:
             ? QString("Nothing indexing right now") : lines.join("\n"));
     }
     bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (ev->type() == QEvent::KeyPress && m_tabs && view()) {
+            auto *k = static_cast<QKeyEvent *>(ev);
+            bool alt = k->modifiers() & Qt::AltModifier;
+            bool nav = k->key() == Qt::Key_Backspace ||
+                       (alt && (k->key() == Qt::Key_Left ||
+                                k->key() == Qt::Key_Right ||
+                                k->key() == Qt::Key_Up));
+            QWidget *fw = QApplication::focusWidget();
+            bool inWindow = fw && (fw == this || isAncestorOf(fw));
+            bool editing = fw && (qobject_cast<QLineEdit *>(fw) ||
+                                  qobject_cast<QTextEdit *>(fw) ||
+                                  qobject_cast<QPlainTextEdit *>(fw) ||
+                                  qobject_cast<QSpinBox *>(fw) ||
+                                  qobject_cast<QComboBox *>(fw));
+            bool inDialog = false;
+            for (QWidget *w = fw; w; w = w->parentWidget())
+                if (qobject_cast<QDialog *>(w)) { inDialog = true; break; }
+            if (nav && inWindow && !editing && !inDialog &&
+                !QApplication::activePopupWidget()) {
+                if (k->key() == Qt::Key_Backspace) view()->goUp();
+                else if (k->key() == Qt::Key_Left) view()->goBack();
+                else if (k->key() == Qt::Key_Right) view()->goForward();
+                else view()->goUp();
+                return true;
+            }
+        }
         if (obj == m_embLabel && ev->type() == QEvent::Enter) refreshEmbTooltip();
         if (handlePaneEvent(obj, ev)) return true;
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
@@ -10347,7 +10447,8 @@ private:
         if (m_iconsBtn) {
             QSignalBlocker b(m_iconsBtn);
             m_iconsBtn->setChecked(on);
-            m_iconsBtn->setText(on ? "🖼 Icons" : "🖼 Icons off");
+            m_iconsBtn->setText("🖼");
+            m_iconsBtn->setToolTip(on ? "Icons (F3)" : "Icons off (F3)");
         }
         if (m_iconsAct) {
             QSignalBlocker b(m_iconsAct);
@@ -10361,6 +10462,8 @@ private:
         if (m_hwBtn) {
             QSignalBlocker b(m_hwBtn);
             m_hwBtn->setChecked(on);
+            m_hwBtn->setToolTip(on ? "Hardware Video Decode"
+                                   : "Hardware Video Decode off");
         }
         if (m_hwAct) {
             QSignalBlocker b(m_hwAct);
@@ -10901,9 +11004,13 @@ private:
             g_previewInfo = on;
             QSettings().setValue("previewInfo", on);
         });
-        viewMenu->addAction("Places Sidebar", QKeySequence("F9"), this, [this] {
-            m_places->setVisible(!m_places->isVisible());
-            if (m_places->isVisible()) m_places->refresh();
+        QAction *scrollAct = viewMenu->addAction("Scroll Bars");
+        scrollAct->setCheckable(true);
+        scrollAct->setChecked(g_scrollBars);
+        connect(scrollAct, &QAction::toggled, this, [this](bool on) {
+            g_scrollBars = on;
+            QSettings("photon", "photon").setValue("scrollBars", on);
+            forEachView([on](FileView *fv) { fv->setScrollBarsVisible(on); });
         });
         viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
                             [this] { m_terminal->toggle(view()->dir()); });
@@ -10921,9 +11028,8 @@ private:
                 applyTheme(name);
             });
         }
-        viewMenu->addAction("Focus Path", QKeySequence("Ctrl+L"), this, [this] {
-            m_pathEdit->setFocus(); m_pathEdit->selectAll();
-        });
+        viewMenu->addAction("Go to Folder…", QKeySequence("Ctrl+L"), this,
+                            [this] { showGoToFolder(); });
         viewMenu->addAction("Filter", QKeySequence("Ctrl+I"), this, [this] {
             if (view()) view()->focusPaneFilter();
         });
@@ -10933,48 +11039,56 @@ private:
         // Quick sound toggle right in the menu bar (not a dropdown):
         // ON = preview audio loads and plays (music/SFX auditioning),
         // OFF = audio track never loaded, previews snappier.
-        auto *soundBtn = new QPushButton(g_soundEnabled ? "🔊 Sound" : "🔇 Muted", this);
+        auto *soundBtn = new QPushButton(g_soundEnabled ? "🔊" : "🔇", this);
+        soundBtn->setObjectName("soundBtn");
         soundBtn->setCheckable(true);
         soundBtn->setChecked(g_soundEnabled);
         soundBtn->setFlat(true);
         soundBtn->setFocusPolicy(Qt::NoFocus);
-        soundBtn->setToolTip("Preview audio: ON loads and plays it (music/SFX auditioning), "
-                             "OFF never loads the audio track (snappier previews)");
+        soundBtn->setToolTip(g_soundEnabled ? "Sound — preview audio on"
+                                            : "Muted — preview audio off");
         connect(soundBtn, &QPushButton::toggled, this, [soundBtn](bool on) {
             g_soundEnabled = on;
-            soundBtn->setText(on ? "🔊 Sound" : "🔇 Muted");
+            soundBtn->setText(on ? "🔊" : "🔇");
+            soundBtn->setToolTip(on ? "Sound — preview audio on"
+                                    : "Muted — preview audio off");
             QSettings("photon", "photon").setValue("sound", on);
         });
-        auto *indexBtn = new QPushButton(
-            g_indexingEnabled ? "🧠 Indexing" : "🧠 Indexing off", this);
+        auto *indexBtn = new QPushButton("🧠", this);
+        indexBtn->setObjectName("indexBtn");
         indexBtn->setCheckable(true);
         indexBtn->setChecked(g_indexingEnabled);
         indexBtn->setFlat(true);
         indexBtn->setFocusPolicy(Qt::NoFocus);
-        indexBtn->setToolTip("Background indexing (embeddings/OCR). "
-                             "Off stops it immediately; cached data still works.");
+        indexBtn->setToolTip(g_indexingEnabled ? "Indexing"
+                                               : "Indexing off");
         connect(indexBtn, &QPushButton::toggled, this, [this, indexBtn](bool on) {
             g_indexingEnabled = on;
-            indexBtn->setText(on ? "🧠 Indexing" : "🧠 Indexing off");
+            indexBtn->setToolTip(on ? "Indexing" : "Indexing off");
             QSettings("photon", "photon").setValue("indexingEnabled", on);
             forEachView([on](FileView *fv) {
                 if (on) fv->queueEmbeddings(); else fv->stopIndexing();
             });
             if (!on) QTimer::singleShot(2000, this, [this] { maybeUnloadModels(); });
         });
-        m_iconsBtn = new QPushButton(g_iconsEnabled ? "🖼 Icons" : "🖼 Icons off", this);
+        m_iconsBtn = new QPushButton("🖼", this);
+        m_iconsBtn->setObjectName("iconsBtn");
         m_iconsBtn->setCheckable(true);
         m_iconsBtn->setChecked(g_iconsEnabled);
         m_iconsBtn->setFlat(true);
         m_iconsBtn->setFocusPolicy(Qt::NoFocus);
+        m_iconsBtn->setToolTip(g_iconsEnabled ? "Icons (F3)" : "Icons off (F3)");
         connect(m_iconsBtn, &QPushButton::toggled, this, [this](bool on) {
             setIconsEnabled(on);
         });
-        m_hwBtn = new QPushButton("HW decode", this);
+        m_hwBtn = new QPushButton("⚡", this);
+        m_hwBtn->setObjectName("hwBtn");
         m_hwBtn->setCheckable(true);
         m_hwBtn->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
         m_hwBtn->setFlat(true);
         m_hwBtn->setFocusPolicy(Qt::NoFocus);
+        m_hwBtn->setToolTip(m_hwBtn->isChecked() ? "Hardware Video Decode"
+                                                 : "Hardware Video Decode off");
         connect(m_hwBtn, &QPushButton::toggled, this, [this](bool on) {
             setHwDecode(on);
         });
@@ -10982,6 +11096,8 @@ private:
         auto *cornerLay = new QHBoxLayout(corner);
         cornerLay->setContentsMargins(0, 0, 0, 0);
         cornerLay->setSpacing(2);
+        for (QPushButton *b : {indexBtn, m_iconsBtn, m_hwBtn, soundBtn})
+            b->setFixedWidth(34);
         cornerLay->addWidget(indexBtn);
         cornerLay->addWidget(m_iconsBtn);
         cornerLay->addWidget(m_hwBtn);
@@ -11008,10 +11124,9 @@ private:
     QTabWidget *m_tabDragSource = nullptr;
     QWidget *m_crumbs;
     QHBoxLayout *m_crumbLayout;
-    QLineEdit *m_pathEdit, *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
+    QLineEdit *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
-    PlacesPanel *m_places = nullptr;
     QPushButton *m_colorBtn = nullptr;
     QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr;
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
@@ -11932,6 +12047,217 @@ int main(int argc, char **argv) {
             g_previewWindowBounds = saved;
             check(winOk && scrOk,
                   "preview bounds toggle window vs screen, alpha kept");
+        }
+
+        // UI space batch 2026-12-24: no Places/address/arrows chrome,
+        // nav keys act on the active pane only, Places + Go to Folder
+        // live in the tab menu, scroll bars off by default.
+        {
+            auto pumpUntil = [](auto pred, int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    if (pred()) return true;
+                    QThread::msleep(5);
+                }
+                return pred();
+            };
+            QString ui = tmp.path() + "/ui";
+            QDir().mkpath(ui + "/left/inner");
+            QDir().mkpath(ui + "/right/inner");
+            write(ui + "/left/inner/a.txt", "a");
+            write(ui + "/right/inner/b.txt", "b");
+            QSettings("photon", "photon").remove("scrollBars");
+            g_scrollBars = false;
+            MainWindow win(ui + "/left/inner");
+            win.resize(1280, 820);
+            win.show();
+            QCoreApplication::processEvents();
+            auto tabs = win.findChildren<QTabWidget *>();
+            FileView *left = nullptr, *right = nullptr;
+            for (QAction *a : win.findChildren<QAction *>())
+                if (a->text() == "Split View") a->trigger();
+            QCoreApplication::processEvents();
+            tabs = win.findChildren<QTabWidget *>();
+            if (tabs.size() >= 2) {
+                left = qobject_cast<FileView *>(tabs[0]->currentWidget());
+                right = qobject_cast<FileView *>(tabs[1]->currentWidget());
+            }
+            bool splitOk = left && right;
+            if (splitOk) {
+                left->navigate(ui + "/left/inner", false);
+                right->navigate(ui + "/right/inner", false);
+                pumpUntil([&] { return left->dir() == ui + "/left/inner" &&
+                                       right->dir() == ui + "/right/inner"; }, 5000);
+                // Right pane active (mouse press), keyboard focus left
+                // behind on the left: Backspace must move RIGHT up.
+                QMouseEvent press(QEvent::MouseButtonPress, QPointF(10, 10),
+                                  QPointF(10, 10), Qt::LeftButton,
+                                  Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(right, &press);
+                left->setFocus();
+                QCoreApplication::processEvents();
+                QKeyEvent bs(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+                QApplication::sendEvent(left, &bs);
+                bool routed = pumpUntil([&] {
+                    return right->dir() == ui + "/right" &&
+                           left->dir() == ui + "/left/inner";
+                }, 5000);
+                // Alt+Left back, Alt+Right forward, Alt+Up parent —
+                // still the active (right) pane.
+                auto altKey = [&](Qt::Key k) {
+                    QKeyEvent e(QEvent::KeyPress, k, Qt::AltModifier);
+                    QApplication::sendEvent(left, &e);
+                };
+                altKey(Qt::Key_Left);
+                bool back = pumpUntil([&] { return right->dir() == ui + "/right/inner"; }, 5000);
+                altKey(Qt::Key_Right);
+                bool fwd = pumpUntil([&] { return right->dir() == ui + "/right"; }, 5000);
+                altKey(Qt::Key_Up);
+                bool up = pumpUntil([&] { return right->dir() == ui; }, 5000);
+                check(routed && back && fwd && up &&
+                      left->dir() == ui + "/left/inner",
+                      "backspace/alt-arrows act on active pane only");
+                // Text field keeps Backspace as editing.
+                QLineEdit *filter = nullptr;
+                for (QLineEdit *e : right->findChildren<QLineEdit *>()) filter = e;
+                bool editOk = false;
+                if (filter) {
+                    filter->setText("abc");
+                    filter->setFocus();
+                    filter->setCursorPosition(3);
+                    QCoreApplication::processEvents();
+                    QKeyEvent bs2(QEvent::KeyPress, Qt::Key_Backspace, Qt::NoModifier);
+                    QApplication::sendEvent(filter, &bs2);
+                    QCoreApplication::processEvents();
+                    editOk = filter->text() == "ab" && right->dir() == ui;
+                    filter->clear();
+                }
+                check(editOk, "backspace edits text in filter field");
+            } else {
+                check(false, "backspace/alt-arrows act on active pane only");
+                check(false, "backspace edits text in filter field");
+            }
+            // Chrome gone, corner buttons emoji-only with tooltips.
+            bool noPlaces = win.findChildren<PlacesPanel *>().isEmpty();
+            bool emojiOnly = true;
+            for (const char *name : {"indexBtn", "iconsBtn", "hwBtn", "soundBtn"}) {
+                auto *b = win.findChild<QPushButton *>(name);
+                emojiOnly &= b && !b->text().isEmpty() &&
+                             !b->text().contains(QRegularExpression("[A-Za-z]")) &&
+                             !b->toolTip().isEmpty();
+            }
+            bool noArrows = true;
+            for (QAction *a : win.findChildren<QAction *>())
+                if (a->text() == "←" || a->text() == "→" || a->text() == "↑")
+                    noArrows = false;
+            check(noPlaces && emojiOnly && noArrows,
+                  "places bar/arrows gone, corner buttons emoji+tooltip");
+            // Scroll bars: default off, toggle persists, narrow when on.
+            QAction *scrollAct = nullptr;
+            for (QAction *a : win.findChildren<QAction *>())
+                if (a->text() == "Scroll Bars") scrollAct = a;
+            bool scrollDefault = scrollAct && !scrollAct->isChecked() &&
+                                 left && !left->scrollBarsVisible();
+            bool scrollOn = false;
+            if (scrollAct && left) {
+                scrollAct->setChecked(true);
+                QCoreApplication::processEvents();
+                scrollOn = left->scrollBarsVisible() &&
+                           left->scrollBarWidth() == 8 &&
+                           QSettings("photon", "photon").value("scrollBars").toBool();
+                scrollAct->setChecked(false);
+                QCoreApplication::processEvents();
+            }
+            check(scrollDefault && scrollOn,
+                  "scroll bars off by default, toggle persists, 8px");
+            // Palette button: no red border.
+            bool noRed = left && left->paneColorBtn() &&
+                         !left->paneColorBtn()->styleSheet().contains("red");
+            check(noRed, "palette button has no red box");
+            // Places menu destinations navigate the tab's pane.
+            bool placesOk = false;
+            if (left && tabs.size() >= 2) {
+                QMenu *places = win.buildPlacesMenu(left, tabs[0], &win);
+                QAction *home = nullptr;
+                for (QAction *a : places->actions())
+                    if (a->text().contains("Home")) home = a;
+                if (home) {
+                    home->trigger();
+                    placesOk = pumpUntil([&] {
+                        return left->dir() == QDir::homePath();
+                    }, 5000);
+                }
+                delete places;
+            }
+            check(placesOk, "places submenu navigates");
+            // Go to Folder: dir, file->folder, ~, missing stays.
+            QString err;
+            bool resolveOk =
+                MainWindow::resolveGoToFolder(ui + "/left") == ui + "/left" &&
+                MainWindow::resolveGoToFolder(ui + "/left/inner/a.txt") ==
+                    ui + "/left/inner" &&
+                MainWindow::resolveGoToFolder("~") == QDir::homePath() &&
+                MainWindow::resolveGoToFolder(ui + "/nope", &err).isEmpty() &&
+                !err.isEmpty();
+            bool popupOk = false;
+            if (left) {
+                left->navigate(ui + "/left", false);
+                pumpUntil([&] { return left->dir() == ui + "/left"; }, 5000);
+                win.showGoToFolder(left);
+                QCoreApplication::processEvents();
+                auto *dlg = win.findChild<QDialog *>("goToFolderDialog");
+                auto *edit = dlg ? dlg->findChild<QLineEdit *>("goToFolderEdit")
+                                 : nullptr;
+                if (dlg && edit) {
+                    bool prefilled = edit->text() == ui + "/left" &&
+                                     edit->selectedText() == edit->text();
+                    edit->setText(ui + "/missing-xyz");
+                    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+                    QApplication::sendEvent(edit, &enter);
+                    QCoreApplication::processEvents();
+                    auto *errLabel = dlg->findChild<QLabel *>("goToFolderError");
+                    bool stayed = dlg->isVisible() && errLabel &&
+                                  errLabel->isVisible() &&
+                                  left->dir() == ui + "/left";
+                    edit->setText(ui + "/right/inner");
+                    QApplication::sendEvent(edit, &enter);
+                    popupOk = prefilled && stayed &&
+                        pumpUntil([&] { return left->dir() == ui + "/right/inner"; },
+                                  5000);
+                }
+            }
+            check(resolveOk && popupOk, "go to folder popup resolves/stays");
+            if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
+                QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(dir);
+                win.grab().save(dir + "/after.png");
+                if (left && tabs.size() >= 2) {
+                    QMenu menu(&win);
+                    menu.addMenu(win.buildPlacesMenu(left, tabs[0], &menu));
+                    menu.addAction("Go to Folder…\tCtrl+L");
+                    menu.popup(win.mapToGlobal(QPoint(220, 90)));
+                    QCoreApplication::processEvents();
+                    menu.grab().save(dir + "/tab-menu.png");
+                    if (QAction *placesAct = menu.actions().value(0))
+                        if (QMenu *sub = placesAct->menu()) {
+                            sub->popup(menu.mapToGlobal(QPoint(menu.width(), 0)));
+                            QCoreApplication::processEvents();
+                            sub->grab().save(dir + "/places-menu.png");
+                            sub->close();
+                        }
+                    menu.close();
+                }
+                win.showGoToFolder(left);
+                QCoreApplication::processEvents();
+                if (auto *dlg = win.findChild<QDialog *>("goToFolderDialog")) {
+                    dlg->grab().save(dir + "/go-to-folder.png");
+                    dlg->close();
+                }
+                printf("[ui-space] shots in %s\n", qPrintable(dir));
+            }
+            printf("[ui-space] window 1280x820 placesW=185 addrMinW=220 "
+                   "arrows=3 scrollbar 14->8(off)\n");
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
