@@ -4,6 +4,7 @@
 // pack inside the directory (encrypted for free inside a gocryptfs vault,
 // immune to mount-point changes, never leaked to ~/.cache).
 #include <QApplication>
+#include <sys/resource.h>
 #include <QMainWindow>
 #include <QTabWidget>
 #include <QToolBar>
@@ -339,6 +340,8 @@ static std::atomic<int> g_indexPauseMs{250};
 static std::atomic<int> g_ocrMode{0};
 static std::atomic<bool> g_forceFaceRecheck{false};
 static std::atomic<int> g_thumbPending{0}; // icons first-class priority
+static std::atomic<qint64> g_thumbJobs{0}, g_thumbPackDecodes{0},
+    g_thumbGenerated{0}, g_thumbCacheHits{0}, g_thumbCoalesced{0};
 static QElapsedTimer g_bootClock; // started in main(), PHOTON_DEBUG timings
 static void dbgBoot(const char *what, const QString &extra = QString()) {
     if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -4774,6 +4777,11 @@ public:
     bool scrollBarsVisible() const { return m_scroll->isVisible(); }
     int scrollBarWidth() const { return m_scroll->width(); }
     int entryCount() const { return m_entries.size(); }
+    int loadedThumbCount() const {
+        int n = 0;
+        for (const auto &e : m_entries) if (!e.thumb.isNull()) ++n;
+        return n;
+    }
     int hiddenDotCount() const { return m_hiddenDotFiles; }
     int embDone() const { return m_embDone; }
     int embTotal() const { return m_embTotal; }
@@ -5821,6 +5829,16 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
         bool faceChecked = false; // record existed (even "[]")
     };
     bool m_embDeferred = false;
+    // One view owns embedding scan/inference per folder; a second
+    // tab on the same folder defers, then loads the cached records
+    // instead of duplicating inference. GUI-thread only.
+    static QHash<QString, QPointer<FileView>> &embOwners() {
+        static QHash<QString, QPointer<FileView>> m; return m;
+    }
+    bool embBusy() const {
+        return m_embIndexing || m_embPending.load() > 0 ||
+               m_embScanDir == m_dir;
+    }
     void queueEmbeddings(bool background = false) {
         if (m_searchMode || (!background && !isVisible())) return;
         // Visible cached thumbs first: embedding scan (pack parse +
@@ -5841,6 +5859,22 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                                                // (incl. zero-media folders)
         if (m_embIndexing) return; // jobs actually queued
         if (m_embScanDir == m_dir) return; // cache scan already running
+        {
+            auto &owners = embOwners();
+            FileView *owner = owners.value(m_dir).data();
+            if (owner && owner != this && owner->dir() == m_dir &&
+                owner->embBusy()) {
+                if (!m_embDeferred) {
+                    m_embDeferred = true;
+                    QTimer::singleShot(1000, this, [this, background] {
+                        m_embDeferred = false;
+                        queueEmbeddings(background);
+                    });
+                }
+                return;
+            }
+            owners.insert(m_dir, this);
+        }
         // Cached embeddings always load (sem:/labels/similarity work with
         // indexing off); only generating new ones is gated.
         QVector<EmbScanItem> items;
@@ -6698,6 +6732,116 @@ protected:
             e.tintCached = false;
         }
     }
+
+    // Decoded thumbs are shared across tabs: same folder in tab 2
+    // must not re-decode what tab 1 already paid for. GUI-thread
+    // only (QPixmap), LRU by bytes. In-flight jobs coalesce: later
+    // requesters wait on the first job instead of queueing a twin.
+    struct ThumbWaiter {
+        QPointer<FileView> view;
+        quint64 gen = 0;
+        QString name, path;
+        qint64 mtime = 0, size = 0;
+        bool force = false, searchMode = false;
+    };
+    struct SharedThumbs {
+        QHash<QString, QPixmap> cache;
+        QStringList order;
+        qint64 bytes = 0;
+        QHash<QString, QVector<ThumbWaiter>> inFlight;
+        QHash<QString, std::shared_ptr<std::atomic<int>>> waiters;
+    };
+    static SharedThumbs &sharedThumbs() { static SharedThumbs s; return s; }
+    static bool sharedThumbsOff() {
+        return qEnvironmentVariableIsSet("PHOTON_NO_SHARED_THUMBS");
+    }
+    static QString thumbKey(const QString &path, qint64 mtime, qint64 size,
+                            bool force, bool searchMode) {
+        return path + QChar(0x1f) + QString::number(mtime) + QChar(0x1f) +
+               QString::number(size) + QChar(0x1f) +
+               QString::number(thumbSizeSetting()) +
+               (force ? "|f" : "") + (searchMode ? "|s" : "");
+    }
+    static void sharedThumbInsert(const QString &key, const QPixmap &pm) {
+        if (sharedThumbsOff() || pm.isNull()) return;
+        auto &st = sharedThumbs();
+        auto it = st.cache.find(key);
+        if (it != st.cache.end()) {
+            st.bytes -= qint64(it->width()) * it->height() * 4;
+            st.order.removeAll(key);
+        }
+        st.cache.insert(key, pm);
+        st.order.append(key);
+        st.bytes += qint64(pm.width()) * pm.height() * 4;
+        const qint64 kCap = 128 * 1024 * 1024;
+        while (st.bytes > kCap && st.order.size() > 1) {
+            QString old = st.order.takeFirst();
+            auto oit = st.cache.find(old);
+            if (oit == st.cache.end()) continue;
+            st.bytes -= qint64(oit->width()) * oit->height() * 4;
+            st.cache.erase(oit);
+        }
+    }
+    static void applyThumb(const ThumbWaiter &w, const QPixmap &pm,
+                           const QByteArray &jpeg, bool generated,
+                           bool appendPack) {
+        FileView *v = w.view.data();
+        if (!v || w.gen != v->m_generation.load()) return;
+        if (generated && appendPack && !w.searchMode)
+            v->m_pack.appendAsync(w.name, w.mtime, w.size, jpeg);
+        if (w.force && generated) v->m_forceRegen.remove(w.path);
+        for (int i = 0; i < v->m_entries.size(); ++i) {
+            Entry &e = v->m_entries[i];
+            if (e.path == w.path && e.mtime == w.mtime) {
+                e.thumb = pm;
+                e.tintCached = false;
+                QRect r = v->cellRect(i).adjusted(-2, -2, 2, 2)
+                              .intersected(v->rect());
+                if (!r.isEmpty()) v->update(r);
+                break;
+            }
+        }
+    }
+    // GUI thread: fan a finished job out to every waiter, cache it.
+    static void finishThumbJob(const QString &key, const QImage &img,
+                               const QByteArray &jpeg, bool generated) {
+        auto &st = sharedThumbs();
+        QVector<ThumbWaiter> waiters = st.inFlight.take(key);
+        st.waiters.remove(key);
+        if (img.isNull()) {
+            for (const auto &w : waiters) {
+                FileView *v = w.view.data();
+                if (!v) continue;
+                for (auto &e : v->m_entries)
+                    if (e.path == w.path && e.mtime == w.mtime)
+                        e.thumbRequested = false;
+                if (!w.searchMode) {
+                    const QString failKey = w.path + QChar(0x1f) +
+                        QString::number(w.mtime) + QChar(0x1f) +
+                        QString::number(w.size);
+                    if (v->m_thumbFailed.size() >= 4096)
+                        v->m_thumbFailed.clear();
+                    v->m_thumbFailed.insert(failKey);
+                }
+            }
+            return;
+        }
+        QPixmap pm = QPixmap::fromImage(img);
+        // Cache under the plain key even if this was a force/search
+        // job: the decoded pixels are the same for everyone.
+        if (!waiters.isEmpty()) {
+            const auto &w0 = waiters.first();
+            sharedThumbInsert(thumbKey(w0.path, w0.mtime, w0.size,
+                                       false, false), pm);
+        }
+        bool appended = false;
+        for (const auto &w : waiters) {
+            bool append = generated && !appended && !w.searchMode &&
+                          w.view && w.gen == w.view->m_generation.load();
+            applyThumb(w, pm, jpeg, generated, append);
+            if (append) appended = true;
+        }
+    }
     void requestVisibleThumbs() {
         if (!isVisible()) return; // hidden restored tabs: no competing work
         evictOffscreenThumbs();
@@ -6788,12 +6932,49 @@ protected:
             const QString failKey = path + QChar(0x1f) + QString::number(mtime) +
                                     QChar(0x1f) + QString::number(size);
             if (!force && !searchMode && m_thumbFailed.contains(failKey)) continue;
+            const QString key = thumbKey(path, mtime, size, force, searchMode);
+            if (!sharedThumbsOff() && !force) {
+                auto &st = sharedThumbs();
+                auto cit = st.cache.find(thumbKey(path, mtime, size, false, false));
+                if (cit != st.cache.end()) {
+                    e.thumb = *cit;
+                    e.tintCached = false;
+                    ++g_thumbCacheHits;
+                    continue;
+                }
+                auto iit = st.inFlight.find(key);
+                if (iit != st.inFlight.end()) {
+                    iit->push_back({this, gen, name, path, mtime, size,
+                                    force, searchMode});
+                    if (auto wc = st.waiters.value(key)) ++(*wc);
+                    e.thumbRequested = true;
+                    ++g_thumbCoalesced;
+                    continue;
+                }
+            }
             e.thumbRequested = true;
-            ++g_thumbPending;
-            m_pool.start([this, gen, packCopy, packWasReady, name, path, mtime, size, kind, searchMode, force] {
+            ++g_thumbPending; ++g_thumbJobs;
+            auto extraWaiters = std::make_shared<std::atomic<int>>(0);
+            {
+                // Always register the owner waiter (fan-out target);
+                // PHOTON_NO_SHARED_THUMBS only disables lookup/coalesce.
+                auto &st = sharedThumbs();
+                st.inFlight.insert(key, {{this, gen, name, path, mtime,
+                                          size, force, searchMode}});
+                st.waiters.insert(key, extraWaiters);
+            }
+            m_pool.start([this, gen, packCopy, packWasReady, name, path, mtime, size, kind, searchMode, force, key, extraWaiters] {
                 struct Guard { ~Guard() { --g_thumbPending; } } guard;
-                if (!g_iconsEnabled) return; // toggled off while queued
-                if (gen != m_generation) return; // scrolled away: drop, don't generate
+                auto finish = [key](const QImage &im, const QByteArray &jp,
+                                     bool gen2) {
+                    QMetaObject::invokeMethod(qApp, [key, im, jp, gen2] {
+                        finishThumbJob(key, im, jp, gen2);
+                    }, Qt::QueuedConnection);
+                };
+                if (!g_iconsEnabled) { finish(QImage(), {}, false); return; }
+                if (gen != m_generation && extraWaiters->load() == 0) {
+                    finish(QImage(), {}, false); return;
+                } // scrolled away, nobody waiting: drop
                 QImage img;
                 PreviewPack thumbPack = packCopy;
                 if (searchMode) {
@@ -6803,9 +6984,11 @@ protected:
                     pack.load(QFileInfo(path).absolutePath());
                     // Pack keys are bare filenames; search entry names are rel paths.
                     img = pack.readThumb(QFileInfo(path).fileName(), mtime, size);
-                    if (img.isNull()) return;
+                    if (!img.isNull()) ++g_thumbPackDecodes;
+                    if (img.isNull()) { finish(QImage(), {}, false); return; }
                 } else if (!force) {
                     img = packCopy.readThumb(name, mtime, size);
+                    if (!img.isNull()) ++g_thumbPackDecodes;
                     if (img.isNull() && !packWasReady && kind != Kind::Dir) {
                         // Files-first listing queues icons before the pack
                         // index lands; packCopy is empty, so a miss here
@@ -6814,7 +6997,10 @@ protected:
                         // ffmpeg poster) is the slow startup path -- wait
                         // briefly for the index and recheck it instead.
                         for (int i = 0; i < 120 && !m_packReady.load(); ++i) {
-                            if (gen != m_generation) return; // scrolled away
+                            if (gen != m_generation &&
+                                extraWaiters->load() == 0) {
+                                finish(QImage(), {}, false); return;
+                            }
                             QThread::msleep(25);
                         }
                         if (m_packReady.load()) {
@@ -6823,6 +7009,7 @@ protected:
                                 thumbPack = m_pack;
                             }
                             img = thumbPack.readThumb(name, mtime, size);
+                            if (!img.isNull()) ++g_thumbPackDecodes;
                         }
                     }
                 }
@@ -6864,37 +7051,10 @@ protected:
                         : makeFolderThumb(path, 2, QSize(150, 118),
                                           &m_generation, gen);
                     generated = !img.isNull();
-                    if (generated) jpeg = toJpeg(img);
+                    if (generated) { ++g_thumbGenerated; jpeg = toJpeg(img); }
                 }
-                if (img.isNull()) {
-                    if (!searchMode) { // generation failure, not a pack miss
-                        const QString failKey = path + QChar(0x1f) +
-                            QString::number(mtime) + QChar(0x1f) +
-                            QString::number(size);
-                        QMetaObject::invokeMethod(this, [this, failKey] {
-                            if (m_thumbFailed.size() >= 4096) m_thumbFailed.clear();
-                            m_thumbFailed.insert(failKey);
-                        }, Qt::QueuedConnection);
-                    }
-                    return;
-                }
-                QMetaObject::invokeMethod(this, [this, gen, name, path, mtime, size, img, jpeg, generated, force] {
-                    if (gen != m_generation) return; // stale folder: drop, don't write
-                    if (generated) m_pack.appendAsync(name, mtime, size, jpeg);
-                    if (force && generated) m_forceRegen.remove(path);
-                    for (int i = 0; i < m_entries.size(); ++i) {
-                        Entry &e = m_entries[i];
-                        if (e.name == name && e.mtime == mtime) {
-                            if (e.thumb.isNull())
-                                dbgBoot("thumb landed", name);
-                            e.thumb = QPixmap::fromImage(img);
-                            e.tintCached = false;
-                            QRect r = cellRect(i).adjusted(-2, -2, 2, 2).intersected(rect());
-                            if (!r.isEmpty()) update(r);
-                            break;
-                        }
-                    }
-                }, Qt::QueuedConnection);
+                if (img.isNull()) { finish(QImage(), {}, false); return; }
+                finish(img, jpeg, generated);
             });
         }
     }
@@ -8407,6 +8567,18 @@ public:
     }
     void regeneratePreviews(bool textOnly) {
         int n = 0;
+        {
+            auto &st = sharedThumbs();
+            for (const QString &k : st.cache.keys())
+                for (const auto &e : m_entries)
+                    if (k.startsWith(e.path + QChar(0x1f))) {
+                        auto it = st.cache.find(k);
+                        st.bytes -= qint64(it->width()) * it->height() * 4;
+                        st.cache.erase(it);
+                        st.order.removeAll(k);
+                        break;
+                    }
+        }
         for (auto &e : m_entries) {
             if (textOnly && e.kind != Kind::Text) continue;
             if (e.kind == Kind::Other) continue;
@@ -12058,6 +12230,79 @@ int main(int argc, char **argv) {
                   "preview bounds toggle window vs screen, alpha kept");
         }
 
+
+        // Two tabs, same folder: tab 2 reuses tab 1's decoded thumbs
+        // (no pack re-decode, no regeneration), closing tab 1 keeps
+        // tab 2 working, a new file appears in both.
+        {
+            auto pumpUntil = [](auto pred, int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    if (pred()) return true;
+                    QThread::msleep(5);
+                }
+                return pred();
+            };
+            QString media = tmp.path() + "/media";
+            QDir().mkpath(media);
+            for (int i = 0; i < 60; ++i) {
+                QImage im(320, 240, QImage::Format_RGB32);
+                im.fill(QColor(i * 4 % 256, i * 7 % 256, i * 11 % 256));
+                im.save(QString("%1/img%2.jpg").arg(media).arg(i, 3, 10, QChar('0')));
+            }
+            auto *v1 = new FileView;
+            v1->resize(900, 600); v1->show();
+            v1->navigate(media);
+            bool first = pumpUntil([&] {
+                return v1->entryCount() == 60 && g_thumbPending.load() == 0 &&
+                       v1->loadedThumbCount() > 0;
+            }, 30000);
+            pumpUntil([] { return false; }, 300);
+            pumpUntil([&] { return g_thumbPending.load() == 0; }, 30000);
+            qint64 dec0 = g_thumbPackDecodes.load();
+            qint64 gen0 = g_thumbGenerated.load();
+            qint64 hit0 = g_thumbCacheHits.load();
+            auto *v2 = new FileView;
+            v2->resize(900, 600); v2->show();
+            v2->navigate(media);
+            bool second = pumpUntil([&] {
+                return v2->entryCount() == 60 && g_thumbPending.load() == 0 &&
+                       v2->loadedThumbCount() > 0;
+            }, 30000);
+            pumpUntil([] { return false; }, 300);
+            pumpUntil([&] { return g_thumbPending.load() == 0; }, 30000);
+            bool shared = second && g_thumbCacheHits.load() > hit0 &&
+                          g_thumbPackDecodes.load() == dec0 &&
+                          g_thumbGenerated.load() == gen0;
+            printf("[shared-thumbs] tab1 thumbs=%d tab2 thumbs=%d "
+                   "cacheHits=+%lld packDecodes=+%lld generated=+%lld\n",
+                   v1->loadedThumbCount(), v2->loadedThumbCount(),
+                   (long long)(g_thumbCacheHits.load() - hit0),
+                   (long long)(g_thumbPackDecodes.load() - dec0),
+                   (long long)(g_thumbGenerated.load() - gen0));
+            // New file appears in both (watchers), then closing tab 1
+            // leaves tab 2 fully working.
+            QImage extra(320, 240, QImage::Format_RGB32);
+            extra.fill(Qt::magenta);
+            extra.save(media + "/img999.jpg");
+            bool both = pumpUntil([&] {
+                return v1->entryCount() == 61 && v2->entryCount() == 61;
+            }, 10000);
+            delete v1;
+            QCoreApplication::processEvents();
+            v2->navigate(tmp.path());
+            bool away = pumpUntil([&] { return v2->dir() == tmp.path(); }, 5000);
+            v2->navigate(media);
+            bool back = pumpUntil([&] {
+                return v2->dir() == media && v2->entryCount() == 61 &&
+                       v2->loadedThumbCount() > 0;
+            }, 30000);
+            check(first && shared && both && away && back,
+                  "second tab shares decoded thumbs, close keeps other");
+            delete v2;
+        }
+
         // UI space batch 2026-12-24: no Places/address/arrows chrome,
         // nav keys act on the active pane only, Places + Go to Folder
         // live in the tab menu, scroll bars off by default.
@@ -12455,6 +12700,91 @@ int main(int argc, char **argv) {
         printf("folder: %lld entries listed in %lld ms · sidecar index: %lld previews scanned in %lld ms\n",
                (long long)infos.size(), (long long)listMs,
                (long long)pack.index.size(), (long long)t.elapsed());
+        return 0;
+    }
+
+    if (args.contains("--bench-tabs")) {
+        // Two tabs, same folder: tab2 should reuse tab1's icons.
+        int i = args.indexOf("--bench-tabs");
+        QString dir = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        QSettings("photon", "photon").setValue("indexingEnabled", false);
+        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        auto pump = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (pred()) return t.elapsed();
+                QThread::msleep(2);
+            }
+            return qint64(-1);
+        };
+        auto snap = [] {
+            return QVector<qint64>{g_thumbJobs.load(), g_thumbPackDecodes.load(),
+                g_thumbGenerated.load(), g_thumbCacheHits.load(),
+                g_thumbCoalesced.load()};
+        };
+        auto report = [](const char *what, qint64 ms, FileView *v,
+                         const QVector<qint64> &a, const QVector<qint64> &b) {
+            QElapsedTimer pt; pt.start();
+            for (int k = 0; k < 20; ++k) v->repaint();
+            printf("[bench-tabs] %s %lld ms entries=%d thumbs=%d "
+                   "jobs=+%lld packDecodes=+%lld generated=+%lld "
+                   "cacheHits=+%lld coalesced=+%lld paint=%.2f ms\n",
+                   what, (long long)ms, v->entryCount(),
+                   v->loadedThumbCount(), (long long)(b[0] - a[0]),
+                   (long long)(b[1] - a[1]), (long long)(b[2] - a[2]),
+                   (long long)(b[3] - a[3]), (long long)(b[4] - a[4]),
+                   pt.elapsed() / 20.0);
+            fflush(stdout);
+        };
+        auto s0 = snap();
+        MainWindow win(dir);
+        win.resize(1280, 820);
+        win.show();
+        auto views = [&] { return win.findChildren<FileView *>(); };
+        pump([&] { return !views().isEmpty() && views()[0]->entryCount() > 0; }, 10000);
+        FileView *v1 = views().value(0);
+        if (!v1) { printf("[bench-tabs] no view\n"); return 1; }
+        QElapsedTimer t1; t1.start();
+        pump([&] { return g_thumbPending.load() == 0 && v1->loadedThumbCount() > 0; }, 60000);
+        // Settle: pack-ready retry at 120ms can queue a second wave.
+        pump([] { return false; }, 150);
+        pump([&] { return g_thumbPending.load() == 0; }, 60000);
+        report("tab1", t1.elapsed(), v1, s0, snap());
+        auto s1 = snap();
+        QElapsedTimer t2; t2.start();
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->text() == "New Tab") { a->trigger(); break; }
+        FileView *v2 = nullptr;
+        pump([&] {
+            for (FileView *v : views())
+                if (v != v1 && v->dir() == dir && v->entryCount() > 0) v2 = v;
+            return v2 != nullptr;
+        }, 10000);
+        if (!v2) { printf("[bench-tabs] no tab2\n"); return 1; }
+        pump([&] { return g_thumbPending.load() == 0 && v2->loadedThumbCount() > 0; }, 60000);
+        pump([] { return false; }, 150);
+        pump([&] { return g_thumbPending.load() == 0; }, 60000);
+        report("tab2", t2.elapsed(), v2, s1, snap());
+        // Scroll tab2 a page: same place tab1 would scroll to.
+        auto s2 = snap();
+        QElapsedTimer t3; t3.start();
+        QKeyEvent pg(QEvent::KeyPress, Qt::Key_PageDown, Qt::NoModifier);
+        QApplication::sendEvent(v2, &pg);
+        pump([] { return false; }, 200);
+        pump([&] { return g_thumbPending.load() == 0; }, 60000);
+        report("tab2-scroll", t3.elapsed(), v2, s2, snap());
+        // Idle CPU, both tabs open.
+        struct rusage ru0, ru1;
+        getrusage(RUSAGE_SELF, &ru0);
+        pump([] { return false; }, 2000);
+        getrusage(RUSAGE_SELF, &ru1);
+        double cpu = (ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) +
+                     (ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1e6 +
+                     (ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) +
+                     (ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1e6;
+        printf("[bench-tabs] idle cpu %.3f s / 2 s, pending=%d\n",
+               cpu, g_thumbPending.load());
         return 0;
     }
 
