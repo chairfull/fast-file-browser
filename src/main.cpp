@@ -9723,7 +9723,7 @@ public:
     bool goToFolderPath(const QString &input, FileView *target = nullptr) {
         QString err;
         QString dest = resolveGoToFolder(input, &err);
-        if (dest.isEmpty()) { statusBar()->showMessage(err, 3000); return false; }
+        if (dest.isEmpty()) { QMessageBox::warning(this, "Photon", err); return false; }
         FileView *v = target ? target : view();
         m_activeTabs = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
         m_activeTabs->setCurrentWidget(v);
@@ -9943,22 +9943,23 @@ public:
         vsplit->setStretchFactor(0, 1);
         setCentralWidget(vsplit);
 
-        // Always-visible bottom line: filter, search, colour.
+        // No bottom bar: search is a Ctrl+F popup, split/similarity
+        // live in the top-right corner, RAM lives in the title,
+        // status messages are gone.
         m_filterEdit->hide();
-        
-        statusBar()->addPermanentWidget(m_searchEdit, 2);
-        m_simChip = new QPushButton(this);
-        m_simChip->setToolTip("Similarity filter active — click to clear");
-        m_simChip->hide();
-        connect(m_simChip, &QPushButton::clicked, this, [this] { view()->clearSimilarity(); });
-        statusBar()->addPermanentWidget(m_simChip, 0);
         m_colorBtn->hide();
-        auto *splitBtn = new QPushButton("◫", this);
-        splitBtn->setToolTip("Split view (Ctrl+\\)");
-        connect(splitBtn, &QPushButton::clicked, this, [this] { toggleSplit(); });
-        statusBar()->addPermanentWidget(splitBtn, 0);
-        m_memLabel = new QLabel(this);
-        statusBar()->addPermanentWidget(m_memLabel, 0);
+        m_searchPopup = new QFrame(this, Qt::Popup);
+        m_searchPopup->setObjectName("searchPopup");
+        m_searchPopup->setFrameShape(QFrame::StyledPanel);
+        auto *searchLay = new QVBoxLayout(m_searchPopup);
+        searchLay->setContentsMargins(6, 6, 6, 6);
+        searchLay->addWidget(m_searchEdit);
+        m_searchEdit->installEventFilter(this);
+        connect(m_searchEdit, &QLineEdit::returnPressed, this, [this] {
+            m_searchPopup->hide();
+            if (view()) view()->setFocus();
+        });
+        setStatusBar(nullptr);
         auto *memTimer = new QTimer(this);
         connect(memTimer, &QTimer::timeout, this, [this] { refreshMemory(); });
         memTimer->start(3000);
@@ -10008,7 +10009,6 @@ public:
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
         for (QPushButton *b : findChildren<QPushButton *>())
             b->setFocusPolicy(Qt::NoFocus);
-        statusBar()->showMessage("Photon ready");
     }
     bool restoreSession() {
         QSettings settings("photon", "photon");
@@ -10240,8 +10240,8 @@ public:
             for (const QByteArray &line : f.readAll().split('\n'))
                 if (line.startsWith("VmRSS:"))
                     rss = QString::fromLatin1(line).split(QChar(' '), Qt::SkipEmptyParts).value(1).toLongLong() * 1024; // VmRSS:\t   N kB
-        if (m_memLabel)
-            m_memLabel->setText(QString("RAM %1").arg(humanSize(rss)));
+        QString ram = humanSize(rss);
+        if (ram != m_ramText) { m_ramText = ram; syncChrome(); }
         // Per-tab tooltip: entries + thumbs estimate, Chrome-style.
         for (QTabWidget *tw : {m_tabs, m_tabs2})
             for (int i = 0; i < tw->count(); ++i) {
@@ -10344,7 +10344,6 @@ public:
                 m_filterEdit->clear();
             }
         });
-        connect(v, &FileView::status, this, [this](const QString &s) { statusBar()->showMessage(s); });
         connect(v, &FileView::focusRequested, this, [this, v](const Entry &e) {
             v->closePreviewIfAny();
             if (!m_focus) {
@@ -10454,10 +10453,6 @@ public:
             m_tabs->setCurrentIndex(idx);
             top->setVirtualEntries(reps, "⧉ Duplicates");
             bottom->setVirtualEntries(all, "⧉ Duplicates");
-            statusBar()->showMessage(
-                QString("Duplicates: %1 groups — top: one per group, "
-                        "bottom: all copies. Hover to compare.")
-                    .arg(byGroup.size()));
         });
         connect(v, &FileView::similarityChanged, this,
                 [this](const QString &p, const QPixmap &thumb) {
@@ -10509,6 +10504,17 @@ private:
         update();
     }
 public:
+    void showSearchPopup() {
+        if (!m_searchPopup || !view()) return;
+        m_searchPopup->adjustSize();
+        QPoint anchor = view()->mapToGlobal(QPoint(0, 0));
+        int x = anchor.x() + (view()->width() - m_searchPopup->width()) / 2;
+        m_searchPopup->move(x, anchor.y() + 8);
+        m_searchPopup->show();
+        m_searchPopup->raise();
+        m_searchEdit->setFocus();
+        m_searchEdit->selectAll();
+    }
     static QString titleFolderName(const QString &dir) {
         if (dir == "/") return "/";
         QString name = QFileInfo(dir).fileName();
@@ -10630,6 +10636,15 @@ protected:
                 return true;
             }
         }
+        if (obj == m_searchEdit && ev->type() == QEvent::KeyPress) {
+            auto *k = static_cast<QKeyEvent *>(ev);
+            if (k->key() == Qt::Key_Escape) {
+                m_searchEdit->clear();
+                if (view()) { view()->search(""); view()->setFocus(); }
+                m_searchPopup->hide();
+                return true;
+            }
+        }
         if (obj == m_filterEdit && ev->type() == QEvent::KeyPress) {
             auto *k = static_cast<QKeyEvent *>(ev);
             if (k->key() == Qt::Key_Escape) {
@@ -10675,7 +10690,7 @@ private:
         QMenu *file = menuBar()->addMenu("&File");
         QMenu *edit = menuBar()->addMenu("&Edit");
         edit->addAction("Undo Move/Copy", QKeySequence("Ctrl+Z"), this, [this] {
-            statusBar()->showMessage(undoLastTransfer());
+            undoLastTransfer();
             forEachView([](FileView *fv) { fv->refresh(); });
         });
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
@@ -10685,7 +10700,8 @@ private:
             name = name.trimmed();
             if (ok && !name.isEmpty() && !name.contains('/')) {
                 if (!QDir(view()->dir()).mkdir(name))
-                    statusBar()->showMessage("Could not create folder (exists?)", 3000);
+                    QMessageBox::warning(this, "Photon",
+                                         "Could not create folder (exists?)");
                 view()->invalidateIndex();
                 view()->refresh();
             }
@@ -10743,8 +10759,7 @@ private:
                             : textTheme->currentIndex() == 2 ? "Light" : "Auto");
                 g_thumbSmooth = smooth->isChecked(); // filtering applies now
                 forEachView([](FileView *fv) { fv->update(); });
-                statusBar()->showMessage("Preview settings saved — regenerate previews to apply size/format");
-            }
+                }
         });
         edit->addAction("Indexing Properties…", this, [this] {
             QDialog dlg(this);
@@ -10795,7 +10810,6 @@ private:
             settings.setValue("dinoVariant", dinoVariant());
             g_ocrMode = ocrMode->currentIndex();
             settings.setValue("ocrMode", g_ocrMode.load());
-            statusBar()->showMessage("Indexing properties saved");
             if (view()) view()->queueEmbeddings();
         });
         edit->addAction("👤 Deep Face Scan Videos (idle)", this, [this] {
@@ -11072,7 +11086,6 @@ private:
         debug->addAction("Download Embedding Models (~750 MB, S2 + DINO-B)", this, [this] {
             QString dir = Embed::modelsDir();
             QDir().mkpath(dir);
-            statusBar()->showMessage("Downloading embedding models to " + dir + " …");
             QString dinoUrl = dinoVariant() == "s"
                 ? "https://huggingface.co/onnx-community/dinov2-small/resolve/main/onnx/model.onnx"
                 : "https://huggingface.co/onnx-community/dinov2-base/resolve/main/onnx/model.onnx";
@@ -11115,9 +11128,9 @@ private:
                 dlg->close(); dlg->deleteLater();
                 if (code == 0) { Embed::resetSessions(); resetEmbedWarmup(); ensureEmbedWarmup(); }
                 m_embLabel->setText(code == 0 ? "🧠 models ready" : "🧠 download failed");
-                statusBar()->showMessage(code == 0
-                    ? "Embedding models ready — reopen folder to index"
-                    : "Model download failed (curl/tar needed)");
+                if (code != 0)
+                    QMessageBox::warning(this, "Photon",
+                        "Model download failed (curl/tar needed)");
                 proc->deleteLater();
             });
             proc->start("sh", {"-c", script});
@@ -11156,9 +11169,6 @@ private:
         auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack", this, [this] {
             g_sidecarEnabled = !g_sidecarEnabled;
             QSettings("photon", "photon").setValue("sidecar", g_sidecarEnabled);
-            statusBar()->showMessage(g_sidecarEnabled
-                ? "Sidecar previews ON: thumbnails stored inside each folder"
-                : "Sidecar previews OFF: previews regenerate, nothing written");
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         QAction *blurAct = viewMenu->addAction("Blur Adult (CLIP guess)");
@@ -11234,9 +11244,8 @@ private:
         viewMenu->addAction("Filter", QKeySequence("Ctrl+I"), this, [this] {
             if (view()) view()->focusPaneFilter();
         });
-        viewMenu->addAction("Focus Search", QKeySequence("Ctrl+F"), this, [this] {
-            m_searchEdit->setFocus(); m_searchEdit->selectAll();
-        });
+        viewMenu->addAction("Search…", QKeySequence("Ctrl+F"), this,
+                            [this] { showSearchPopup(); });
         // Quick sound toggle right in the menu bar (not a dropdown):
         // ON = preview audio loads and plays (music/SFX auditioning),
         // OFF = audio track never loaded, previews snappier.
@@ -11293,12 +11302,30 @@ private:
         connect(m_hwBtn, &QPushButton::toggled, this, [this](bool on) {
             setHwDecode(on);
         });
+        m_simChip = new QPushButton(this);
+        m_simChip->setObjectName("simChip");
+        m_simChip->setToolTip("Similarity filter active — click to clear");
+        m_simChip->setFlat(true);
+        m_simChip->setFocusPolicy(Qt::NoFocus);
+        m_simChip->hide();
+        connect(m_simChip, &QPushButton::clicked, this,
+                [this] { view()->clearSimilarity(); });
+        auto *splitBtn = new QPushButton("◫", this);
+        splitBtn->setObjectName("splitBtn");
+        splitBtn->setToolTip("Split view (Ctrl+\\)");
+        splitBtn->setFlat(true);
+        splitBtn->setFocusPolicy(Qt::NoFocus);
+        splitBtn->setFixedWidth(34);
+        connect(splitBtn, &QPushButton::clicked, this,
+                [this] { toggleSplit(); });
         auto *corner = new QWidget(this);
         auto *cornerLay = new QHBoxLayout(corner);
         cornerLay->setContentsMargins(0, 0, 0, 0);
         cornerLay->setSpacing(2);
         for (QPushButton *b : {indexBtn, m_iconsBtn, m_hwBtn, soundBtn})
             b->setFixedWidth(34);
+        cornerLay->addWidget(m_simChip);
+        cornerLay->addWidget(splitBtn);
         cornerLay->addWidget(indexBtn);
         cornerLay->addWidget(m_iconsBtn);
         cornerLay->addWidget(m_hwBtn);
@@ -11330,9 +11357,9 @@ private:
     QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr;
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
     FileView *m_colorTarget = nullptr;
-    QLabel *m_memLabel = nullptr;
     QString m_ramText;
     QPushButton *m_simChip = nullptr;
+    QFrame *m_searchPopup = nullptr;
     QLabel *m_embLabel = nullptr;
     ColorPopup *m_colorPopup = nullptr;
     int m_colorBucket = -1;
@@ -12560,6 +12587,58 @@ int main(int argc, char **argv) {
                    qPrintable(win.windowTitle()), tabH);
             check(titleOk && tabH > 0 && tabH <= 26,
                   "title folders only, short tab bar");
+            // No bottom bar: no visible status bar, search is a
+            // Ctrl+F popup (type searches, Esc clears+closes),
+            // split button lives top-right, RAM in title.
+            bool noBottom = true;
+            for (QStatusBar *sb : win.findChildren<QStatusBar *>())
+                if (sb->isVisible()) noBottom = false;
+            auto *searchPopup = win.findChild<QFrame *>("searchPopup");
+            auto *searchEdit = searchPopup
+                ? searchPopup->findChild<QLineEdit *>() : nullptr;
+            auto *splitBtn = win.findChild<QPushButton *>("splitBtn");
+            win.showSearchPopup();
+            pumpUntil([&] { return searchPopup && searchPopup->isVisible(); }, 2000);
+            bool popupOpen = searchPopup && searchPopup->isVisible() &&
+                             searchEdit && searchEdit->hasFocus();
+            if (searchEdit) searchEdit->setText("a.txt");
+            pumpUntil([] { return false; }, 400);
+            QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            if (searchEdit) QApplication::sendEvent(searchEdit, &esc);
+            pumpUntil([] { return false; }, 200);
+            bool escOk = searchPopup && !searchPopup->isVisible() &&
+                         searchEdit && searchEdit->text().isEmpty();
+            bool splitWas = tabs.size() > 1 && tabs[0]->isVisible() &&
+                            tabs[1]->isVisible();
+            if (splitBtn) splitBtn->click();
+            pumpUntil([&] { return tabs[0]->isVisible() !=
+                                   tabs[1]->isVisible(); }, 2000);
+            bool splitToggled = splitBtn && splitWas && tabs.size() > 1 &&
+                                tabs[0]->isVisible() != tabs[1]->isVisible();
+            if (splitBtn) splitBtn->click(); // restore split
+            pumpUntil([&] { return tabs[0]->isVisible() &&
+                                   tabs[1]->isVisible(); }, 2000);
+            bool ramTitle = win.windowTitle().contains("RAM");
+            printf("[bottom-bar] noBottom=%d popup=%d esc=%d split=%d "
+                   "title=%s gridH=%d\n", noBottom, popupOpen, escOk,
+                   splitToggled, qPrintable(win.windowTitle() +
+                   QString(" t0=%1 t1=%2 was=%3").arg(tabs[0]->isVisible())
+                       .arg(tabs[1]->isVisible()).arg(splitWas)),
+                   left ? left->height() : -1);
+            check(noBottom && popupOpen && escOk && splitToggled && ramTitle,
+                  "no bottom bar, search popup, split top-right, RAM title");
+            if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
+                QString shotDir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(shotDir);
+                win.showSearchPopup();
+                pumpUntil([] { return false; }, 150);
+                win.grab().save(shotDir + "/after.png");
+                if (searchPopup) searchPopup->grab().save(
+                    shotDir + "/search-popup.png");
+                QKeyEvent esc2(QEvent::KeyPress, Qt::Key_Escape,
+                               Qt::NoModifier);
+                if (searchEdit) QApplication::sendEvent(searchEdit, &esc2);
+            }
             if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
                 QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
                 QDir().mkpath(dir);
