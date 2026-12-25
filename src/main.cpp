@@ -3032,10 +3032,19 @@ static int filterScoreEntry(Entry &e, const QVector<FilterToken> &compiled) {
 // Shared directory-listing cache: same folder in another tab is instant.
 static QHash<QString, QPair<qint64, QVector<Entry>>> g_listingCache;
 static QMutex g_listingMutex;
+static QString listingCacheKey(const QString &path, bool hiddenFiles,
+                               bool hiddenFolders) {
+    return path + (hiddenFiles ? "|hf" : "") + (hiddenFolders ? "|hd" : "");
+}
 static void invalidateListingCache(const QString &path) {
     QMutexLocker lock(&g_listingMutex);
-    g_listingCache.remove(path);
-    g_listingCache.remove(path + "|h");
+    // Sweep every variant, present and future: plain key plus any
+    // "|..." suffix. A sibling folder literally named "x|hf" loses
+    // its cache entry too -- harmless, it just relists.
+    for (auto it = g_listingCache.begin(); it != g_listingCache.end();)
+        it = (it.key() == path || it.key().startsWith(path + "|"))
+                 ? g_listingCache.erase(it)
+                 : std::next(it);
 }
 static void pruneListingCacheLocked() {
     // Bound by total cached entries, not just folder count: 32 folders
@@ -5112,7 +5121,7 @@ public:
             bool fromCache = false;
             {
                 QMutexLocker lock(&g_listingMutex);
-                auto it = g_listingCache.find(path + (showHiddenFiles ? "|hf" : "") + (showHiddenFolders ? "|hd" : ""));
+                auto it = g_listingCache.find(listingCacheKey(path, showHiddenFiles, showHiddenFolders));
                 if (it != g_listingCache.end() &&
                     QDateTime::currentMSecsSinceEpoch() - it->first < 30000) {
                     fresh = it->second;
@@ -5148,7 +5157,7 @@ public:
                 }
                 if (res.error.isEmpty()) {
                     QMutexLocker lock(&g_listingMutex);
-                    g_listingCache[path + (showHiddenFiles ? "|hf" : "") + (showHiddenFolders ? "|hd" : "")] =
+                    g_listingCache[listingCacheKey(path, showHiddenFiles, showHiddenFolders)] =
                         {QDateTime::currentMSecsSinceEpoch(), fresh};
                     pruneListingCacheLocked();
                 }
@@ -12347,6 +12356,35 @@ int main(int argc, char **argv) {
             check(first && shared && both && away && back,
                   "second tab shares decoded thumbs, close keeps other");
             delete v2;
+        }
+
+        // Listing-cache invalidation must clear every hidden-variant
+        // key for the path, not just the plain one.
+        {
+            const QString dir = tmp.path() + "/listing-cache";
+            const QString other = tmp.path() + "/listing-cache-other";
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            {
+                QMutexLocker lock(&g_listingMutex);
+                for (const QString &suffix :
+                     {QString(), QString("|hf"), QString("|hd"),
+                      QString("|hf|hd")})
+                    g_listingCache[dir + suffix] = {now, {}};
+                g_listingCache[other + "|hf"] = {now, {}};
+            }
+            invalidateListingCache(dir);
+            bool cleared, keptOther;
+            {
+                QMutexLocker lock(&g_listingMutex);
+                cleared = !g_listingCache.contains(dir) &&
+                          !g_listingCache.contains(dir + "|hf") &&
+                          !g_listingCache.contains(dir + "|hd") &&
+                          !g_listingCache.contains(dir + "|hf|hd");
+                keptOther = g_listingCache.contains(other + "|hf");
+                g_listingCache.remove(other + "|hf");
+            }
+            check(cleared && keptOther,
+                  "listing cache invalidation clears all variants");
         }
 
         // UI space batch 2026-12-24: no Places/address/arrows chrome,
