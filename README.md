@@ -1,0 +1,1 @@
+Deckard ffmpeg (+libdav1d/libwebp in lib/). Extract beside photon binary or into ~/.local/share/photon/, or set PHOTON_FFMPEG_DIR. Bench: DECKARD_FFMPEG=$PWD/deckard-ffmpeg/ffmpeg tools/bench-ffmpeg.sh
