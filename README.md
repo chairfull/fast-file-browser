@@ -35,6 +35,8 @@ sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-ut
 ./build/photon
 ```
 
+Optional Deckard ffmpeg (faster helpers): extract `deckard-ffmpeg/` beside the binary or into `~/.local/share/photon/`, or set `PHOTON_FFMPEG_DIR`. Falls back to system ffmpeg.
+
 ## Safety
 
 - Browsing writes `.photon.pack` per folder (toggleable). Embedding packs too, if models downloaded.

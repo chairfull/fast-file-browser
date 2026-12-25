@@ -174,6 +174,37 @@ static void killAllHelpers() {
     { QMutexLocker l(&g_helperMutex); pids = g_helperPids; }
     for (qint64 pid : pids) ::kill(pid_t(pid), SIGKILL);
 }
+// ffmpeg/ffprobe resolution: Deckard build (median -49% on FX-6300 bench)
+// wins over system. Order: $PHOTON_FFMPEG_DIR, <exe>/deckard-ffmpeg/,
+// ~/.local/share/photon/deckard-ffmpeg/, then PATH. Cached per name;
+// runCapture falls back to PATH if a bundled binary fails to start.
+static QString ffmpegHelper(const QString &name) {
+    static QMutex mutex;
+    static QMap<QString, QString> cache;
+    QMutexLocker l(&mutex);
+    auto it = cache.find(name);
+    if (it != cache.end()) return it.value();
+    QStringList dirs;
+    const QString env = qEnvironmentVariable("PHOTON_FFMPEG_DIR");
+    if (!env.isEmpty()) dirs << env;
+    dirs << QCoreApplication::applicationDirPath() + "/deckard-ffmpeg"
+         << QDir::homePath() + "/.local/share/photon/deckard-ffmpeg";
+    QString chosen = name; // PATH
+    for (const QString &d : dirs) {
+        QFileInfo fi(d + "/" + name);
+        if (fi.isFile() && fi.isExecutable()) { chosen = fi.absoluteFilePath(); break; }
+    }
+    if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+        qWarning() << "[ffmpeg]" << name << "->" << chosen;
+    cache.insert(name, chosen);
+    return chosen;
+}
+static void startFfmpeg(QProcess &proc, const QStringList &args) {
+    const QString r = ffmpegHelper("ffmpeg");
+    proc.start(r, args);
+    if (r != "ffmpeg" && !proc.waitForStarted(3000))
+        proc.start("ffmpeg", args); // bundled failed: PATH fallback
+}
 // Tree-index progress for the brain tooltip (written on a worker thread).
 static QMutex g_treeMutex;
 static QString g_treeDir;
@@ -1209,7 +1240,7 @@ static QImage decodeImage(const QString &path, int maxDim) {
     // ffmpeg (already a dependency) decodes all of them.
     QProcess proc;
     QString scale = QString("scale='min(%1,iw)':-2").arg(maxDim);
-    proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
+    startFfmpeg(proc, {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
                           "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
     HelperGuard guard(proc);
     if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
@@ -1348,9 +1379,20 @@ static QByteArray runCapture(const QString &prog, const QStringList &args, int t
         env.insert("OMP_THREAD_LIMIT", "1");
         p.setProcessEnvironment(env);
     }
-    p.start(prog, args);
-    HelperGuard guard(p); // waitForStarted inside
-    if (p.state() == QProcess::NotRunning && guard.pid == 0) return {};
+    const QString resolved = (prog == "ffmpeg" || prog == "ffprobe")
+                                 ? ffmpegHelper(prog) : prog;
+    p.start(resolved, args);
+    auto guard = std::make_unique<HelperGuard>(p); // waitForStarted inside
+    if (p.state() == QProcess::NotRunning && guard->pid == 0) {
+        if (resolved == prog) return {};
+        // Bundled Deckard failed to start (bad arch/libs): PATH fallback.
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+            qWarning() << "[ffmpeg]" << resolved << "failed to start, using PATH";
+        guard.reset();
+        p.start(prog, args);
+        guard = std::make_unique<HelperGuard>(p);
+        if (p.state() == QProcess::NotRunning && guard->pid == 0) return {};
+    }
     QByteArray out;
     QElapsedTimer clock;
     clock.start();
@@ -1410,7 +1452,7 @@ static QImage makeAudioThumb(const QString &path, QSize size = QSize(150, 118)) 
     QProcess proc;
     QString filter = QString("aformat=channel_layouts=mono,showwavespic=s=%1x%2:colors=0x7fd4ff")
                          .arg(size.width()).arg(size.height());
-    proc.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-t", "30", "-i", path,
+    startFfmpeg(proc, {"-v", "quiet", "-threads", "1", "-t", "30", "-i", path,
                           "-filter_complex", filter, "-frames:v", "1",
                           "-f", "image2pipe", "-vcodec", "png", "-"});
     HelperGuard guard(proc);
