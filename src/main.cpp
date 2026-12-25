@@ -10508,14 +10508,32 @@ private:
         qApp->setStyleSheet("QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
         update();
     }
+public:
+    static QString titleFolderName(const QString &dir) {
+        if (dir == "/") return "/";
+        QString name = QFileInfo(dir).fileName();
+        return name.isEmpty() ? dir : name;
+    }
+    static QString composeTitle(const QStringList &dirs,
+                                const QString &ram = QString()) {
+        QStringList names;
+        for (const QString &d : dirs) names << titleFolderName(d);
+        QString t = names.isEmpty() ? QString("Photon")
+                                    : names.join(", ") + " — Photon";
+        if (!ram.isEmpty()) t += " · RAM " + ram;
+        return t;
+    }
     void syncChrome() {
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw) continue;
             bool active = (tw == m_activeTabs);
-            tw->setStyleSheet(active
-                ? "QTabWidget::pane{border:2px solid palette(highlight);}"
-                  "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
-                : "");
+            tw->setStyleSheet(
+                "QTabBar::tab{height:20px;padding:1px 8px;}"
+                "QTabBar::close-button{width:14px;height:14px;}" +
+                QString(active
+                    ? "QTabWidget::pane{border:2px solid palette(highlight);}"
+                      "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
+                    : ""));
             tw->setToolTip(QString());
         }
         if (!view()) return;
@@ -10525,7 +10543,7 @@ private:
             if (auto *v = static_cast<FileView *>(tw->currentWidget()))
                 dirs << v->dir();
         }
-        setWindowTitle(dirs.isEmpty() ? "Photon" : dirs.join(", ") + " — Photon");
+        setWindowTitle(composeTitle(dirs, m_ramText));
         if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
     }
 protected:
@@ -11313,6 +11331,7 @@ private:
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
     FileView *m_colorTarget = nullptr;
     QLabel *m_memLabel = nullptr;
+    QString m_ramText;
     QPushButton *m_simChip = nullptr;
     QLabel *m_embLabel = nullptr;
     ColorPopup *m_colorPopup = nullptr;
@@ -12526,6 +12545,21 @@ int main(int argc, char **argv) {
             }
             check(pathOk && noBar,
                   "path submenu ancestors, split-correct, no breadcrumb bar");
+            // Title: folder names only (+RAM), never full paths.
+            // Tabs: short bar, close button still present.
+            bool titleOk =
+                MainWindow::composeTitle({"/home/x/photos", "/tmp/photos"},
+                                         "512 MB") ==
+                    "photos, photos — Photon · RAM 512 MB" &&
+                MainWindow::composeTitle({"/"}) == "/ — Photon" &&
+                MainWindow::composeTitle({QDir::homePath()}) ==
+                    QFileInfo(QDir::homePath()).fileName() + " — Photon" &&
+                !win.windowTitle().contains(ui);
+            int tabH = tabs.isEmpty() ? -1 : tabs[0]->tabBar()->height();
+            printf("[title-tabs] title=%s tabBarH=%d\n",
+                   qPrintable(win.windowTitle()), tabH);
+            check(titleOk && tabH > 0 && tabH <= 26,
+                  "title folders only, short tab bar");
             if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
                 QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
                 QDir().mkpath(dir);
