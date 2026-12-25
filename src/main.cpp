@@ -2143,6 +2143,10 @@ public:
             else m_image->setText(m_name);
             raise(); repaint();
         });
+        connect(m_mpv, &MpvWidget::frameReady, this, [this] {
+            if (!m_isVideo || !isVisible()) return;
+            m_image->hide(); m_mpv->show(); m_bar->show(); m_bar->raise();
+        });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             m_vw = w; m_vh = h;
             if (w > 0 && h > 0 && m_isVideo) {
@@ -2160,6 +2164,7 @@ public:
     // screen rect instead of the app window.
     void attachTo(QWidget *win) {
         m_host = win;
+        setUpdatesEnabled(true); // never inherit a poisoned swap state
         if (!g_previewWindowBounds) {
             if (parentWidget() || !testAttribute(Qt::WA_TranslucentBackground)) {
                 hide();
@@ -2191,6 +2196,12 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         // Child overlay: paint nothing, grid shows through alpha.
+        // Unbound video: opaque black backing -- a screen-sized
+        // translucent window forces the compositor to blend the
+        // whole screen every frame (R9 choked, video died).
+        if (!parentWidget() && m_isVideo) {
+            QPainter p(this); p.fillRect(rect(), Qt::black);
+        }
     }
 public:
     void followCursor(const QPoint &c) { if (isVisible()) placeAt(c); }
@@ -2533,7 +2544,8 @@ public:
     }
     void showGenerated(const QString &path, const QPoint &cursor, int mode,
                        const QPixmap &thumb = QPixmap(), bool keepPage = false) {
-        if (!keepPage || path != m_path) { m_pdfPage = 1; m_textLine = 0; }
+        bool sameFile = path == m_path;
+        if (!keepPage || !sameFile) { m_pdfPage = 1; m_textLine = 0; }
         m_genMode = mode;
         stopMovie();
         beginSwap();
@@ -2559,13 +2571,14 @@ public:
             m_image->setText(QString());
             setFixedSize(expect);
             placeAt(cursor);
-        } else if (!isVisible() || m_image->pixmap().isNull()) {
+        } else if (!sameFile || !isVisible() || m_image->pixmap().isNull()) {
+            // Never show the previous file while this one renders.
             m_image->setPixmap(QPixmap());
             m_image->setText(QString());
             setFixedSize(expect);
             placeAt(cursor);
         } else {
-            placeAt(cursor); // held frame, but info/anchor are the new file's
+            placeAt(cursor); // same file, alt-wheel: hold frame
         }
         show(); raise();
         endSwap();
@@ -2646,11 +2659,19 @@ public:
         stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoThumb = thumb;
         resetTransform();
-        m_image->hide(); ensureMpv()->show(); m_bar->show(); m_bar->raise();
+        // Poster until first frame: mpv still holds the previous
+        // file's frame until playFile clears it, and repainting
+        // before that showed the old movie at the new size.
+        ensureMpv()->clearFrame(); m_mpv->hide();
+        m_image->show(); m_bar->show(); m_bar->raise();
         m_bar->frac = 0;
         // Poster aspect = video aspect: no 854x480 -> real-size snap.
         if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
         else resizeToFit(854, 480);
+        if (!thumb.isNull())
+            m_image->setPixmap(thumb.scaled(size(), Qt::IgnoreAspectRatio,
+                                            Qt::SmoothTransformation));
+        else { m_image->setPixmap(QPixmap()); m_image->setText(m_name); }
         placeAt(cursor);
         show(); raise();
         endSwap();
@@ -2689,8 +2710,10 @@ public:
     }
     void closePreview() {
         stopMovie(); ++m_previewGen;
-        if (m_mpv) m_mpv->stop();
-        hide(); m_path.clear(); m_isVideo = false;
+        if (m_mpv) { m_mpv->stop(); m_mpv->hide(); }
+        setUpdatesEnabled(true);
+        hide(); m_path.clear(); m_isVideo = false; m_genMode = -1;
+        m_image->show();
         m_image->setPixmap(QPixmap()); m_image->setText(QString());
         m_basePixmap = QPixmap(); m_videoThumb = QPixmap();
         m_bar->hide(); m_indexLabel->hide(); m_info->hide(); m_infoKey.clear();
@@ -7249,7 +7272,11 @@ protected:
     void showHover() {
         if (!g_iconsEnabled) { closeOwnPreview(); return; }
         if (m_menuOpen) return;
-        if (!window()->isActiveWindow() &&
+        // Unbound preview is a top-level Tool window: it can hold
+        // activation itself. Blocking on main-window-active then
+        // killed every hover after the first unbound preview.
+        QWidget *aw = QApplication::activeWindow();
+        if (aw && aw != window() && aw != m_preview &&
             !qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT")) return;
         QPoint cp = QCursor::pos();
         if (!QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) return;
@@ -7344,7 +7371,11 @@ protected:
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
         int i = indexAt(pos);
-        if (i == m_hover) return;
+        if (i == m_hover) {
+            if (!m_preview->isVisible() && i >= 0 && !m_hoverTimer.isActive())
+                m_hoverTimer.start();
+            return;
+        }
         bool wasPreviewing = m_preview->isVisible();
         m_hover = i;
         if (m_relatedHeld) computeRelated();
@@ -7441,6 +7472,10 @@ protected:
         if (m_preview->isVisible() && i >= 0 &&
             m_entries[i].path == m_preview->path())
             m_preview->followCursor(QCursor::pos()); // follow mouse
+        else if (!m_preview->isVisible() && i >= 0 && i == m_hover &&
+                 !m_hoverTimer.isActive())
+            m_hoverTimer.start(); // preview was closed under us (guard/
+                                  // bounds toggle): re-show same cell
         if (i != m_hover) {
             m_hover = i;
             if (m_relatedHeld) computeRelated();
@@ -8732,6 +8767,12 @@ public:
                                 double(m_scroll->maximum()));
     }
     void closePreviewIfAny() { m_hoverTimer.stop(); closeOwnPreview(); }
+    void resetPreviewState() { // bounds/fill toggle: clean slate
+        m_hoverTimer.stop(); m_hover = -1;
+        m_folderPreviewDir.clear(); m_folderFiles.clear();
+        if (previewOwner() == this) previewOwner() = nullptr;
+        m_preview->closePreview(); // regardless of owner
+    }
     void modifierReleased() {
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
@@ -10101,10 +10142,17 @@ public:
         auto *previewGuard = new QTimer(this);
         connect(previewGuard, &QTimer::timeout, this, [this] {
             QPoint cp = QCursor::pos();
+            QWidget *aw = QApplication::activeWindow();
+            // Unbound: cursor may roam the whole screen and the
+            // preview Tool window may hold activation. Only a
+            // genuinely other active window (or bound + cursor
+            // outside) kills the preview.
             bool bad = qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT") ? false
-                : !isActiveWindow() ||
-                !QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp);
-            if (!bad) {
+                : (aw && aw != this &&
+                   !(aw->windowFlags() & Qt::Tool)) ||
+                (g_previewWindowBounds &&
+                 !QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp));
+            if (!bad && QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) {
                 QWidget *w = QApplication::widgetAt(cp);
                 // Over filter bar / toolbar / status: no preview.
                 bool overGrid = false;
@@ -10157,6 +10205,7 @@ public:
     }
     void saveSession() {
         QSettings settings("photon", "photon");
+        settings.setAtomicSyncRequired(false); // close path: no fsync dance
         auto dirsOf = [](QTabWidget *tw) {
             QStringList out;
             for (int i = 0; i < tw->count(); ++i)
@@ -10171,16 +10220,18 @@ public:
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
     }
     void closeEvent(QCloseEvent *ev) override {
-        // Kill helper subprocesses so nothing lingers in htop: registered
-        // worker-thread helpers (ffmpeg/tesseract/...) plus any child
-        // QProcesses (model download curl).
-        hashCacheFlushAsync(); // appends are durable; close must not block
+        QElapsedTimer t; t.start();
+        hide(); // perceived close is instant; work below is invisible
+        if (auto *pv = view()->previewPtr()) pv->hide();
+        saveSession();
+        // Kill helper subprocesses so nothing lingers in htop.
         killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();
-        saveSession();
-        QMainWindow::closeEvent(ev);
-        // Pools may be wedged in decodes; exit now, helpers already killed.
-        killAllHelpers();
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+            fprintf(stderr, "[close] %lld ms\n", (long long)t.elapsed());
+        ev->accept();
+        // Pools/models/mpv destructors may wedge or take seconds;
+        // exit now, helpers already killed, session saved.
         std::_Exit(0);
     }
     FileView *view() {
@@ -11322,7 +11373,7 @@ private:
         connect(fillAct, &QAction::toggled, this, [this](bool on) {
             g_previewFill = on;
             QSettings().setValue("previewFill", on);
-            forEachView([](FileView *fv) { fv->closePreviewNow(); });
+            forEachView([](FileView *fv) { fv->resetPreviewState(); });
         });
         QAction *boundsAct = viewMenu->addAction("Bound Preview to Window");
         boundsAct->setCheckable(true);
@@ -11330,8 +11381,8 @@ private:
         connect(boundsAct, &QAction::toggled, this, [this](bool on) {
             g_previewWindowBounds = on;
             QSettings().setValue("previewWindowBounds", on);
-            // Dismiss any visible preview; next hover uses new bounds.
-            forEachView([](FileView *fv) { fv->closePreviewNow(); });
+            // Hard reset; next hover uses new bounds, clean state.
+            forEachView([](FileView *fv) { fv->resetPreviewState(); });
         });
         QAction *infoAct = viewMenu->addAction("Preview Information (P)");
         infoAct->setCheckable(true);
@@ -12401,7 +12452,29 @@ int main(int argc, char **argv) {
                    screenRect.width(), screenRect.height(),
                    pv.width(), pv.height());
             pv.closePreview();
-            bool cleared = !pv.hasContent() && !pv.isVisible();
+            bool cleared = !pv.hasContent() && !pv.isVisible() &&
+                           pv.updatesEnabled();
+            // Bound again after unbound: must recover fully (the
+            // reported "no previews at all" sequence), and a video
+            // shows its poster, never the previous file's frame.
+            g_previewWindowBounds = true;
+            pv.attachTo(&host);
+            pv.setAnchor(winRect);
+            pv.showImage(img, QPixmap(), winRect.center());
+            for (int i = 0; i < 200 && !pv.hasContent(); ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+            bool rebound = pv.parentWidget() == &host && pv.isVisible() &&
+                           pv.hasContent() && pv.updatesEnabled() &&
+                           winRect.contains(QRect(host.mapToGlobal(pv.pos()),
+                                                  pv.size()));
+            QPixmap poster(320, 180); poster.fill(Qt::green);
+            pv.showVideo(tmp.path() + "/nope.mp4", winRect.center(), poster);
+            QCoreApplication::processEvents();
+            bool posterFirst = pv.isVisible() && pv.hasContent();
+            pv.closePreview();
+            cleared = cleared && rebound && posterFirst;
             g_previewWindowBounds = saved;
             FileView va, vb;
             bool shared = va.previewPtr() && va.previewPtr() == vb.previewPtr();

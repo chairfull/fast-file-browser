@@ -35,6 +35,7 @@ public:
     }
     QSize videoSize() const { return QSize(m_vw, m_vh); }
     void stop();
+    void clearFrame() { m_frame = QImage(); m_frameReady = false; update(); }
     void seekRelative(double seconds);
     void seekFraction(double frac); // 0..1
     void setSpeed(double speed);
@@ -53,6 +54,7 @@ signals:
     void positionChanged(double pos, double dur);
     void videoSizeChanged(int w, int h);
     void playbackFailed(); // decode error after software retry
+    void frameReady(); // first frame of current file rendered
 protected:
     void paintEvent(QPaintEvent *) override;
 private:
@@ -70,6 +72,7 @@ private:
     QString m_currentPath;
     bool m_hwFallbackTried = false;
     bool m_hwdecOn = false;
+    bool m_frameReady = false;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0;
     double m_zoom = 1.0;

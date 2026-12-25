@@ -110,6 +110,7 @@ void MpvWidget::renderFrame() {
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
     mpv_render_context_render(m_render, params);
+    if (!m_frameReady) { m_frameReady = true; emit frameReady(); }
     update();
 }
 
@@ -243,7 +244,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
     // Never carry the previous file's dimensions into this load.
     m_vw = 0; m_vh = 0;
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
-    m_frame = QImage();
+    m_frame = QImage(); m_frameReady = false;
     QByteArray p = path.toUtf8();
     const char *args[] = {"loadfile", p.constData(), nullptr};
     int rc = mpv_command_async(m_mpv, 0, args);
@@ -253,7 +254,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
     mpv_command_async(m_mpv, 0, play);
 }
 void MpvWidget::stop() {
-    m_currentPath.clear();
+    m_currentPath.clear(); m_frame = QImage(); m_frameReady = false;
     if (!m_mpv) return;
     const char *args[] = {"stop", nullptr};
     mpv_command_async(m_mpv, 0, args);
