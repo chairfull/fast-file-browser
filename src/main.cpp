@@ -1378,9 +1378,15 @@ static QImage makeVideoPoster(const QString &path) {
     int ts = thumbSizeSetting(); // fit poster in ts x ts, tall videos included
     QString scale = QString("scale=w=min(%1\\,iw):h=min(%1\\,ih)"
                             ":force_original_aspect_ratio=decrease").arg(ts);
+    // Keyframe-only first: poster time is approximate anyway, and skipping
+    // non-key decode is ~5x faster on long-GOP files (bench-ffmpeg.sh).
+    for (bool nokey : {true, false})
     for (double t : {at, 1.0, 0.0}) {
-        QByteArray jpg = runCapture("ffmpeg", {"-v","quiet","-threads","1","-ss",QString::number(t,'f',2),
-            "-i",path,"-frames:v","1","-vf",scale,"-f","image2pipe","-vcodec","mjpeg","-"}, 4000);
+        QStringList args{"-v","quiet","-threads","1"};
+        if (nokey) args += {"-skip_frame","nokey"};
+        args += {"-ss",QString::number(t,'f',2),"-i",path,"-an","-sn","-dn",
+                 "-frames:v","1","-vf",scale,"-f","image2pipe","-vcodec","mjpeg","-"};
+        QByteArray jpg = runCapture("ffmpeg", args, 4000);
         QImage img = QImage::fromData(jpg, "JPEG");
         if (!img.isNull()) return img;
     }
