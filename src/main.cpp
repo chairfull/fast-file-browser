@@ -199,6 +199,10 @@ static QString ffmpegHelper(const QString &name) {
     cache.insert(name, chosen);
     return chosen;
 }
+static QString deckardFfmpegPath() {
+    const QString p = ffmpegHelper("ffmpeg");
+    return p.contains('/') ? p : QString(); // PATH = system, no badge
+}
 static void startFfmpeg(QProcess &proc, const QStringList &args) {
     const QString r = ffmpegHelper("ffmpeg");
     proc.start(r, args);
@@ -2129,6 +2133,16 @@ public:
             m_bar->frac = dur > 0 ? pos / dur : 0;
             if (m_bar->isVisible()) m_bar->update();
         });
+        connect(m_mpv, &MpvWidget::playbackFailed, this, [this] {
+            // Decode error must not hide the preview: fall back to poster.
+            if (!m_isVideo || !isVisible()) return;
+            m_mpv->hide(); m_bar->hide(); m_image->show();
+            if (!m_videoThumb.isNull())
+                m_image->setPixmap(m_videoThumb.scaled(size(),
+                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
+            else m_image->setText(m_name);
+            raise(); repaint();
+        });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             m_vw = w; m_vh = h;
             if (w > 0 && h > 0 && m_isVideo) {
@@ -2162,7 +2176,7 @@ public:
         } else if (win && (parentWidget() != win ||
                            testAttribute(Qt::WA_TranslucentBackground))) {
             hide();
-            setParent(win);
+            setParent(win, Qt::Widget); // drop Tool/StaysOnTop flags
             setAttribute(Qt::WA_TranslucentBackground, false);
             setAttribute(Qt::WA_NoSystemBackground, true);
         }
@@ -2630,6 +2644,7 @@ public:
                    const QPixmap &thumb = QPixmap()) {
         beginSwap();
         stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
+        m_videoThumb = thumb;
         resetTransform();
         m_image->hide(); ensureMpv()->show(); m_bar->show(); m_bar->raise();
         m_bar->frac = 0;
@@ -2640,9 +2655,47 @@ public:
         show(); raise();
         endSwap();
         ensureMpv()->setMuted(!g_soundEnabled);
-        m_mpv->playFile(path);
+        QSize known = MpvWidget::knownDims(path);
+        bool hwOn = QSettings("photon", "photon").value("hwdec", false).toBool();
+        if (hwOn && known.isEmpty()) {
+            // Probe (Deckard ffprobe ~10ms) so tall video never starts
+            // VAAPI: hwdec only inside 2048x1152, else software.
+            const quint64 gen = ++m_previewGen;
+            auto *w = new QFutureWatcher<QSize>(this);
+            connect(w, &QFutureWatcher<QSize>::finished, this,
+                    [this, w, path, gen] {
+                QSize d = w->result(); w->deleteLater();
+                if (m_previewGen.load() != gen || m_path != path ||
+                    !m_isVideo || !isVisible()) return;
+                if (!d.isEmpty()) MpvWidget::rememberDims(path, d);
+                m_mpv->playFile(path, d);
+            });
+            w->setFuture(QtConcurrent::run(previewPool(), [path] {
+                QProcess proc;
+                proc.start(ffmpegHelper("ffprobe"),
+                    {"-v", "error", "-select_streams", "v:0",
+                     "-show_entries", "stream=width,height",
+                     "-of", "csv=p=0", path});
+                if (!proc.waitForFinished(3000)) { proc.kill(); return QSize(); }
+                QStringList parts = QString::fromUtf8(proc.readAllStandardOutput())
+                                        .trimmed().split(',');
+                if (parts.size() != 2) return QSize();
+                return QSize(parts[0].toInt(), parts[1].toInt());
+            }));
+        } else m_mpv->playFile(path, known);
     }
-    void closePreview() { stopMovie(); ++m_previewGen; if (m_mpv) m_mpv->stop(); hide(); m_path.clear(); emit closed(); }
+    bool hasContent() const {
+        return !m_image->pixmap().isNull() || !m_image->text().isEmpty();
+    }
+    void closePreview() {
+        stopMovie(); ++m_previewGen;
+        if (m_mpv) m_mpv->stop();
+        hide(); m_path.clear(); m_isVideo = false;
+        m_image->setPixmap(QPixmap()); m_image->setText(QString());
+        m_basePixmap = QPixmap(); m_videoThumb = QPixmap();
+        m_bar->hide(); m_indexLabel->hide(); m_info->hide(); m_infoKey.clear();
+        emit closed();
+    }
 protected:
     void showEvent(QShowEvent *e) override {
         QWidget::showEvent(e);
@@ -2781,6 +2834,7 @@ private:
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0, m_vw = 0, m_vh = 0;
     QPixmap m_basePixmap;
+    QPixmap m_videoThumb;
     QString m_path, m_name;
     QRect m_anchor;
     QPoint m_anchorCursor;
@@ -4707,9 +4761,16 @@ public:
             if (!m_loadingDir.isEmpty() && m_loadingDir != m_dir) return;
             loadDir(m_dir, false);
         });
-        m_preview = new HoverPreview(nullptr);
-        connect(m_preview, &HoverPreview::stepFile, this, [this](int d) { stepHover(d); });
-        connect(m_preview, &HoverPreview::closed, this, [this] { saveFolderIdx(); });
+        // Exactly ONE preview for all panes/tabs (was one per FileView:
+        // stale transparent top-level from the other pane = ghost box).
+        if (!sharedPreview()) {
+            sharedPreview() = new HoverPreview(nullptr);
+            connect(sharedPreview(), &HoverPreview::stepFile,
+                    [](int d) { if (previewOwner()) previewOwner()->stepHover(d); });
+            connect(sharedPreview(), &HoverPreview::closed,
+                    [] { if (previewOwner()) previewOwner()->saveFolderIdx(); });
+        }
+        m_preview = sharedPreview();
     }
     bool modelBusy() {
         return m_embIndexing || m_embPending.load() > 0 ||
@@ -4732,7 +4793,7 @@ public:
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
         m_embPool.clear(); m_facePool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
-        m_preview->closePreview();
+        closeOwnPreview();
     }
     ~FileView() override {
         // Don't let pool destructors wait out hundreds of queued jobs.
@@ -4745,7 +4806,8 @@ public:
         m_pool.clear();
         m_countPool.clear();
         m_queryPool.clear();
-        delete m_preview;
+        if (previewOwner() == this) { m_preview->closePreview(); previewOwner() = nullptr; }
+        // shared preview outlives views (app-lifetime singleton)
     }
 
     QString dir() const { return m_dir; }
@@ -5019,7 +5081,7 @@ public:
                 m_searchMode = false;
                 m_searchQuery.clear();
                 m_dir = path;
-                m_preview->closePreview();
+                closeOwnPreview();
                 ++m_generation;
                 m_countPool.clear(); // previous folder's queued counts
                 m_entries = std::move(fresh);
@@ -7118,6 +7180,10 @@ protected:
 
     // ---- hover / Imagus
     static FileView *&previewOwner() { static FileView *o = nullptr; return o; }
+    static HoverPreview *&sharedPreview() { static HoverPreview *p = nullptr; return p; }
+    void closeOwnPreview() { // never kill the other pane's preview
+        if (!previewOwner() || previewOwner() == this) m_preview->closePreview();
+    }
     QStringList m_folderFiles;
     int m_folderIdx = 0;
     QString m_folderPreviewDir;
@@ -7181,7 +7247,7 @@ protected:
         m_preview->prefetchImages(neighbours);
     }
     void showHover() {
-        if (!g_iconsEnabled) { m_preview->closePreview(); return; }
+        if (!g_iconsEnabled) { closeOwnPreview(); return; }
         if (m_menuOpen) return;
         if (!window()->isActiveWindow() &&
             !qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT")) return;
@@ -7255,7 +7321,7 @@ protected:
         saveFolderIdx();
         m_folderPreviewDir.clear(); m_folderFiles.clear();
         m_hoverTimer.stop();
-        m_preview->closePreview();
+        if (!previewOwner() || previewOwner() == this) m_preview->closePreview();
         if (previewOwner() == this) previewOwner() = nullptr;
     }
     void refreshHoverAtCursor() {
@@ -7270,7 +7336,7 @@ protected:
         if (QApplication::keyboardModifiers() &
             (Qt::ShiftModifier | Qt::ControlModifier)) {
             m_hoverTimer.stop();
-            m_preview->closePreview();
+            closeOwnPreview();
             return;
         }
         if (anyDragging()) return;
@@ -7286,7 +7352,7 @@ protected:
         m_hoverTimer.stop();
         if (wasPreviewing) {
             if (i >= 0 && true) showHover();
-            else m_preview->closePreview();
+            else closeOwnPreview();
         } else if (i >= 0 && true) {
             m_hoverTimer.start();
         }
@@ -7360,7 +7426,7 @@ protected:
         if (anyDragging()) return;
         if (barHeight() > 0 && ev->pos().y() < barHeight()) {
             m_hoverTimer.stop();
-            m_preview->closePreview();
+            closeOwnPreview();
             if (m_hover != -1) { m_hover = -1; update(); }
             setCursor(Qt::PointingHandCursor);
             return;
@@ -7368,7 +7434,7 @@ protected:
         unsetCursor();
         if (ev->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) {
             m_hoverTimer.stop();
-            m_preview->closePreview();
+            closeOwnPreview();
             return; // selecting: no previews
         }
         int i = indexAt(ev->pos());
@@ -7383,7 +7449,7 @@ protected:
             bool wasPreviewing = m_preview->isVisible();
             if (wasPreviewing) {
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
-                if (!sameItem) m_preview->closePreview();
+                if (!sameItem) closeOwnPreview();
             }
             if (i >= 0 && true
                 && !m_preview->isVisible()) {
@@ -7398,7 +7464,7 @@ protected:
             m_selection.contains(indexAt(m_pressPos))) {
             m_dragging = true;
             anyDragging() = true;
-            m_preview->closePreview();
+            closeOwnPreview();
             m_hoverTimer.stop();
             QStringList paths = selectedPaths();
             auto *mime = new QMimeData;
@@ -7484,7 +7550,7 @@ protected:
         QRect global(mapToGlobal(QPoint(0, 0)), size());
         if (global.contains(QCursor::pos())) return;
         m_hoverTimer.stop();
-        m_preview->closePreview();
+        closeOwnPreview();
         m_hover = -1;
         update();
     }
@@ -7501,7 +7567,7 @@ protected:
 
     void openEntry(int i, bool newTab = false) {
         const Entry e = m_entries[i];
-        m_preview->closePreview();
+        closeOwnPreview();
         if (e.isDir) {
             if (newTab) emit openInNewTab(e.path);
             else navigate(e.path);
@@ -7564,7 +7630,7 @@ protected:
     void keyPressEvent(QKeyEvent *ev) override {
         if (ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) {
             m_hoverTimer.stop();
-            m_preview->closePreview();
+            closeOwnPreview();
         }
         int colsN = m_grid ? cols() : 1;
         auto moveSel = [&](int d) {
@@ -7580,7 +7646,7 @@ protected:
             requestVisibleThumbs();
         };
         if (m_preview->isVisible()) {
-            if (ev->key() == Qt::Key_Escape) { m_preview->closePreview(); return; }
+            if (ev->key() == Qt::Key_Escape) { closeOwnPreview(); return; }
             // Space always focuses (video controls live there), even mid-preview
             if (ev->key() == Qt::Key_M && m_preview->isVideo()) {
                 m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return;
@@ -7613,7 +7679,7 @@ protected:
         case Qt::Key_Space: {
             // Folder-inner preview: focus the inner file being previewed,
             // not the folder entry (which has no image to show).
-            if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
+            if (previewOwner() == this && m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
                 !m_folderFiles.isEmpty()) {
                 int fi2 = (m_folderIdx % m_folderFiles.size() +
                            m_folderFiles.size()) % m_folderFiles.size();
@@ -8665,7 +8731,7 @@ public:
         m_scrollTarget = qBound(0.0, m_scrollTarget + dir * page,
                                 double(m_scroll->maximum()));
     }
-    void closePreviewIfAny() { m_hoverTimer.stop(); m_preview->closePreview(); }
+    void closePreviewIfAny() { m_hoverTimer.stop(); closeOwnPreview(); }
     void modifierReleased() {
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
@@ -8677,6 +8743,7 @@ public:
         }
     }
     static FileView *previewOwnerView() { return previewOwner(); }
+    HoverPreview *previewPtr() const { return m_preview; }
     void focusHovered() {
         if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
             !m_folderFiles.isEmpty()) {
@@ -8699,7 +8766,7 @@ public:
         }
     }
     bool previewKey(int key) {
-        if (!m_preview->isVisible()) return false;
+        if (!m_preview->isVisible() || previewOwner() != this) return false;
         if (key == Qt::Key_Space) { focusHovered(); return true; }
         if (key == Qt::Key_Right) { stepHover(1); return true; }
         if (key == Qt::Key_Left) { stepHover(-1); return true; }
@@ -11252,9 +11319,10 @@ private:
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
         fillAct->setCheckable(true);
         fillAct->setChecked(g_previewFill);
-        connect(fillAct, &QAction::toggled, this, [](bool on) {
+        connect(fillAct, &QAction::toggled, this, [this](bool on) {
             g_previewFill = on;
             QSettings().setValue("previewFill", on);
+            forEachView([](FileView *fv) { fv->closePreviewNow(); });
         });
         QAction *boundsAct = viewMenu->addAction("Bound Preview to Window");
         boundsAct->setCheckable(true);
@@ -11381,6 +11449,11 @@ private:
         cornerLay->setSpacing(2);
         for (QPushButton *b : {indexBtn, m_iconsBtn, m_hwBtn, soundBtn})
             b->setFixedWidth(34);
+        if (const QString dp = deckardFfmpegPath(); !dp.isEmpty()) {
+            auto *badge = new QLabel("🚀", corner);
+            badge->setToolTip("Deckard ffmpeg\n" + dp);
+            cornerLay->addWidget(badge);
+        }
         cornerLay->addWidget(m_simChip);
         cornerLay->addWidget(splitBtn);
         cornerLay->addWidget(indexBtn);
@@ -12328,8 +12401,11 @@ int main(int argc, char **argv) {
                    screenRect.width(), screenRect.height(),
                    pv.width(), pv.height());
             pv.closePreview();
+            bool cleared = !pv.hasContent() && !pv.isVisible();
             g_previewWindowBounds = saved;
-            check(winOk && scrOk,
+            FileView va, vb;
+            bool shared = va.previewPtr() && va.previewPtr() == vb.previewPtr();
+            check(winOk && scrOk && cleared && shared,
                   "preview bounds toggle window vs screen, alpha kept");
         }
 

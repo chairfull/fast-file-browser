@@ -15,7 +15,10 @@ class MpvWidget : public QWidget {
 public:
     explicit MpvWidget(QWidget *parent = nullptr);
     ~MpvWidget() override;
-    void playFile(const QString &path);
+    void playFile(const QString &path, QSize hint = QSize());
+    // Learned video dims per path: hwdec gate needs dims BEFORE load.
+    static QSize knownDims(const QString &path);
+    static void rememberDims(const QString &path, QSize d);
     // SW render target: unrotated dims, capped, even (chroma-subsampled
     // scaler crop rects round up past odd targets -> mp_image_crop assert).
     static QSize renderSizeFor(QSize widget, int rot90) {
@@ -49,6 +52,7 @@ public:
 signals:
     void positionChanged(double pos, double dur);
     void videoSizeChanged(int w, int h);
+    void playbackFailed(); // decode error after software retry
 protected:
     void paintEvent(QPaintEvent *) override;
 private:

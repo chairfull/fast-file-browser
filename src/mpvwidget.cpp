@@ -7,6 +7,7 @@
 #include <cstring>
 #include <QSettings>
 #include <cstdio>
+#include <QHash>
 
 MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // Not opaque: paint leaves the letterbox area unpainted so the focus
@@ -56,6 +57,16 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     mpv_observe_property(m_mpv, 0, "dheight", MPV_FORMAT_INT64);
     mpv_request_log_messages(m_mpv, "warn");
     mpv_set_wakeup_callback(m_mpv, &MpvWidget::onMpvEvents, this);
+}
+
+static QHash<QString, QSize> &dimsCache() {
+    static QHash<QString, QSize> c; return c;
+}
+QSize MpvWidget::knownDims(const QString &path) { return dimsCache().value(path); }
+void MpvWidget::rememberDims(const QString &path, QSize d) {
+    if (d.isEmpty()) return;
+    if (dimsCache().size() > 4096) dimsCache().clear();
+    dimsCache()[path] = d;
 }
 
 MpvWidget::~MpvWidget() {
@@ -155,15 +166,17 @@ void MpvWidget::handleEvents() {
             auto *end = static_cast<mpv_event_end_file *>(ev->data);
             if (end->reason == MPV_END_FILE_REASON_ERROR) {
                 fprintf(stderr, "[mpv] playback error: %s\n", mpv_error_string(end->error));
-                if (!m_hwFallbackTried && !m_currentPath.isEmpty() &&
+                if (m_hwdecOn && !m_hwFallbackTried && !m_currentPath.isEmpty() &&
                     end->error != MPV_ERROR_UNKNOWN_FORMAT) {
+                    // Retry same file software once. No async "stop"
+                    // first: it raced the reload and killed playback.
                     m_hwFallbackTried = true;
                     m_hwdecOn = false;
                     fprintf(stderr, "[mpv] retrying with software decode\n");
                     mpv_set_property_string(m_mpv, "hwdec", "no");
-                    const char *stop[] = {"stop", nullptr};
-                    mpv_command_async(m_mpv, 0, stop);
                     playFile(m_currentPath);
+                } else if (!m_currentPath.isEmpty()) {
+                    emit playbackFailed(); // preview shows poster, stays up
                 }
             }
         } else if (ev->event_id == MPV_EVENT_PROPERTY_CHANGE) {
@@ -183,6 +196,8 @@ void MpvWidget::handleEvents() {
                 else
                     m_vh = int(*static_cast<int64_t *>(prop->data));
                 if (m_vw > 0 && m_vh > 0) {
+                    if (!m_currentPath.isEmpty())
+                        rememberDims(m_currentPath, QSize(m_vw, m_vh));
                     emit videoSizeChanged(m_vw, m_vh);
                     // Outside the VAAPI size window hw setup fails;
                     // switch this file to software decode once, stopping
@@ -193,9 +208,7 @@ void MpvWidget::handleEvents() {
                         m_hwFallbackTried = true;
                         m_hwdecOn = false;
                         mpv_set_property_string(m_mpv, "hwdec", "no");
-                        const char *stop[] = {"stop", nullptr};
-                        mpv_command_async(m_mpv, 0, stop);
-                        playFile(m_currentPath);
+                        playFile(m_currentPath); // no stop: raced reload
                     }
                 }
             }
@@ -206,16 +219,24 @@ void MpvWidget::handleEvents() {
     }
 }
 
-void MpvWidget::playFile(const QString &path) {
+void MpvWidget::playFile(const QString &path, QSize hint) {
     if (!m_mpv) return;
     if (path != m_currentPath) {
         m_hwFallbackTried = false;
-        // No synchronous ffprobe: mpv reports dwidth/dheight, and handleEvents
-        // switches oversize/failed streams to software decode without
-        // freezing the UI on slow or remote files.
         QString hw = qEnvironmentVariable("PHOTON_HWDEC",
             QSettings("photon", "photon").value("hwdec", false).toBool()
                 ? QString("vaapi-copy") : QString("no"));
+        // VAAPI window 2048x1152: tall video (720x1280, 1088x1936)
+        // failed hw setup mid-load and playback died. Gate BEFORE
+        // load on probed/cached dims; unknown dims = software this
+        // load (dims learned from mpv for next time).
+        QSize d = hint.isEmpty() ? knownDims(path) : hint;
+        if (hw != "no" && (d.isEmpty() || !hwSizeOk(d.width(), d.height()))) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[mpv] hwdec off: dims %dx%d\n",
+                        qMax(0, d.width()), qMax(0, d.height()));
+            hw = "no";
+        }
         m_hwdecOn = hw != "no";
         mpv_set_property_string(m_mpv, "hwdec", hw.toUtf8().constData());
     }
