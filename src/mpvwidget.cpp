@@ -31,6 +31,13 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     mpv_set_option_string(m_mpv, "osd-level", "0");
     // Choppy on 2GHz CPU: drop frames rather than queue them, cheap
     // bilinear scaling (SW render scales on GUI thread), no dither.
+    // Memory/thread caps: split view already duplicates entries/
+    // thumbs per pane; uncapped decoder threads (all cores) + default
+    // demuxer cache (~150MB) on top made big videos die in split
+    // while playing fine unsplit. 2 decode threads, 32MB cache.
+    mpv_set_option_string(m_mpv, "vd-lavc-threads", "2");
+    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
+    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
     mpv_set_option_string(m_mpv, "framedrop", "vo");
     mpv_set_option_string(m_mpv, "scale", "bilinear");
     mpv_set_option_string(m_mpv, "cscale", "bilinear");

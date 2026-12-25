@@ -4792,6 +4792,12 @@ public:
                     [](int d) { if (previewOwner()) previewOwner()->stepHover(d); });
             connect(sharedPreview(), &HoverPreview::closed,
                     [] { if (previewOwner()) previewOwner()->saveFolderIdx(); });
+            // Bound mode parents preview to host window; if that host
+            // dies the singleton dies with it — clear statics so the
+            // next view recreates instead of dereferencing dangling.
+            connect(sharedPreview(), &QObject::destroyed, [] {
+                sharedPreview() = nullptr; previewOwner() = nullptr;
+            });
         }
         m_preview = sharedPreview();
     }
@@ -7469,27 +7475,36 @@ protected:
             return; // selecting: no previews
         }
         int i = indexAt(ev->pos());
-        if (m_preview->isVisible() && i >= 0 &&
+        // Preview up but owned by the OTHER pane: crossing into this
+        // pane must transfer ownership and swap instantly. Previously
+        // closeOwnPreview() no-opped (not owner) and the visible
+        // preview then blocked showHover/timer: no preview on this
+        // side until the other pane happened to close it.
+        bool foreignPreview = m_preview->isVisible() &&
+                              previewOwner() && previewOwner() != this;
+        if (m_preview->isVisible() && !foreignPreview && i >= 0 &&
             m_entries[i].path == m_preview->path())
             m_preview->followCursor(QCursor::pos()); // follow mouse
         else if (!m_preview->isVisible() && i >= 0 && i == m_hover &&
                  !m_hoverTimer.isActive())
             m_hoverTimer.start(); // preview was closed under us (guard/
                                   // bounds toggle): re-show same cell
+        if (foreignPreview && i >= 0 && i == m_hover) {
+            m_hoverTimer.stop(); showHover(); // same index, new pane
+        }
         if (i != m_hover) {
             m_hover = i;
             if (m_relatedHeld) computeRelated();
             update();
             m_hoverTimer.stop();
             bool wasPreviewing = m_preview->isVisible();
-            if (wasPreviewing) {
+            if (wasPreviewing && !foreignPreview) {
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
                 if (!sameItem) closeOwnPreview();
             }
-            if (i >= 0 && true
-                && !m_preview->isVisible()) {
-                // Sweeping across items while previewing swaps instantly;
-                // first hover still needs the dwell so it doesn't flash.
+            if (i >= 0 && (foreignPreview || !m_preview->isVisible())) {
+                // Sweeping across items/panes while previewing swaps
+                // instantly; first hover still needs the dwell.
                 if (wasPreviewing) showHover();
                 else m_hoverTimer.start();
             }
@@ -10218,6 +10233,9 @@ public:
         settings.setValue("session/leftIdx", m_tabs->currentIndex());
         settings.setValue("session/right", m_tabs2->isVisible() ? dirsOf(m_tabs2) : QStringList());
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
+        // _Exit bypasses QSettings destructor: without sync() the
+        // session (incl. split) never reached disk.
+        settings.sync();
     }
     void closeEvent(QCloseEvent *ev) override {
         QElapsedTimer t; t.start();
@@ -12480,6 +12498,64 @@ int main(int argc, char **argv) {
             bool shared = va.previewPtr() && va.previewPtr() == vb.previewPtr();
             check(winOk && scrOk && cleared && shared,
                   "preview bounds toggle window vs screen, alpha kept");
+        }
+
+        // Split session restore + preview owner transfer crossing panes.
+        {
+            QString d1 = tmp.path() + "/sess1", d2 = tmp.path() + "/sess2";
+            QDir().mkpath(d1); QDir().mkpath(d2);
+            QImage im(64, 64, QImage::Format_RGB32); im.fill(Qt::red);
+            im.save(d1 + "/a.png"); im.save(d2 + "/b.png");
+            QSettings st("photon", "photon");
+            auto oldL = st.value("session/left"), oldR = st.value("session/right");
+            st.setValue("session/left", QStringList{d1});
+            st.setValue("session/right", QStringList{d2});
+            st.sync();
+            bool splitRestored = false;
+            {
+                MainWindow win(QDir::homePath());
+                win.show();
+                QCoreApplication::processEvents();
+                int visTabs = 0;
+                for (QTabWidget *tw : win.findChildren<QTabWidget *>())
+                    if (tw->isVisible() && tw->count() > 0) ++visTabs;
+                splitRestored = visTabs >= 2;
+                win.saveSession(); // must sync to disk (close uses _Exit)
+                QSettings st2("photon", "photon");
+                splitRestored = splitRestored &&
+                    st2.value("session/right").toStringList().contains(d2);
+            }
+            if (oldL.isValid()) st.setValue("session/left", oldL);
+            else st.remove("session/left");
+            if (oldR.isValid()) st.setValue("session/right", oldR);
+            else st.remove("session/right");
+            st.sync();
+            // Crossing: preview owned by A, mouseMove on B swaps to B.
+            QWidget host; host.resize(1200, 600); host.show();
+            FileView va(&host), vb(&host);
+            va.setGeometry(0, 0, 600, 600); vb.setGeometry(600, 0, 600, 600);
+            va.show(); vb.show();
+            va.navigate(d1); vb.navigate(d2);
+            for (int i = 0; i < 200 && (va.entryCount() < 1 || vb.entryCount() < 1); ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+            bool crossed = false;
+            if (va.hoverPath(d1 + "/a.png") && va.previewPtr()->isVisible() &&
+                FileView::previewOwnerView() == &va) {
+                QCursor::setPos(vb.mapToGlobal(QPoint(75, 60)));
+                QMouseEvent mv(QEvent::MouseMove, QPointF(75, 60),
+                               QPointF(vb.mapToGlobal(QPoint(75, 60))),
+                               Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(&vb, &mv);
+                QCoreApplication::processEvents();
+                crossed = FileView::previewOwnerView() == &vb &&
+                          vb.previewPtr()->isVisible() &&
+                          vb.previewPtr()->path() == d2 + "/b.png";
+            }
+            va.previewPtr()->closePreview();
+            check(splitRestored && crossed,
+                  "split session restore+sync, preview crosses panes");
         }
 
 
