@@ -52,8 +52,8 @@ if [ "$BUILD_DECKARD" = 1 ]; then
         --disable-gpl --disable-nonfree --disable-doc --disable-ffplay \
         --disable-avdevice --disable-network \
         --disable-hwaccels \
-        --disable-encoders --enable-encoder=png,mjpeg \
-        --disable-muxers --enable-muxer=null,image2,wav \
+        --disable-encoders --enable-encoder=png,mjpeg,wrapped_avframe,pcm_s16le \
+        --disable-muxers --enable-muxer=null,image2,image2pipe,wav \
         --disable-protocols --enable-protocol=file,pipe,fd \
         $EXTRA $CCOPT ) >"$CACHE/configure.log" 2>&1 || {
         echo "deckard configure failed, tail of $CACHE/configure.log:"; tail -20 "$CACHE/configure.log"; exit 1; }
