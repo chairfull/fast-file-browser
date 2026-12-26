@@ -1,57 +1,49 @@
 # Photon
 
-A lightning-fast file browser for Ubuntu/Kubuntu.
-Free, open, experimental. Not a Dolphin replacement yet. Keep Dolphin installed.
+Lightning-fast file browser for Kubuntu. Experimental. Keep Dolphin.
 
-Benchmark: the speed of light. Opens instantly. Searches instantly. Previews instantly.
-Built for old hardware, spinning disks, and SiriKali/gocryptfs vaults.
+![grid](docs/grid.png)
 
-![Photon](screenshot-photos.png)
+Hover = full preview. Video plays. Alt+wheel scrubs.
 
-## Why it's fast
+![hover](docs/hover.png)
 
-- Previews cached in each folder (`.photon.pack`). No redoing. No plaintext thumbnails leaking from vaults.
-- Only visible items generate previews. Scrolling reprioritises.
-- Virtualised grid. No per-item widgets.
-- Filename index in memory. Search ranks exact matches first.
-- One poster frame per video. No storyboard database.
+Space = focus. Zoom, pan, flip, rotate.
 
-## Features
+![focus](docs/focus.png)
 
-- Tabs. Split view (drag tab down, or Ctrl+\). Places sidebar. F4 terminal.
-- Imagus-style hover: full image/video at cursor, video actually plays, wheel scrubs. Preview never blocks the mouse.
-- Q/W/E/I flip/rotate/invert preview. P properties overlay. Shift/Ctrl suppresses previews.
-- Tight grid. Name overlaid on preview. Folder mini-grids. Text previews with syntax highlighting. Audio waveforms. PDF first pages.
-- Filter always visible (Ctrl+I): fuzzy, any word order, `*.mp4`, `type:video`, `size:>100mb`, `tag:face`, colour picker, similarity, `sem:beach`.
-- Per-folder type hiding + sort. Hidden items always announced. Never fake-empty.
-- Multi-select. Drag = move, Ctrl = copy, Esc cancels. Conflicts decided before anything moves. Replace goes to Trash. Ctrl+Z undoes.
-- Embeddings (optional download, Edit → Debug): DINOv2 similarity + MobileCLIP text search. Cached in-folder. Background indexing, toggleable, progress bottom-right. Pink dot = indexed.
+Tabs. Split. Places. F4 terminal. Session restored.
+
+![split](docs/split.png)
+
+## Fast because
+
+- Previews cached per folder: `.photon.pack`. Travels with the folder. Encrypted inside vaults.
+- Visible items only. Scroll reprioritises.
+- One poster per video. No storyboard database.
+- Optional [Deckard ffmpeg](https://github.com/timsoret/deckard-ffmpeg) bundle: ~2× faster helpers + playback on old CPUs.
+
+## Also
+
+- Filter per pane: fuzzy, `*.mp4`, `type:video`, `size:>100mb`, colour, similarity, meaning + OCR.
+- Folder hover previews contents. ←/→ cycles inside.
+- Text, PDF, audio waveform, archive previews.
+- Drag = move. Ctrl = copy. Esc cancels. Conflicts decided first. Ctrl+Z undoes.
+- Transfer progress in KDE notifications.
+- Pinboards. Duplicates finder. Face search for specific people.
+- Optional models (Edit → Debug): DINOv2 + MobileCLIP. Indexing opt-in per folder, recursive, cool by default.
 
 ## Build
 
 ```sh
 sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr
-./build.sh
-./build/photon
+./build.sh && ./build/photon
 ```
 
-Optional Deckard ffmpeg (faster helpers): extract `deckard-ffmpeg/` beside the binary or into `~/.local/share/photon/`, or set `PHOTON_FFMPEG_DIR`. Falls back to system ffmpeg.
+Deckard bundle (optional): extract `deckard-ffmpeg/` from the `deckard-binary` branch into `~/.local/share/photon/`. 🚀 = active. Falls back to system.
 
 ## Safety
 
-- Browsing writes `.photon.pack` per folder (toggleable). Embedding packs too, if models downloaded.
-- Move/copy never overwrites without your pre-scanned decision. Cross-drive copies verify before deleting source.
-- File operations are young. Test on copies. Dolphin for irreplaceable stuff.
-- `./build/photon --test-transfer` runs sandbox transfer tests.
+Browsing writes `.photon.pack` (toggleable). Moves never overwrite undecided. Cross-drive copies verify before deleting. Young code: test on copies.
 
-## Limits
-
-- No network protocols. No Baloo/tags/ratings.
-- Terminal is basic. No full-screen TUIs.
-- Huge cross-drive copies have no progress bar yet.
-- `sem:` search is coarse. Similarity is good, not Yandex.
-- MobileCLIP weights are Apple AMLR (personal/research only, never bundled). DINOv2 is Apache 2.0.
-
-## Licence
-
-MIT. See [LICENSE](LICENSE).
+MIT. MobileCLIP weights: Apple AMLR, personal/research only, never bundled. DINOv2: Apache 2.0.
