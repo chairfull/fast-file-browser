@@ -36,11 +36,10 @@ Tabs. Split. Places. F4 terminal. Session restored.
 ## Build
 
 ```sh
-sudo apt install qt6-base-dev libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr
-./build.sh && ./build/photon
+./install.sh   # deps + build + Deckard bundle + desktop entry; --no-deckard / --no-desktop to skip
 ```
 
-Deckard bundle (optional): extract `deckard-ffmpeg/` from the `deckard-binary` branch into `~/.local/share/photon/`. 🚀 = active. Falls back to system.
+🚀 = Deckard active. Falls back to system.
 
 ## Safety
 
