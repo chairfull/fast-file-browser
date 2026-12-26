@@ -10871,6 +10871,10 @@ public:
         return t;
     }
     void syncChrome() {
+        if (m_splitBtn && m_tabs2) {
+            QSignalBlocker b(m_splitBtn);
+            m_splitBtn->setChecked(!m_tabs2->isHidden());
+        }
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw) continue;
             bool active = (tw == m_activeTabs);
@@ -11004,7 +11008,7 @@ private:
         if (m_iconsBtn) {
             QSignalBlocker b(m_iconsBtn);
             m_iconsBtn->setChecked(on);
-            m_iconsBtn->setText("🖼");
+            m_iconsBtn->setText("🖼️");
             m_iconsBtn->setToolTip(on ? "Icons (F3)" : "Icons off (F3)");
         }
         if (m_iconsAct) {
@@ -11633,7 +11637,7 @@ private:
             });
             if (!on) QTimer::singleShot(2000, this, [this] { maybeUnloadModels(); });
         });
-        m_iconsBtn = new QPushButton("🖼", this);
+        m_iconsBtn = new QPushButton("🖼️", this);
         m_iconsBtn->setObjectName("iconsBtn");
         m_iconsBtn->setCheckable(true);
         m_iconsBtn->setChecked(g_iconsEnabled);
@@ -11643,7 +11647,7 @@ private:
         connect(m_iconsBtn, &QPushButton::toggled, this, [this](bool on) {
             setIconsEnabled(on);
         });
-        m_hwBtn = new QPushButton("⚡", this);
+        m_hwBtn = new QPushButton("⚡️", this);
         m_hwBtn->setObjectName("hwBtn");
         m_hwBtn->setCheckable(true);
         m_hwBtn->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
@@ -11662,22 +11666,40 @@ private:
         m_simChip->hide();
         connect(m_simChip, &QPushButton::clicked, this,
                 [this] { view()->clearSimilarity(); });
-        auto *splitBtn = new QPushButton("◫", this);
+        m_splitBtn = new QPushButton("🪟", this);
+        auto *splitBtn = m_splitBtn;
         splitBtn->setObjectName("splitBtn");
+        splitBtn->setCheckable(true);
+        splitBtn->setChecked(m_tabs2 && !m_tabs2->isHidden());
         splitBtn->setToolTip("Split view (Ctrl+\\)");
         splitBtn->setFlat(true);
         splitBtn->setFocusPolicy(Qt::NoFocus);
-        splitBtn->setFixedWidth(34);
         connect(splitBtn, &QPushButton::clicked, this,
-                [this] { toggleSplit(); });
+                [this] { toggleSplit(); syncChrome(); });
         auto *corner = new QWidget(this);
         auto *cornerLay = new QHBoxLayout(corner);
         cornerLay->setContentsMargins(0, 0, 0, 0);
         cornerLay->setSpacing(2);
-        for (QPushButton *b : {indexBtn, m_iconsBtn, m_hwBtn, soundBtn})
-            b->setFixedWidth(34);
+        // One spec for every corner toggle: same box, emoji font/size,
+        // checked = highlight fill (flat theme checked state was invisible
+        // or inconsistent per glyph/system emoji font).
+        for (QPushButton *b : {splitBtn, indexBtn, m_iconsBtn, m_hwBtn, soundBtn}) {
+            b->setFixedSize(34, 28);
+            QFont f("Noto Color Emoji");
+            f.setPixelSize(16);
+            b->setFont(f);
+            b->setStyleSheet(
+                "QPushButton{background:transparent;border:1px solid transparent;"
+                "border-radius:4px;padding:0;margin:0;}"
+                "QPushButton:hover{background:palette(midlight);}"
+                "QPushButton:checked{background:palette(highlight);"
+                "border:1px solid palette(highlight);}");
+        }
         if (const QString dp = deckardFfmpegPath(); !dp.isEmpty()) {
             auto *badge = new QLabel("🚀", corner);
+            badge->setFixedSize(34, 28);
+            badge->setAlignment(Qt::AlignCenter);
+            { QFont f("Noto Color Emoji"); f.setPixelSize(16); badge->setFont(f); }
             badge->setToolTip("Deckard ffmpeg\n" + dp + "\nlibmpv: " + MpvWidget::libmpvPath());
             cornerLay->addWidget(badge);
         }
@@ -11711,7 +11733,7 @@ private:
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal;
     QPushButton *m_colorBtn = nullptr;
-    QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr;
+    QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr, *m_splitBtn = nullptr;
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
     FileView *m_colorTarget = nullptr;
     QString m_ramText;
