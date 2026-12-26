@@ -24,6 +24,7 @@
 #include <QFile>
 #include <QImageReader>
 #include <QMovie>
+#include <QFontDatabase>
 #include <QBuffer>
 #include <QProcess>
 #include <QProgressDialog>
@@ -410,7 +411,7 @@ static bool downloadedVariantMatches(bool dino) {
     return have == (dino ? dinoVariant() : clipVariant());
 }
 
-enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Other };
+enum class Kind { Dir, Image, Video, Text, Audio, Pdf, Archive, Font, Other };
 // toLower() without the Unicode machinery when the string is plain
 // ASCII (the overwhelmingly common filename); identical result either
 // way, non-ASCII falls back to QString::toLower().
@@ -444,6 +445,7 @@ static Kind kindOf(const QString &name, bool isDir) {
         add(Kind::Audio, {"mp3","flac","ogg","oga","wav","m4a","opus","aac","wma","aiff","mid","midi"});
         add(Kind::Pdf, {"pdf"});
         add(Kind::Archive, {"zip","kra","tar","gz","xz","bz2","7z","rar","cbz","epub","docx","odt","jar"});
+        add(Kind::Font, {"ttf","otf","woff","woff2","ttc","otc"});
         return m;
     }();
     QString lowerName = lowerFast(name);
@@ -1240,6 +1242,31 @@ static QImage decodeImage(const QString &path, int maxDim) {
         QImage img = r.read();
         if (!img.isNull()) return img;
     }
+    // SVG without the Qt qsvg plugin (libqt6svg6): Deckard ffmpeg has no
+    // librsvg, so it returns nothing. rsvg-convert first, then system
+    // ffmpeg (distro builds usually link librsvg).
+    if (path.endsWith(".svg", Qt::CaseInsensitive) ||
+        path.endsWith(".svgz", Qt::CaseInsensitive)) {
+        QProcess rp;
+        rp.start("rsvg-convert", {"-w", QString::number(maxDim),
+                                  "-h", QString::number(maxDim),
+                                  "--keep-aspect-ratio", path});
+        HelperGuard rg(rp);
+        if (rp.waitForFinished(3000)) {
+            QImage img = QImage::fromData(rp.readAllStandardOutput());
+            if (!img.isNull()) return img;
+        } else rp.kill();
+        QProcess sp;
+        QString sscale = QString("scale='min(%1,iw)':-2").arg(maxDim);
+        sp.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path,
+                            "-frames:v", "1", "-vf", sscale,
+                            "-f", "image2pipe", "-vcodec", "png", "-"});
+        HelperGuard sg(sp);
+        if (sp.waitForFinished(3000)) {
+            QImage img = QImage::fromData(sp.readAllStandardOutput());
+            if (!img.isNull()) return img;
+        } else sp.kill();
+    }
     // Qt image-format plugins for webp/avif/heic/jxl are often not installed;
     // ffmpeg (already a dependency) decodes all of them.
     QProcess proc;
@@ -1496,6 +1523,7 @@ static QIcon formatIconFor(const QString &path, bool isDir, Kind kind) {
         case Kind::Text: names << "text-x-generic"; break;
         case Kind::Pdf: names << "application-pdf"; break;
         case Kind::Archive: names << "package-x-generic"; break;
+        case Kind::Font: names << "font-x-generic"; break;
         default: break;
         }
         names << "application-x-executable" << "text-x-generic";
@@ -1516,6 +1544,52 @@ static QImage makeSystemIconThumb(const QString &path) {
     cp.setRenderHint(QPainter::SmoothPixmapTransform);
     cp.drawPixmap((150 - pm.width()) / 2, (118 - pm.height()) / 2, pm);
     return canvas;
+}
+// Font preview: loaded on demand only (visible thumb / hover), removed
+// after render. Zero startup cost. WOFF may fail in Qt -> caller falls
+// back to system icon.
+static QImage makeFontThumb(const QString &path, QSize size = QSize(150, 118),
+                            bool sample = false) {
+    if (QFileInfo(path).size() > 32LL * 1024 * 1024)
+        return sample ? QImage() : makeSystemIconThumb(path);
+    static QMutex fontMutex; // QFontDatabase: serialize load+render+remove
+    QMutexLocker lock(&fontMutex);
+    int id = QFontDatabase::addApplicationFont(path);
+    if (id < 0) return sample ? QImage() : makeSystemIconThumb(path);
+    QStringList fams = QFontDatabase::applicationFontFamilies(id);
+    if (fams.isEmpty()) { QFontDatabase::removeApplicationFont(id);
+        return sample ? QImage() : makeSystemIconThumb(path); }
+    QString fam = fams.first();
+    QImage img(size, QImage::Format_RGB32);
+    img.fill(QColor(250, 250, 247));
+    QPainter p(&img);
+    p.setRenderHint(QPainter::TextAntialiasing);
+    p.setPen(QColor(30, 32, 38));
+    if (!sample) {
+        QFont f(fam); f.setPixelSize(64);
+        p.setFont(f);
+        p.drawText(img.rect(), Qt::AlignCenter, "Aa");
+    } else {
+        int x = 28, y = 18;
+        auto line = [&](const QString &text, int px, const QColor &c) {
+            QFont f(fam); f.setPixelSize(px);
+            p.setFont(f); p.setPen(c);
+            QFontMetrics fm(f);
+            y += fm.ascent();
+            p.drawText(x, y, fm.elidedText(text, Qt::ElideRight, size.width() - 2 * x));
+            y += fm.descent() + qMax(8, px / 3);
+        };
+        line(fam, 44, QColor(20, 22, 28));
+        line("The quick brown fox jumps over the lazy dog", 36, QColor(30, 32, 38));
+        line("Pack my box with five dozen liquor jugs!", 28, QColor(50, 54, 64));
+        line("ABCDEFGHIJKLMNOPQRSTUVWXYZ", 30, QColor(30, 32, 38));
+        line("abcdefghijklmnopqrstuvwxyz", 30, QColor(30, 32, 38));
+        line("0123456789 !@#$%^&*()_+-=[]{};:,.<>?", 26, QColor(50, 54, 64));
+        line("Sphinx of black quartz, judge my vow 1234567890", 20, QColor(80, 85, 95));
+    }
+    p.end();
+    QFontDatabase::removeApplicationFont(id);
+    return img;
 }
 static bool textPreviewDark() {
     QSettings st("photon", "photon");
@@ -2269,7 +2343,7 @@ public:
     }
     void updateInfo() {
         if (!m_info) return;
-        if (!g_previewInfo || m_path.isEmpty()) { m_info->hide(); m_infoKey.clear(); return; }
+        if ((!g_previewInfo && m_genMode != 4) || m_path.isEmpty()) { m_info->hide(); m_infoKey.clear(); return; }
         QString key = m_path + "|" + QString::number(width()) + "x" +
             QString::number(height()) + "|" + QString::number(m_vw) + "x" +
             QString::number(m_vh) + "|" + QString::number(m_basePixmap.width()) +
@@ -2542,6 +2616,39 @@ public:
                 }));
         }
     }
+    // Unknown/non-previewable: large system icon + properties, no fake
+    // image. No icon resolvable = no preview at all.
+    void showIcon(const QString &path, const QPoint &cursor) {
+        QPixmap pm = formatIconFor(path, false, Kind::Other).pixmap(256, 256);
+        if (pm.isNull()) { closePreview(); return; }
+        stopMovie();
+        ++m_previewGen; // drop any in-flight render for previous file
+        beginSwap();
+        m_genMode = 4;
+        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        resetTransform(); m_basePixmap = QPixmap();
+        if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
+        QSize cap = capSize();
+        QSize box(qMin(440, cap.width()), qMin(340, cap.height()));
+        QImage canvas(box, QImage::Format_ARGB32_Premultiplied);
+        canvas.fill(Qt::transparent);
+        QPainter cp(&canvas);
+        cp.setRenderHint(QPainter::SmoothPixmapTransform);
+        // Never upscale a small theme icon into blur (Breeze gives 256).
+        QSize is = pm.size().scaled(qMin(256, qMin(box.width() - 32, qMax(128, pm.width() * 2))),
+                                     qMin(256, qMin(box.height() - 32, qMax(128, pm.height() * 2))),
+                                     Qt::KeepAspectRatio);
+        cp.drawPixmap(QPoint((box.width() - is.width()) / 2,
+                             (box.height() - is.height()) / 2),
+                      pm.scaled(is, Qt::KeepAspectRatio,
+                                Qt::SmoothTransformation));
+        m_image->setText(QString());
+        m_image->setPixmap(QPixmap::fromImage(canvas));
+        setFixedSize(box);
+        placeAt(cursor); // updateInfo: forced for icon mode
+        show(); raise();
+        endSwap();
+    }
     void showGenerated(const QString &path, const QPoint &cursor, int mode,
                        const QPixmap &thumb = QPixmap(), bool keepPage = false) {
         bool sameFile = path == m_path;
@@ -2558,7 +2665,8 @@ public:
         // expected final box, so first frame already has content+size;
         // no thumb + already visible: hold previous frame until ready.
         // Either way no blank half-cap box snapping to final size.
-        QSize expect = mode == 4 ? QSize(360, 240)
+        QSize expect = mode == 5 ? QSize(qMin(cap.width(), 920), qMin(cap.height(), 620))
+                     : mode == 4 ? QSize(360, 240)
                      : mode == 2 ? QSize(qMin(cap.width(), 900),
                                          qMin(cap.height(), qMin(cap.width(), 900) * 11 / 8))
                      : QSize(cap.width() / 2, cap.height() / 2);
@@ -2601,6 +2709,7 @@ public:
                 return;
             }
             beginSwap();
+            if (img.isNull() && mode == 5) { showIcon(p, m_anchorCursor); return; }
             if (img.isNull()) {
                 // Render failed: keep this file's placeholder + info.
                 // A held previous frame is NOT a placeholder -- keeping
@@ -2631,7 +2740,8 @@ public:
                                                &m_previewGen, gen)
                  : mode == 2 ? makePdfThumb(p, qMin(cap.width(), 900), pg)
                  : mode == 3 ? makeArchiveThumb(p, QSize(cap.width() / 2, cap.height() / 2))
-                 : mode == 4 ? QImage(360, 240, QImage::Format_RGB32)
+                 : mode == 5 ? makeFontThumb(p, QSize(qMin(cap.width(), 920), qMin(cap.height(), 620)), true)
+                 : mode == 4 ? QImage() // unknown: showIcon, never fake
                              : makeTextThumb(p, QSize(cap.width(), cap.height()), tl);
         }));
     }
@@ -7195,6 +7305,7 @@ protected:
                         : kind == Kind::Audio ? makeAudioThumb(path)
                         : kind == Kind::Pdf ? makePdfThumb(path, thumbSizeSetting())
                         : kind == Kind::Archive ? makeArchiveThumb(path)
+                        : kind == Kind::Font ? makeFontThumb(path)
                         : kind == Kind::Other ? makeSystemIconThumb(path)
                         : makeFolderThumb(path, 2, QSize(150, 118),
                                           &m_generation, gen);
@@ -7354,7 +7465,8 @@ protected:
             else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
             else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2, e.thumb);
             else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3, e.thumb);
-            else m_preview->showGenerated(e.path, QCursor::pos(), 4, e.thumb);
+            else if (e.kind == Kind::Font) m_preview->showGenerated(e.path, QCursor::pos(), 5, e.thumb);
+            else m_preview->showIcon(e.path, QCursor::pos());
         }
     }
     void closePreviewNow() {
@@ -10501,7 +10613,15 @@ public:
         // Dragging a tab down into the viewer splits: tab moves to other pane.
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (tw && obj == tw->tabBar()) {
-                if (ev->type() == QEvent::MouseButtonPress) {
+                if (ev->type() == QEvent::MouseButtonDblClick) {
+                    auto *me = static_cast<QMouseEvent *>(ev);
+                    if (me->button() == Qt::LeftButton &&
+                        tw->tabBar()->tabAt(me->pos()) >= 0) {
+                        // Double-click tab = right-click tab menu.
+                        emit tw->tabBar()->customContextMenuRequested(me->pos());
+                        return true;
+                    }
+                } else if (ev->type() == QEvent::MouseButtonPress) {
                     auto *me = static_cast<QMouseEvent *>(ev);
                     m_tabDragStart = me->pos();
                     m_tabDragIndex = tw->tabBar()->tabAt(me->pos());
@@ -11363,18 +11483,28 @@ private:
             forEachView([this](FileView *fv) { fv->setGridMode(m_grid); });
         });
         gridAct->setCheckable(true); gridAct->setChecked(m_grid);
-        auto *hiddenAct = viewMenu->addAction("Show Hidden Files", QKeySequence("Ctrl+H"), this, [this] {
-            m_showHiddenFiles = !m_showHiddenFiles;
-            QSettings("photon", "photon").setValue("showHiddenFiles", m_showHiddenFiles);
-            forEachView([this](FileView *fv) { fv->setShowHiddenFiles(m_showHiddenFiles); });
-        });
+        auto *hiddenAct = viewMenu->addAction("Show Hidden Files\tCtrl+H");
+        auto *hiddenDirAct = viewMenu->addAction("Show Hidden Folders");
         hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHiddenFiles);
-        auto *hiddenDirAct = viewMenu->addAction("Show Hidden Folders", this, [this] {
+        hiddenDirAct->setCheckable(true); hiddenDirAct->setChecked(m_showHiddenFolders);
+        // Ctrl+H toggles hidden files+folders together.
+        hiddenAct->setShortcut(QKeySequence("Ctrl+H"));
+        connect(hiddenAct, &QAction::triggered, this, [this, hiddenAct, hiddenDirAct] {
+            bool on = !(m_showHiddenFiles && m_showHiddenFolders);
+            m_showHiddenFiles = m_showHiddenFolders = on;
+            QSettings("photon", "photon").setValue("showHiddenFiles", on);
+            QSettings("photon", "photon").setValue("showHiddenFolders", on);
+            hiddenAct->setChecked(on); hiddenDirAct->setChecked(on);
+            forEachView([on](FileView *fv) {
+                fv->setShowHiddenFiles(on); fv->setShowHiddenFolders(on);
+            });
+        });
+        connect(hiddenDirAct, &QAction::triggered, this, [this, hiddenDirAct] {
             m_showHiddenFolders = !m_showHiddenFolders;
             QSettings("photon", "photon").setValue("showHiddenFolders", m_showHiddenFolders);
+            hiddenDirAct->setChecked(m_showHiddenFolders);
             forEachView([this](FileView *fv) { fv->setShowHiddenFolders(m_showHiddenFolders); });
         });
-        hiddenDirAct->setCheckable(true); hiddenDirAct->setChecked(m_showHiddenFolders);
         auto *sizeAct = viewMenu->addAction("Show File Size", this, [this] {
             m_showSize = !m_showSize;
             QSettings("photon", "photon").setValue("showSize", m_showSize);
