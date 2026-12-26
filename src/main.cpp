@@ -2445,11 +2445,9 @@ public:
     }
     // One-frame swap: all mutations with updates off, single repaint.
     void beginSwap() { setUpdatesEnabled(false); }
-    // Alpha child overlay: Qt blits the moved widget's old composite
-    // (image over OLD grid bg) immediately and defers the bg repaint,
-    // so the background inside the box lagged 1-2 frames behind the
-    // box while shaking the cursor. Repainting the parent region
-    // synchronously moves box+content+bg atomically.
+    // Alpha child overlay: nothing is painted behind the image; the
+    // grid beneath in the same backing store shows through. Moving
+    // the visible box blits that composite (see placeAt).
     bool alphaContent() const {
         return parentWidget() && m_image && m_image->isVisible() &&
                !m_image->pixmap().isNull() &&
@@ -2457,9 +2455,11 @@ public:
     }
     void endSwap() {
         setUpdatesEnabled(true);
-        if (alphaContent() && isVisible())
-            parentWidget()->repaint(geometry());
-        else
+        if (alphaContent() && isVisible()) {
+            // Dirty the stack, not just us: grid first, then image.
+            parentWidget()->update(geometry());
+            update();
+        } else
             repaint();
     }
     void positionInfo() {
@@ -3023,13 +3023,27 @@ private:
             pos.setY(cursor.y() - height() - 20); // flip above cursor
         pos.setX(qBound(avail.left(), pos.x(), qMax(avail.left(), avail.right() - width())));
         pos.setY(qBound(avail.top(), pos.y(), qMax(avail.top(), avail.bottom() - height())));
-        setGeometry(QRect(pos, size())); // move+size atomically, no align frame
-        updateInfo();
-        // Alpha follow: synchronous parent repaint of old+new rect so
-        // the grid showing through alpha is never a frame behind.
+        QRect newGeo(pos, size());
+        // Alpha follow: moving a visible child makes Qt blit its old
+        // composite (image over OLD bg) to the new spot, and a parent
+        // repaint clips the child out -- bg inside the box stays
+        // shifted by the mouse delta (the warp). Hide-move-show has
+        // no composite to blit; dirty old+new and let one paint pass
+        // sample the grid at the current position. All synchronous
+        // within the mouse event, so no intermediate frame presents.
         if (wasVisible && updatesEnabled() && alphaContent() &&
-            oldGeo != geometry())
-            parentWidget()->repaint(oldGeo.united(geometry()));
+            oldGeo != newGeo) {
+            hide();
+            parentWidget()->update(oldGeo);
+            setGeometry(newGeo);
+            show();
+            raise();
+            parentWidget()->update(newGeo);
+            update();
+        } else {
+            setGeometry(newGeo); // move+size atomically, no align frame
+        }
+        updateInfo();
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
@@ -12762,6 +12776,66 @@ int main(int argc, char **argv) {
             bool posterFirst = pv.isVisible() && pv.hasContent();
             pv.closePreview();
             cleared = cleared && rebound && posterFirst;
+            // Alpha follow warp: striped bg, 50% blue image. Move by
+            // one stripe; sampled blend must flip with the bg under
+            // the box, not carry the old composite (blit warp).
+            {
+                QWidget phost;
+                phost.resize(640, 480);
+                QLabel stripes(&phost);
+                QPixmap sp(640, 480);
+                { QPainter pp(&sp);
+                  for (int x = 0; x < 640; x += 32)
+                      pp.fillRect(x, 0, 32, 480,
+                                  (x / 32) % 2 ? Qt::black : Qt::white); }
+                stripes.setPixmap(sp);
+                stripes.setGeometry(0, 0, 640, 480);
+                phost.show();
+                QString small = tmp.path() + "/small-alpha.png";
+                QImage sm(160, 120, QImage::Format_ARGB32);
+                sm.fill(QColor(0, 0, 255, 128));
+                sm.save(small);
+                HoverPreview apv;
+                g_previewWindowBounds = true;
+                bool savedFill = g_previewFill;
+                g_previewFill = false;
+                apv.attachTo(&phost);
+                QRect pwin(phost.mapToGlobal(QPoint(0, 0)), phost.size());
+                apv.setAnchor(pwin);
+                apv.showImage(small, QPixmap(), pwin.topLeft() + QPoint(40, 40));
+                for (int i = 0; i < 200 && !apv.hasContent(); ++i) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QThread::msleep(5);
+                }
+                auto sample = [&] {
+                    QCoreApplication::processEvents();
+                    QImage shot = phost.grab().toImage();
+                    QPoint c = apv.geometry().center();
+                    return shot.pixelColor(c);
+                };
+                QColor before = sample();
+                QPoint cur = pwin.topLeft() + QPoint(72, 40);
+                apv.followCursor(cur); // +32px: opposite stripe
+                QColor after = sample();
+                // 50% blue over white ~(127,127,255), over black
+                // ~(0,0,127): red channel must flip sides of 64.
+                bool warpOk = apv.isVisible() &&
+                    ((before.red() > 64) != (after.red() > 64));
+                QElapsedTimer pt; pt.start();
+                for (int i = 0; i < 50; ++i) {
+                    apv.followCursor(pwin.topLeft() +
+                                     QPoint(40 + (i % 2) * 32, 40));
+                    QCoreApplication::processEvents();
+                }
+                printf("[alpha-warp] follow+paint %.2f ms/move\n",
+                       pt.elapsed() / 50.0);
+                printf("[alpha-warp] before %d,%d,%d after %d,%d,%d\n",
+                       before.red(), before.green(), before.blue(),
+                       after.red(), after.green(), after.blue());
+                check(warpOk, "alpha follow samples bg at current pos");
+                apv.closePreview();
+                g_previewFill = savedFill;
+            }
             g_previewWindowBounds = saved;
             FileView va, vb;
             bool shared = va.previewPtr() && va.previewPtr() == vb.previewPtr();
