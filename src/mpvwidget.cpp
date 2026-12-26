@@ -22,6 +22,7 @@ struct MpvApi {
     decltype(&mpv_set_option_string) set_option_string;
     decltype(&mpv_set_property_string) set_property_string;
     decltype(&mpv_set_property) set_property;
+    decltype(&mpv_get_property) get_property;
     decltype(&mpv_command_async) command_async;
     decltype(&mpv_observe_property) observe_property;
     decltype(&mpv_request_log_messages) request_log_messages;
@@ -56,6 +57,7 @@ static const MpvApi *api() {
             sym("mpv_set_option_string",api->set_option_string);
             sym("mpv_set_property_string",api->set_property_string);
             sym("mpv_set_property",api->set_property);
+            sym("mpv_get_property",api->get_property);
             sym("mpv_command_async",api->command_async);
             sym("mpv_observe_property",api->observe_property);
             sym("mpv_request_log_messages",api->request_log_messages);
@@ -241,6 +243,21 @@ void MpvWidget::handleEvents() {
             fprintf(stderr, "[mpv/%s] %s", msg->prefix, msg->text);
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) fprintf(stderr, "[mpv] file loaded\n");
+            // Authoritative dims, queried directly: observed
+            // dwidth/dheight only fire on CHANGE, so arrow-cycling
+            // to a video sharing a dimension with the previous one
+            // never re-emitted the pair -- widget stayed at the old
+            // aspect and letterbox bars showed as black side edges.
+            // Fresh hover worked because stop() made them unavailable.
+            int64_t dw = 0, dh = 0;
+            api()->get_property(m_mpv, "dwidth", MPV_FORMAT_INT64, &dw);
+            api()->get_property(m_mpv, "dheight", MPV_FORMAT_INT64, &dh);
+            if (dw > 0 && dh > 0 && (int(dw) != m_vw || int(dh) != m_vh)) {
+                m_vw = int(dw); m_vh = int(dh);
+                if (!m_currentPath.isEmpty())
+                    rememberDims(m_currentPath, QSize(m_vw, m_vh));
+                emit videoSizeChanged(m_vw, m_vh);
+            }
         } else if (ev->event_id == MPV_EVENT_END_FILE) {
             auto *end = static_cast<mpv_event_end_file *>(ev->data);
             if (end->reason == MPV_END_FILE_REASON_ERROR) {
@@ -319,8 +336,10 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
         m_hwdecOn = hw != "no";
         api()->set_property_string(m_mpv, "hwdec", hw.toUtf8().constData());
     }
-    // Never carry the previous file's dimensions into this load.
-    m_vw = 0; m_vh = 0;
+    // Never carry the previous file's dimensions into this load;
+    // seed from hint/known so paint crop is right from frame one.
+    QSize seed = hint.isEmpty() ? knownDims(path) : hint;
+    m_vw = seed.width(); m_vh = seed.height();
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
     m_frame = QImage(); m_frameReady = false;
     QByteArray p = path.toUtf8();
@@ -333,6 +352,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
 }
 void MpvWidget::stop() {
     m_currentPath.clear(); m_frame = QImage(); m_frameReady = false;
+    m_vw = 0; m_vh = 0;
     if (!m_mpv) return;
     const char *args[] = {"stop", nullptr};
     api()->command_async(m_mpv, 0, args);

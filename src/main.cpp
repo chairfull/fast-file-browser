@@ -2445,7 +2445,23 @@ public:
     }
     // One-frame swap: all mutations with updates off, single repaint.
     void beginSwap() { setUpdatesEnabled(false); }
-    void endSwap() { setUpdatesEnabled(true); repaint(); }
+    // Alpha child overlay: Qt blits the moved widget's old composite
+    // (image over OLD grid bg) immediately and defers the bg repaint,
+    // so the background inside the box lagged 1-2 frames behind the
+    // box while shaking the cursor. Repainting the parent region
+    // synchronously moves box+content+bg atomically.
+    bool alphaContent() const {
+        return parentWidget() && m_image && m_image->isVisible() &&
+               !m_image->pixmap().isNull() &&
+               m_image->pixmap().hasAlphaChannel();
+    }
+    void endSwap() {
+        setUpdatesEnabled(true);
+        if (alphaContent() && isVisible())
+            parentWidget()->repaint(geometry());
+        else
+            repaint();
+    }
     void positionInfo() {
         if (!m_info) return;
         QSize s = m_info->sizeHint();
@@ -2819,6 +2835,7 @@ public:
         beginSwap();
         stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoThumb = thumb;
+        m_vw = m_vh = 0; // never carry previous video's dims (cycle)
         resetTransform();
         // Poster until first frame: mpv still holds the previous
         // file's frame until playFile clears it, and repainting
@@ -2826,8 +2843,14 @@ public:
         ensureMpv()->clearFrame(); m_mpv->hide();
         m_image->show(); m_bar->show(); m_bar->raise();
         m_bar->frac = 0;
-        // Poster aspect = video aspect: no 854x480 -> real-size snap.
-        if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
+        // Real dims if learned/probed before, else poster aspect:
+        // arrow-cycling must land on the same geometry as hover.
+        // (Thumb alone can be cell-cropped, leaving black side bars
+        // until/unless mpv re-emits a dimension pair.)
+        QSize known0 = MpvWidget::knownDims(path);
+        if (!known0.isEmpty()) { m_vw = known0.width(); m_vh = known0.height();
+                                 resizeToFit(m_vw, m_vh); }
+        else if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
         else resizeToFit(854, 480);
         if (!thumb.isNull())
             m_image->setPixmap(thumb.scaled(size(), Qt::IgnoreAspectRatio,
@@ -2984,6 +3007,8 @@ private:
         if (isVisible()) placeAt(m_anchorCursor);
     }
     void placeAt(const QPoint &cursorGlobal) {
+        QRect oldGeo = geometry();
+        bool wasVisible = isVisible();
         m_anchorCursor = cursorGlobal;
         // Child overlay: work in parent (main window) coordinates.
         QPoint cursor = parentWidget() ? parentWidget()->mapFromGlobal(cursorGlobal)
@@ -3000,6 +3025,11 @@ private:
         pos.setY(qBound(avail.top(), pos.y(), qMax(avail.top(), avail.bottom() - height())));
         setGeometry(QRect(pos, size())); // move+size atomically, no align frame
         updateInfo();
+        // Alpha follow: synchronous parent repaint of old+new rect so
+        // the grid showing through alpha is never a frame behind.
+        if (wasVisible && updatesEnabled() && alphaContent() &&
+            oldGeo != geometry())
+            parentWidget()->repaint(oldGeo.united(geometry()));
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
@@ -6639,11 +6669,15 @@ protected:
         entries = std::move(sorted);
     }
 
-    void paintEvent(QPaintEvent *) override {
+    void paintEvent(QPaintEvent *ev) override {
         QPainter p(this);
         p.setRenderHint(QPainter::SmoothPixmapTransform, g_thumbSmooth);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
-        p.fillRect(rect(), palette().base());
+        // Clip-aware: alpha preview follow repaints old+new preview
+        // rect synchronously; painting every visible cell each move
+        // would make that atomic repaint the new lag.
+        QRect clip = ev->rect();
+        p.fillRect(clip, palette().base());
         int first = 0, last = 0;
         visibleRange(0, &first, &last);
         if (m_grid) { // name/meta font, once instead of per cell
@@ -6653,6 +6687,7 @@ protected:
             QRect r = cellRect(i);
             if (r.bottom() < 0) continue;
             if (r.top() > height()) break;
+            if (!r.intersects(clip)) continue;
             const Entry &e = m_entries[i];
             if (!m_grid && i == m_selected) {
                 p.setPen(Qt::NoPen);
