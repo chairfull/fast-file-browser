@@ -17,6 +17,7 @@ public:
     ~MpvWidget() override;
     void playFile(const QString &path, QSize hint = QSize());
     // Learned video dims per path: hwdec gate needs dims BEFORE load.
+    static QString libmpvPath(); // dlopened libmpv actually in use
     static QSize knownDims(const QString &path);
     static void rememberDims(const QString &path, QSize d);
     // SW render target: unrotated dims, capped, even (chroma-subsampled

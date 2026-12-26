@@ -9,61 +9,132 @@
 #include <cstdio>
 #include <QHash>
 
+#include <dlfcn.h>
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+// dlopen libmpv: bundled Deckard-linked libmpv if present, else system.
+// No link-time dependency, corrupt/absent bundle falls back cleanly.
+struct MpvApi {
+    decltype(&mpv_create) create; decltype(&mpv_destroy) destroy;
+    decltype(&mpv_terminate_destroy) terminate_destroy;
+    decltype(&mpv_initialize) initialize;
+    decltype(&mpv_set_option_string) set_option_string;
+    decltype(&mpv_set_property_string) set_property_string;
+    decltype(&mpv_set_property) set_property;
+    decltype(&mpv_command_async) command_async;
+    decltype(&mpv_observe_property) observe_property;
+    decltype(&mpv_request_log_messages) request_log_messages;
+    decltype(&mpv_set_wakeup_callback) set_wakeup_callback;
+    decltype(&mpv_wait_event) wait_event;
+    decltype(&mpv_event_name) event_name;
+    decltype(&mpv_error_string) error_string;
+    decltype(&mpv_render_context_create) render_context_create;
+    decltype(&mpv_render_context_free) render_context_free;
+    decltype(&mpv_render_context_set_update_callback) render_context_set_update_callback;
+    decltype(&mpv_render_context_update) render_context_update;
+    decltype(&mpv_render_context_render) render_context_render;
+};
+static QString g_libmpvPath;
+static const MpvApi *api() {
+    static const MpvApi *a = []() -> const MpvApi* {
+        QStringList cand;
+        if (auto e=qEnvironmentVariable("PHOTON_LIBMPV"); !e.isEmpty()) cand<<e;
+        cand << QCoreApplication::applicationDirPath()+"/deckard-ffmpeg/lib/libmpv.so"
+             << QDir::homePath()+"/.local/share/photon/deckard-ffmpeg/lib/libmpv.so"
+             << "libmpv.so.2" << "libmpv.so";
+        for (const QString &c : cand) {
+            if (c.contains('/') && !QFileInfo::exists(c)) continue;
+            void *h = dlopen(c.toUtf8().constData(), RTLD_NOW|RTLD_LOCAL);
+            if (!h) { if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) fprintf(stderr,"[mpv] dlopen %s failed: %s\n",qPrintable(c),dlerror()); continue; }
+            auto *api = new MpvApi();
+            bool ok=true;
+            auto sym=[&](const char*n,auto &fn){ fn=reinterpret_cast<std::decay_t<decltype(fn)>>(dlsym(h,n)); if(!fn) ok=false; };
+            sym("mpv_create",api->create); sym("mpv_destroy",api->destroy);
+            sym("mpv_terminate_destroy",api->terminate_destroy);
+            sym("mpv_initialize",api->initialize);
+            sym("mpv_set_option_string",api->set_option_string);
+            sym("mpv_set_property_string",api->set_property_string);
+            sym("mpv_set_property",api->set_property);
+            sym("mpv_command_async",api->command_async);
+            sym("mpv_observe_property",api->observe_property);
+            sym("mpv_request_log_messages",api->request_log_messages);
+            sym("mpv_set_wakeup_callback",api->set_wakeup_callback);
+            sym("mpv_wait_event",api->wait_event);
+            sym("mpv_event_name",api->event_name);
+            sym("mpv_error_string",api->error_string);
+            sym("mpv_render_context_create",api->render_context_create);
+            sym("mpv_render_context_free",api->render_context_free);
+            sym("mpv_render_context_set_update_callback",api->render_context_set_update_callback);
+            sym("mpv_render_context_update",api->render_context_update);
+            sym("mpv_render_context_render",api->render_context_render);
+            if (!ok) { delete api; dlclose(h); continue; }
+            g_libmpvPath=c;
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) fprintf(stderr,"[mpv] libmpv -> %s\n",qPrintable(c));
+            return api;
+        }
+        return nullptr;
+    }();
+    return a;
+}
+QString MpvWidget::libmpvPath() { api(); return g_libmpvPath; }
+
 MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // Not opaque: paint leaves the letterbox area unpainted so the focus
     // backdrop (or grid, in hover) shows there instead of black bars.
-    m_mpv = mpv_create();
+    if (!api()) return;
+    m_mpv = api()->create();
     if (!m_mpv) return;
-    mpv_set_option_string(m_mpv, "vo", "libmpv");
+    api()->set_option_string(m_mpv, "vo", "libmpv");
     // vaapi-copy: hardware decode on AMD/Intel, frames in system memory.
     // Direct VAAPI->GL interop on old AMD (R9/UVD) is a black-frame source.
-    mpv_set_option_string(m_mpv, "hwdec",
+    api()->set_option_string(m_mpv, "hwdec",
                           qEnvironmentVariable("PHOTON_HWDEC",
             QSettings("photon", "photon").value("hwdec", false).toBool()
                 ? QString("vaapi-copy") : QString("no")).toUtf8().constData());
     // Only codecs the R9-era UVD actually decodes; VP9/AV1 go straight to
     // software instead of failing VAAPI setup first.
-    mpv_set_option_string(m_mpv, "hwdec-codecs", "h264,mpeg2video,vc1");
-    mpv_set_option_string(m_mpv, "aid", "no"); // audio-less hover: exact seeks
-    mpv_set_option_string(m_mpv, "mute", "yes");
-    mpv_set_option_string(m_mpv, "loop-file", "inf");
-    mpv_set_option_string(m_mpv, "keep-open", "yes");
-    mpv_set_option_string(m_mpv, "osd-level", "0");
+    api()->set_option_string(m_mpv, "hwdec-codecs", "h264,mpeg2video,vc1");
+    api()->set_option_string(m_mpv, "aid", "no"); // audio-less hover: exact seeks
+    api()->set_option_string(m_mpv, "mute", "yes");
+    api()->set_option_string(m_mpv, "loop-file", "inf");
+    api()->set_option_string(m_mpv, "keep-open", "yes");
+    api()->set_option_string(m_mpv, "osd-level", "0");
     // Choppy on 2GHz CPU: drop frames rather than queue them, cheap
     // bilinear scaling (SW render scales on GUI thread), no dither.
     // Memory/thread caps: split view already duplicates entries/
     // thumbs per pane; uncapped decoder threads (all cores) + default
     // demuxer cache (~150MB) on top made big videos die in split
     // while playing fine unsplit. 2 decode threads, 32MB cache.
-    mpv_set_option_string(m_mpv, "vd-lavc-threads", "2");
-    mpv_set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
-    mpv_set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
-    mpv_set_option_string(m_mpv, "framedrop", "vo");
-    mpv_set_option_string(m_mpv, "scale", "bilinear");
-    mpv_set_option_string(m_mpv, "cscale", "bilinear");
-    mpv_set_option_string(m_mpv, "dscale", "bilinear");
-    mpv_set_option_string(m_mpv, "dither", "no");
-    mpv_set_option_string(m_mpv, "correct-downscaling", "no");
-    mpv_set_option_string(m_mpv, "input-default-bindings", "no");
-    mpv_set_option_string(m_mpv, "config", "no");
-    if (mpv_initialize(m_mpv) < 0) { mpv_destroy(m_mpv); m_mpv = nullptr; return; }
+    api()->set_option_string(m_mpv, "vd-lavc-threads", "2");
+    api()->set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
+    api()->set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
+    api()->set_option_string(m_mpv, "framedrop", "vo");
+    api()->set_option_string(m_mpv, "scale", "bilinear");
+    api()->set_option_string(m_mpv, "cscale", "bilinear");
+    api()->set_option_string(m_mpv, "dscale", "bilinear");
+    api()->set_option_string(m_mpv, "dither", "no");
+    api()->set_option_string(m_mpv, "correct-downscaling", "no");
+    api()->set_option_string(m_mpv, "input-default-bindings", "no");
+    api()->set_option_string(m_mpv, "config", "no");
+    if (api()->initialize(m_mpv) < 0) { api()->destroy(m_mpv); m_mpv = nullptr; return; }
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_SW)},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
-    if (mpv_render_context_create(&m_render, m_mpv, params) < 0) {
+    if (api()->render_context_create(&m_render, m_mpv, params) < 0) {
         fprintf(stderr, "[mpv] render context create failed\n");
         m_render = nullptr;
         return;
     }
-    mpv_render_context_set_update_callback(m_render, &MpvWidget::onMpvUpdate, this);
-    mpv_observe_property(m_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
-    mpv_observe_property(m_mpv, 0, "pause", MPV_FORMAT_FLAG);
-    mpv_observe_property(m_mpv, 0, "dwidth", MPV_FORMAT_INT64);
-    mpv_observe_property(m_mpv, 0, "dheight", MPV_FORMAT_INT64);
-    mpv_request_log_messages(m_mpv, "warn");
-    mpv_set_wakeup_callback(m_mpv, &MpvWidget::onMpvEvents, this);
+    api()->render_context_set_update_callback(m_render, &MpvWidget::onMpvUpdate, this);
+    api()->observe_property(m_mpv, 0, "time-pos", MPV_FORMAT_DOUBLE);
+    api()->observe_property(m_mpv, 0, "duration", MPV_FORMAT_DOUBLE);
+    api()->observe_property(m_mpv, 0, "pause", MPV_FORMAT_FLAG);
+    api()->observe_property(m_mpv, 0, "dwidth", MPV_FORMAT_INT64);
+    api()->observe_property(m_mpv, 0, "dheight", MPV_FORMAT_INT64);
+    api()->request_log_messages(m_mpv, "warn");
+    api()->set_wakeup_callback(m_mpv, &MpvWidget::onMpvEvents, this);
 }
 
 static QHash<QString, QSize> &dimsCache() {
@@ -77,8 +148,8 @@ void MpvWidget::rememberDims(const QString &path, QSize d) {
 }
 
 MpvWidget::~MpvWidget() {
-    if (m_render) mpv_render_context_free(m_render);
-    if (m_mpv) mpv_terminate_destroy(m_mpv);
+    if (m_render) api()->render_context_free(m_render);
+    if (m_mpv) api()->terminate_destroy(m_mpv);
 }
 
 void MpvWidget::onMpvEvents(void *ctx) {
@@ -98,7 +169,7 @@ void MpvWidget::onMpvUpdate(void *ctx) {
 
 void MpvWidget::renderFrame() {
     if (!m_render || width() <= 0 || height() <= 0) return;
-    if (!(mpv_render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME)) return;
+    if (!(api()->render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME)) return;
     // Render at unrotated dims; paint rotates. Rendering into the swapped
     // widget size would warp the aspect ratio. Capped at 1280 long edge
     // (mpv scales into this buffer on the GUI thread) and even-sized:
@@ -116,7 +187,7 @@ void MpvWidget::renderFrame() {
         {MPV_RENDER_PARAM_SW_POINTER, m_frame.bits()},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
-    mpv_render_context_render(m_render, params);
+    api()->render_context_render(m_render, params);
     if (!m_frameReady) { m_frameReady = true; emit frameReady(); }
     update();
 }
@@ -161,10 +232,10 @@ void MpvWidget::paintEvent(QPaintEvent *) {
 void MpvWidget::handleEvents() {
     if (!m_mpv) return;
     while (true) {
-        mpv_event *ev = mpv_wait_event(m_mpv, 0);
+        mpv_event *ev = api()->wait_event(m_mpv, 0);
         if (!ev || ev->event_id == MPV_EVENT_NONE) break;
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
-            fprintf(stderr, "[mpv] event %s\n", mpv_event_name(ev->event_id));
+            fprintf(stderr, "[mpv] event %s\n", api()->event_name(ev->event_id));
         if (ev->event_id == MPV_EVENT_LOG_MESSAGE) {
             auto *msg = static_cast<mpv_event_log_message *>(ev->data);
             fprintf(stderr, "[mpv/%s] %s", msg->prefix, msg->text);
@@ -173,7 +244,7 @@ void MpvWidget::handleEvents() {
         } else if (ev->event_id == MPV_EVENT_END_FILE) {
             auto *end = static_cast<mpv_event_end_file *>(ev->data);
             if (end->reason == MPV_END_FILE_REASON_ERROR) {
-                fprintf(stderr, "[mpv] playback error: %s\n", mpv_error_string(end->error));
+                fprintf(stderr, "[mpv] playback error: %s\n", api()->error_string(end->error));
                 if (m_hwdecOn && !m_hwFallbackTried && !m_currentPath.isEmpty() &&
                     end->error != MPV_ERROR_UNKNOWN_FORMAT) {
                     // Retry same file software once. No async "stop"
@@ -181,7 +252,7 @@ void MpvWidget::handleEvents() {
                     m_hwFallbackTried = true;
                     m_hwdecOn = false;
                     fprintf(stderr, "[mpv] retrying with software decode\n");
-                    mpv_set_property_string(m_mpv, "hwdec", "no");
+                    api()->set_property_string(m_mpv, "hwdec", "no");
                     playFile(m_currentPath);
                 } else if (!m_currentPath.isEmpty()) {
                     emit playbackFailed(); // preview shows poster, stays up
@@ -215,7 +286,7 @@ void MpvWidget::handleEvents() {
                         !m_hwFallbackTried && !m_currentPath.isEmpty()) {
                         m_hwFallbackTried = true;
                         m_hwdecOn = false;
-                        mpv_set_property_string(m_mpv, "hwdec", "no");
+                        api()->set_property_string(m_mpv, "hwdec", "no");
                         playFile(m_currentPath); // no stop: raced reload
                     }
                 }
@@ -246,7 +317,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
             hw = "no";
         }
         m_hwdecOn = hw != "no";
-        mpv_set_property_string(m_mpv, "hwdec", hw.toUtf8().constData());
+        api()->set_property_string(m_mpv, "hwdec", hw.toUtf8().constData());
     }
     // Never carry the previous file's dimensions into this load.
     m_vw = 0; m_vh = 0;
@@ -254,42 +325,42 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
     m_frame = QImage(); m_frameReady = false;
     QByteArray p = path.toUtf8();
     const char *args[] = {"loadfile", p.constData(), nullptr};
-    int rc = mpv_command_async(m_mpv, 0, args);
+    int rc = api()->command_async(m_mpv, 0, args);
     if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
         fprintf(stderr, "[mpv] loadfile %s rc=%d\n", qPrintable(path), rc);
     const char *play[] = {"set", "pause", "no", nullptr};
-    mpv_command_async(m_mpv, 0, play);
+    api()->command_async(m_mpv, 0, play);
 }
 void MpvWidget::stop() {
     m_currentPath.clear(); m_frame = QImage(); m_frameReady = false;
     if (!m_mpv) return;
     const char *args[] = {"stop", nullptr};
-    mpv_command_async(m_mpv, 0, args);
+    api()->command_async(m_mpv, 0, args);
 }
 void MpvWidget::seekRelative(double s) {
     if (!m_mpv) return;
     QByteArray v = QByteArray::number(s);
     const char *args[] = {"seek", v.constData(), "relative+exact", nullptr};
-    mpv_command_async(m_mpv, 0, args);
+    api()->command_async(m_mpv, 0, args);
 }
 void MpvWidget::seekFraction(double frac) {
     if (!m_mpv || m_dur <= 0) return;
     QByteArray v = QByteArray::number(frac * 100.0);
     const char *args[] = {"seek", v.constData(), "absolute-percent+exact", nullptr};
-    mpv_command_async(m_mpv, 0, args);
+    api()->command_async(m_mpv, 0, args);
 }
 void MpvWidget::togglePause() {
     if (!m_mpv) return;
     const char *args[] = {"cycle", "pause", nullptr};
-    mpv_command_async(m_mpv, 0, args);
+    api()->command_async(m_mpv, 0, args);
 }
 void MpvWidget::setMuted(bool muted) {
     m_muted = muted;
     if (!m_mpv) return;
-    mpv_set_property_string(m_mpv, "aid", muted ? "no" : "auto");
-    mpv_set_property_string(m_mpv, "mute", muted ? "yes" : "no");
+    api()->set_property_string(m_mpv, "aid", muted ? "no" : "auto");
+    api()->set_property_string(m_mpv, "mute", muted ? "yes" : "no");
 }
 
 void MpvWidget::setSpeed(double speed) {
-    if (m_mpv) mpv_set_property(m_mpv, "speed", MPV_FORMAT_DOUBLE, &speed);
+    if (m_mpv) api()->set_property(m_mpv, "speed", MPV_FORMAT_DOUBLE, &speed);
 }

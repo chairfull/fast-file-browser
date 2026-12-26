@@ -11548,7 +11548,7 @@ private:
             b->setFixedWidth(34);
         if (const QString dp = deckardFfmpegPath(); !dp.isEmpty()) {
             auto *badge = new QLabel("🚀", corner);
-            badge->setToolTip("Deckard ffmpeg\n" + dp);
+            badge->setToolTip("Deckard ffmpeg\n" + dp + "\nlibmpv: " + MpvWidget::libmpvPath());
             cornerLay->addWidget(badge);
         }
         cornerLay->addWidget(m_simChip);
