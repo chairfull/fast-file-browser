@@ -1277,6 +1277,45 @@ static QImage decodeImage(const QString &path, int maxDim) {
     if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
     return QImage::fromData(proc.readAllStandardOutput());
 }
+// Hover decode: exact fit box, not square maxDim (tall alpha decoded
+// 1881 tall for a 1058 target, then smooth-rescaled again on the GUI
+// thread = the 1-2 frame alpha delay). Premultiply here, worker-side:
+// QPixmap::fromImage then copies instead of converting whole frame.
+static QImage decodeImageFit(const QString &path, QSize box) {
+    QImageReader r(path);
+    r.setAutoTransform(true);
+    QSize nat = r.size();
+    bool huge = nat.isValid() && qint64(nat.width()) * nat.height() > 64LL * 1024 * 1024;
+    bool bigSvg = path.endsWith(".svg", Qt::CaseInsensitive) &&
+                  QFileInfo(path).size() > 2 * 1024 * 1024;
+    QImage img;
+    if (!huge && !bigSvg && nat.isValid()) {
+        QSize t = nat;
+        if (r.transformation() >= QImageIOHandler::TransformationRotate90)
+            t.transpose();
+        r.setScaledSize(t.scaled(box, Qt::KeepAspectRatio));
+        img = r.read();
+    }
+    if (img.isNull()) {
+        // No Qt plugin (webp/avif/...): ffmpeg, bounded BOTH dims,
+        // fastest PNG pipe (default compression cost ~350ms extra).
+        QProcess proc;
+        QString scale = QString("scale='min(%1,iw)':'min(%2,ih)':"
+                                "force_original_aspect_ratio=decrease")
+                            .arg(box.width()).arg(box.height());
+        startFfmpeg(proc, {"-v", "quiet", "-threads", "1", "-i", path,
+                           "-frames:v", "1", "-vf", scale,
+                           "-compression_level", "0", "-pred", "none",
+                           "-f", "image2pipe", "-vcodec", "png", "-"});
+        HelperGuard guard(proc);
+        if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
+        img = QImage::fromData(proc.readAllStandardOutput());
+    }
+    if (!img.isNull() && img.hasAlphaChannel() &&
+        img.format() != QImage::Format_ARGB32_Premultiplied)
+        img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    return img;
+}
 static int thumbSizeSetting();
 static QImage makeImageThumb(const QString &path) {
     return decodeImage(path, thumbSizeSetting());
@@ -2343,7 +2382,8 @@ public:
     }
     void updateInfo() {
         if (!m_info) return;
-        if ((!g_previewInfo && m_genMode != 4) || m_path.isEmpty()) { m_info->hide(); m_infoKey.clear(); return; }
+        // Properties toggle is absolute: off = never, any type.
+        if (!g_previewInfo || m_path.isEmpty()) { m_info->hide(); m_infoKey.clear(); return; }
         QString key = m_path + "|" + QString::number(width()) + "x" +
             QString::number(height()) + "|" + QString::number(m_vw) + "x" +
             QString::number(m_vh) + "|" + QString::number(m_basePixmap.width()) +
@@ -2534,15 +2574,17 @@ public:
         if (cached) {
             m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
             m_basePixmap = m_hoverCache[path];
-            QPixmap pm = m_basePixmap.scaled(
-                target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
-                Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = (!target.isEmpty() && m_basePixmap.size() == target)
+                ? m_basePixmap // exact-size hit: zero GUI rescale
+                : m_basePixmap.scaled(
+                      target.isEmpty() ? fitSize(m_basePixmap.size(), cap) : target,
+                      Qt::KeepAspectRatio, Qt::SmoothTransformation);
             m_image->setPixmap(pm);
             if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
                 qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
         } else if (!placeholder.isNull() && !target.isEmpty())
             m_image->setPixmap(placeholder.scaled(target,
-                Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+                Qt::IgnoreAspectRatio, Qt::FastTransformation)); // brief
         placeAt(cursor);
         show(); raise();
         endSwap();
@@ -2559,9 +2601,11 @@ public:
             if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
             m_basePixmap = QPixmap::fromImage(img);
             cacheInsert(p, m_basePixmap);
-            QPixmap pm = m_basePixmap.scaled(
-                target.isEmpty() ? fitSize(img.size(), cap) : target,
-                Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            QPixmap pm = (!target.isEmpty() && img.size() == target)
+                ? m_basePixmap
+                : m_basePixmap.scaled(
+                      target.isEmpty() ? fitSize(img.size(), cap) : target,
+                      Qt::KeepAspectRatio, Qt::SmoothTransformation);
             beginSwap();
             m_image->setPixmap(pm);
             if (target.isEmpty() || qAbs(pm.width()-target.width()) > 2 ||
@@ -2569,9 +2613,10 @@ public:
             placeAt(m_anchorCursor); // mouse may have followed since show
             endSwap();
         });
-        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, cap] {
+        QSize box = target.isEmpty() ? cap : target;
+        watcher->setFuture(QtConcurrent::run(previewPool(), [this, gen, p, box] {
             if (m_previewGen.load() != gen) return QImage();
-            return decodeImage(p, qMax(cap.width(), cap.height()));
+            return decodeImageFit(p, box);
         }));
     }
     void cacheInsert(const QString &path, const QPixmap &pm) {
@@ -2601,6 +2646,12 @@ public:
             if (path.isEmpty() || m_hoverCache.contains(path) ||
                 m_prefetching.value(path, 0) == gen) continue;
             m_prefetching[path] = gen;
+            QSize box = cap; // exact hover target, so hit needs no rescale
+            { QImageReader hr(path); hr.setAutoTransform(true);
+              if (hr.size().isValid()) { QSize nat = hr.size();
+                  if (hr.transformation() >= QImageIOHandler::TransformationRotate90)
+                      nat.transpose();
+                  box = fitSize(nat, cap); } }
             auto *watcher = new QFutureWatcher<QImage>(this);
             connect(watcher, &QFutureWatcher<QImage>::finished,
                     this, [this, watcher, path, gen] {
@@ -2610,9 +2661,9 @@ public:
                 if (!img.isNull()) cacheInsert(path, QPixmap::fromImage(img));
             });
             watcher->setFuture(QtConcurrent::run(prefetchPool(),
-                [this, gen, path, cap] {
+                [this, gen, path, box] {
                     if (m_prefetchGen.load() != gen) return QImage();
-                    return decodeImage(path, qMax(cap.width(), cap.height()));
+                    return decodeImageFit(path, box);
                 }));
         }
     }
@@ -2645,7 +2696,7 @@ public:
         m_image->setText(QString());
         m_image->setPixmap(QPixmap::fromImage(canvas));
         setFixedSize(box);
-        placeAt(cursor); // updateInfo: forced for icon mode
+        placeAt(cursor);
         show(); raise();
         endSwap();
     }
@@ -11772,6 +11823,9 @@ static int runPackLockChild(int argc, char **argv, int i) {
 
 int main(int argc, char **argv) {
     g_bootClock.start();
+    for (int i = 1; i < argc; ++i) // --verbose == PHOTON_DEBUG=1
+        if (std::strcmp(argv[i], "--verbose") == 0)
+            qputenv("PHOTON_DEBUG", "1");
     mallopt(M_ARENA_MAX, 2); // many pools: cap glibc arena retention
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)

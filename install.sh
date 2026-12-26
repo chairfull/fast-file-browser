@@ -21,7 +21,7 @@ done
 die() { echo "install.sh: $*" >&2; exit 1; }
 
 # --- deps (sudo only if something is actually missing) ---
-DEPS="qt6-base-dev libqt6svg6 librsvg2-bin fonts-noto-color-emoji libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr git curl"
+DEPS="qt6-base-dev qt6-image-formats-plugins libqt6svg6 librsvg2-bin fonts-noto-color-emoji libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr git curl"
 MISSING=""
 for pkg in $DEPS; do
     if command -v dpkg >/dev/null 2>&1; then
