@@ -210,6 +210,23 @@ static void startFfmpeg(QProcess &proc, const QStringList &args) {
     if (r != "ffmpeg" && !proc.waitForStarted(3000))
         proc.start("ffmpeg", args); // bundled failed: PATH fallback
 }
+// Decode via ffmpeg; if the bundled build returns nothing (codec it
+// lacks, e.g. some WebP variants), retry system ffmpeg before giving up.
+static QImage ffmpegDecodeImage(const QStringList &args, int timeoutMs = 3000) {
+    const QString r = ffmpegHelper("ffmpeg");
+    for (const QString &bin : {r, QString("ffmpeg")}) {
+        QProcess proc;
+        proc.start(bin, args);
+        HelperGuard guard(proc);
+        if (!proc.waitForFinished(timeoutMs)) { proc.kill(); proc.waitForFinished(500); }
+        else {
+            QImage img = QImage::fromData(proc.readAllStandardOutput());
+            if (!img.isNull()) return img;
+        }
+        if (bin == "ffmpeg") break;
+    }
+    return {};
+}
 // Tree-index progress for the brain tooltip (written on a worker thread).
 static QMutex g_treeMutex;
 static QString g_treeDir;
@@ -1269,13 +1286,15 @@ static QImage decodeImage(const QString &path, int maxDim) {
     }
     // Qt image-format plugins for webp/avif/heic/jxl are often not installed;
     // ffmpeg (already a dependency) decodes all of them.
-    QProcess proc;
-    QString scale = QString("scale='min(%1,iw)':-2").arg(maxDim);
-    startFfmpeg(proc, {"-v", "quiet", "-threads", "1", "-i", path, "-frames:v", "1",
-                          "-vf", scale, "-f", "image2pipe", "-vcodec", "png", "-"});
-    HelperGuard guard(proc);
-    if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
-    return QImage::fromData(proc.readAllStandardOutput());
+    // Bound BOTH dims: width-only scale turned portrait WebP into a
+    // 168x3360 PNG pipe -- slow enough to hit the timeout on a busy
+    // disk, then the negative cache hid the icon all session.
+    QString scale = QString("scale='min(%1,iw)':'min(%1,ih)':"
+                            "force_original_aspect_ratio=decrease").arg(maxDim);
+    return ffmpegDecodeImage({"-v", "quiet", "-threads", "1", "-i", path,
+                              "-frames:v", "1", "-vf", scale,
+                              "-compression_level", "0", "-pred", "none",
+                              "-f", "image2pipe", "-vcodec", "png", "-"});
 }
 // Hover decode: exact fit box, not square maxDim (tall alpha decoded
 // 1881 tall for a 1058 target, then smooth-rescaled again on the GUI
@@ -1299,17 +1318,13 @@ static QImage decodeImageFit(const QString &path, QSize box) {
     if (img.isNull()) {
         // No Qt plugin (webp/avif/...): ffmpeg, bounded BOTH dims,
         // fastest PNG pipe (default compression cost ~350ms extra).
-        QProcess proc;
         QString scale = QString("scale='min(%1,iw)':'min(%2,ih)':"
                                 "force_original_aspect_ratio=decrease")
                             .arg(box.width()).arg(box.height());
-        startFfmpeg(proc, {"-v", "quiet", "-threads", "1", "-i", path,
-                           "-frames:v", "1", "-vf", scale,
-                           "-compression_level", "0", "-pred", "none",
-                           "-f", "image2pipe", "-vcodec", "png", "-"});
-        HelperGuard guard(proc);
-        if (!proc.waitForFinished(3000)) { proc.kill(); return {}; }
-        img = QImage::fromData(proc.readAllStandardOutput());
+        img = ffmpegDecodeImage({"-v", "quiet", "-threads", "1", "-i", path,
+                                 "-frames:v", "1", "-vf", scale,
+                                 "-compression_level", "0", "-pred", "none",
+                                 "-f", "image2pipe", "-vcodec", "png", "-"});
     }
     if (!img.isNull() && img.hasAlphaChannel() &&
         img.format() != QImage::Format_ARGB32_Premultiplied)
@@ -3224,15 +3239,16 @@ private:
 // Colour histogram: 12 hue buckets + grey/black/white (indices 12/13/14).
 // Computed from the small thumbnail, so it's nearly free.
 static QVector<float> colorHistogram(const QImage &img) {
-    QVector<float> hist(15, 0.0f);
+    QVector<float> hist(16, 0.0f); // 15 = transparent fraction
     if (img.isNull()) return hist;
     QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                        .convertToFormat(QImage::Format_ARGB32);
-    int total = 0;
+    float total = 0, transp = 0;
     for (int y = 0; y < small.height(); ++y) {
         const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
         for (int x = 0; x < small.width(); ++x) {
             float a = qAlpha(line[x]) / 255.0f;
+            transp += 1.0f - a;
             if (a < 0.05f) continue; // transparent: no colour
             QColor c = QColor::fromRgb(line[x]);
             float h, sat, v;
@@ -3245,11 +3261,12 @@ static QVector<float> colorHistogram(const QImage &img) {
             total += a;
         }
     }
-    if (total) for (float &f : hist) f /= total;
+    if (total) for (int i = 0; i < 15; ++i) hist[i] /= total;
+    hist[15] = transp / float(small.width() * small.height());
     return hist;
 }
 static float colorMatchScore(const QVector<float> &hist, int bucket) {
-    if (hist.size() != 15) return 0;
+    if (hist.size() < 16 || bucket >= hist.size()) return 0;
     float score = hist[bucket];
     if (bucket < 12) { // neighbouring hues count half
         score += 0.5f * hist[(bucket + 11) % 12];
@@ -3266,7 +3283,7 @@ static const QVector<QPair<QString, QColor>> &colorPalette() {
         {"Purple", QColor(130, 60, 220)}, {"Magenta", QColor(220, 50, 200)},
         {"Pink", QColor(245, 130, 180)}, {"Brown", QColor(140, 90, 50)},
         {"Grey", QColor(140, 140, 140)}, {"Black", QColor(20, 20, 20)},
-        {"White", QColor(245, 245, 245)},
+        {"White", QColor(245, 245, 245)}, {"Transparent", QColor(0, 0, 0, 0)},
     };
     return pal;
 }
@@ -6095,7 +6112,16 @@ public:
                 } else if (spec.semExplicit) continue;
                 if (colorBucket >= 0) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                    if (!ensureColorWorker(e, thumbImages, packCache)) continue;
+                    if (!ensureColorWorker(e, thumbImages, packCache)) {
+                        // Transparent: no cached thumb yet -- decode
+                        // check directly (alpha-capable sources only).
+                        if (colorBucket != 15 || e.kind != Kind::Image ||
+                            !sourceMayHaveAlpha(e.path)) continue;
+                        QImage img = decodeImage(e.path, 96);
+                        if (img.isNull()) continue;
+                        e.colorHist = colorHistogram(img);
+                        e.colorKnown = true;
+                    }
                     float cs = colorMatchScore(e.colorHist, colorBucket);
                     if (cs < colorMinFrac) continue;
                     score = tokens.isEmpty() ? cs * 1000.0f : score + cs * 500.0f;
@@ -7217,7 +7243,8 @@ protected:
                         QString::number(w.size);
                     if (v->m_thumbFailed.size() >= 4096)
                         v->m_thumbFailed.clear();
-                    v->m_thumbFailed.insert(failKey);
+                    v->m_thumbFailed.insert(failKey,
+                        QDateTime::currentMSecsSinceEpoch());
                 }
             }
             return;
@@ -7327,7 +7354,12 @@ protected:
             // regenerate (force) retries; cleared on folder change.
             const QString failKey = path + QChar(0x1f) + QString::number(mtime) +
                                     QChar(0x1f) + QString::number(size);
-            if (!force && !searchMode && m_thumbFailed.contains(failKey)) continue;
+            // Expire after 30s: a timeout under load must not hide the
+            // icon for the whole session; next scroll pause retries.
+            if (!force && !searchMode &&
+                QDateTime::currentMSecsSinceEpoch() -
+                        m_thumbFailed.value(failKey, 0) < 30000 &&
+                m_thumbFailed.contains(failKey)) continue;
             const QString key = thumbKey(path, mtime, size, force, searchMode);
             if (!sharedThumbsOff() && !force) {
                 auto &st = sharedThumbs();
@@ -9217,7 +9249,7 @@ private:
     QTimer m_hoverTimer, m_reloadTimer, m_scrollDebounce, m_pulseTimer;
     QTimer m_scrollAnim, m_dragScroll;
     QSet<QString> m_forceRegen;
-    QSet<QString> m_thumbFailed; // bounded negative cache, see requestVisibleThumbs
+    QHash<QString, qint64> m_thumbFailed; // failKey -> ms; expires, see below
     QHash<QString, int> m_dupGroup;
     std::shared_ptr<std::atomic<bool>> m_dupCancel;
     double m_scrollTarget = 0, m_scrollVel = 0;
@@ -9524,12 +9556,21 @@ public:
             auto *b = new QPushButton(this);
             b->setFixedSize(34, 26);
             b->setToolTip(entry.first);
-            b->setStyleSheet(QString("background:%1;border:1px solid #888;border-radius:4px;")
-                                 .arg(entry.second.name()));
+            if (entry.first == "Transparent")
+                b->setStyleSheet("background:qconicalgradient(cx:0.5,cy:0.5,angle:0,"
+                                 "stop:0 #fff,stop:0.25 #fff,stop:0.25 #bbb,"
+                                 "stop:0.5 #bbb,stop:0.5 #fff,stop:0.75 #fff,"
+                                 "stop:0.75 #bbb,stop:1 #bbb);"
+                                 "border:1px solid #888;border-radius:4px;");
+            else
+                b->setStyleSheet(QString("background:%1;border:1px solid #888;border-radius:4px;")
+                                     .arg(entry.second.name()));
             QString name = entry.first;
             QColor col = entry.second;
             connect(b, &QPushButton::clicked, this, [this, name, col] {
-                emit colorChosen(bucketForColor(col), name, col);
+                emit colorChosen(name == "Transparent" ? 15
+                                                       : bucketForColor(col),
+                                 name, col);
             });
             grid->addWidget(b, i / 5, i % 5);
             ++i;
@@ -10195,6 +10236,23 @@ public:
         m_focus->openFocus(e);
     }
     FocusOverlay *focusOverlay() const { return m_focus; }
+    // Palette above its button, clamped inside the app window
+    // (button sits at the pane's right edge: unclamped it stuck
+    // out of the window/screen and got cut off).
+    void showColorPopup(QWidget *anchor) {
+        QSize sz = m_colorPopup->sizeHint();
+        m_colorPopup->resize(sz);
+        QPoint pos = anchor->mapToGlobal(QPoint(0, -sz.height()));
+        QRect win = geometry(); // top-level: global coords
+        pos.setX(qBound(win.left(), pos.x(),
+                        qMax(win.left(), win.right() - sz.width() + 1)));
+        pos.setY(qBound(win.top(), pos.y(),
+                        qMax(win.top(), win.bottom() - sz.height() + 1)));
+        m_colorPopup->move(pos);
+        g_colorPopupOpen = true;
+        forEachView([](FileView *fv) { fv->closePreviewNow(); });
+        m_colorPopup->show(); m_colorPopup->raise();
+    }
     void clearColorFilter() {
         m_colorBucket = -1;
         m_colorBtn->setChecked(false);
@@ -10393,12 +10451,7 @@ public:
                 return;
             }
             m_colorBtn->setChecked(m_colorBucket >= 0);
-            QPoint pos = m_colorBtn->mapToGlobal(QPoint(0, -m_colorPopup->sizeHint().height()));
-            m_colorPopup->move(pos);
-            g_colorPopupOpen = true;
-            forEachView([](FileView *fv) { fv->closePreviewNow(); });
-            m_colorPopup->show();
-            m_colorPopup->raise();
+            showColorPopup(m_colorBtn);
         });
         connect(m_colorPopup, &ColorPopup::colorChosen, this,
                 [this](int bucket, const QString &name, const QColor &col) {
@@ -10406,14 +10459,18 @@ public:
                     m_colorName = name;
                     m_colorBtn->setChecked(true);
                     m_colorBtn->setText("🎨 " + name);
-                    m_colorBtn->setStyleSheet(
-                        QString("background:%1;color:%2;")
-                            .arg(col.name(), col.lightness() > 140 ? "#000" : "#fff"));
+                    QString css = bucket == 15
+                        ? QString("background:qconicalgradient(cx:0.5,cy:0.5,"
+                                  "stop:0 #fff,stop:0.25 #fff,stop:0.25 #bbb,"
+                                  "stop:0.5 #bbb,stop:0.5 #fff,stop:0.75 #fff,"
+                                  "stop:0.75 #bbb,stop:1 #bbb);color:#000;")
+                        : QString("background:%1;color:%2;")
+                              .arg(col.name(),
+                                   col.lightness() > 140 ? "#000" : "#fff");
+                    m_colorBtn->setStyleSheet(css);
                     FileView *t = m_colorTarget ? m_colorTarget : view();
                     t->setColorFilter(bucket, m_colorPopup->amount(), name);
-                    t->setPaneColorState(true, name,
-                        QString("background:%1;color:%2;").arg(col.name(),
-                            col.lightness() > 140 ? "#000" : "#fff"));
+                    t->setPaneColorState(true, name, css);
                 });
         connect(m_colorPopup, &ColorPopup::amountChanged, this, [this](float frac) {
             if (m_colorBucket >= 0) (m_colorTarget ? m_colorTarget : view())
@@ -10946,12 +11003,7 @@ public:
                 clearColorFilter(); return;
             }
             v->paneColorBtn()->setChecked(m_colorBucket >= 0);
-            QPoint pos = v->paneColorBtn()->mapToGlobal(
-                QPoint(0, -m_colorPopup->sizeHint().height()));
-            m_colorPopup->move(pos);
-            g_colorPopupOpen = true;
-            forEachView([](FileView *fv) { fv->closePreviewNow(); });
-            m_colorPopup->show(); m_colorPopup->raise();
+            showColorPopup(v->paneColorBtn());
         });
         connect(v, &FileView::openInNewTab, this, [this](const QString &p) { addTab(p); });
         connect(v, &FileView::personTabRequested, this,
