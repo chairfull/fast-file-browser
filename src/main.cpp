@@ -2199,6 +2199,34 @@ protected:
         }
     }
 };
+// Index/total badge painted inside a full-box overlay at a fixed
+// (6,6): a separate small QLabel child repainted/blitted on its own
+// schedule and jittered a few px behind the box on fast moves.
+// Painting it in the preview's own paint pass moves it atomically.
+class IndexOverlay : public QWidget {
+public:
+    explicit IndexOverlay(QWidget *p = nullptr) : QWidget(p) {
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAutoFillBackground(false);
+    }
+    QString text;
+    QRect labelRect() const {
+        QSize ts = fontMetrics().size(Qt::TextSingleLine, text);
+        return QRect(6, 6, ts.width() + 12, ts.height() + 4);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        if (text.isEmpty()) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 140));
+        p.drawRoundedRect(labelRect(), 4, 4);
+        p.setPen(Qt::white);
+        p.drawText(labelRect(), Qt::AlignCenter, text);
+    }
+};
 class HoverPreview : public QWidget {
     Q_OBJECT
 public:
@@ -2227,10 +2255,7 @@ public:
             "stop:0 rgba(0,0,0,0),stop:0.45 rgba(0,0,0,120),"
             "stop:1 rgba(0,0,0,180));");
         m_info->hide();
-        m_indexLabel = new QLabel(this);
-        m_indexLabel->setStyleSheet(
-            "color:white;background:rgba(0,0,0,140);padding:2px 6px;border-radius:4px;");
-        m_indexLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_indexLabel = new IndexOverlay(this);
         m_indexLabel->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -2331,14 +2356,16 @@ public:
         return QString("%1 years ago").arg(years, 0, 'f', years < 2 ? 1 : 0);
     }
     void setIndex(int i, int total) {
-        if (total <= 0) { m_indexLabel->hide(); return; }
+        if (total <= 0) { m_indexLabel->text.clear(); m_indexLabel->hide(); return; }
         QString t = QString("%1/%2").arg(i).arg(total);
-        if (m_indexLabel->text() == t && m_indexLabel->isVisible()) return;
-        m_indexLabel->setText(t);
-        m_indexLabel->adjustSize();
-        m_indexLabel->move(6, 6);
+        if (m_indexLabel->text == t && m_indexLabel->isVisible()) return;
+        m_indexLabel->text = t;
+        m_indexLabel->setGeometry(rect());
         m_indexLabel->show(); m_indexLabel->raise();
+        m_indexLabel->update(m_indexLabel->labelRect());
     }
+    QString indexText() const { return m_indexLabel->text; }
+    QRect indexRect() const { return m_indexLabel->labelRect(); }
     void setClipEmb(const QVector<float> &e) { m_clipEmb = e; }
     void setFaceEmbs(const QVector<QVector<float>> &f) { m_faceEmbs = f; }
     static QStringList zeroShotLabels(const QVector<float> &emb) {
@@ -2438,8 +2465,9 @@ public:
         if (m_image) m_image->setGeometry(0, 0, width(), height());
         if (m_mpv) m_mpv->setGeometry(0, 0, width(), height());
         if (m_bar) { m_bar->setGeometry(0, height() - 5, width(), 5); m_bar->raise(); }
-        if (m_indexLabel && m_indexLabel->isVisible()) {
-            m_indexLabel->move(6, 6); m_indexLabel->raise();
+        if (m_indexLabel) {
+            m_indexLabel->setGeometry(0, 0, width(), height());
+            if (m_indexLabel->isVisible()) m_indexLabel->raise();
         }
         positionInfo();
     }
@@ -2900,7 +2928,7 @@ public:
         m_image->show();
         m_image->setPixmap(QPixmap()); m_image->setText(QString());
         m_basePixmap = QPixmap(); m_videoThumb = QPixmap();
-        m_bar->hide(); m_indexLabel->hide(); m_info->hide(); m_infoKey.clear();
+        m_bar->hide(); m_indexLabel->text.clear(); m_indexLabel->hide(); m_info->hide(); m_infoKey.clear();
         emit closed();
     }
 protected:
@@ -3043,12 +3071,18 @@ private:
         } else {
             setGeometry(newGeo); // move+size atomically, no align frame
         }
+        if (m_indexLabel && m_indexLabel->isVisible()) {
+            if (m_indexLabel->geometry() != rect())
+                m_indexLabel->setGeometry(rect());
+            m_indexLabel->raise();
+            m_indexLabel->update(m_indexLabel->labelRect());
+        }
         updateInfo();
     }
     QLabel *m_image;
     QLabel *m_info = nullptr;
     QString m_infoKey;
-    QLabel *m_indexLabel = nullptr;
+    IndexOverlay *m_indexLabel = nullptr;
     QVector<float> m_clipEmb;
     QVector<QVector<float>> m_faceEmbs;
     QHash<QString, QPixmap> m_hoverCache;
@@ -7707,8 +7741,11 @@ protected:
         // side until the other pane happened to close it.
         bool foreignPreview = m_preview->isVisible() &&
                               previewOwner() && previewOwner() != this;
+        // Follow keyed on the hovered cell, not preview path: a
+        // folder preview shows an inner file, so entry path !=
+        // preview path and folders never followed the cursor.
         if (m_preview->isVisible() && !foreignPreview && i >= 0 &&
-            m_entries[i].path == m_preview->path())
+            i == m_hover && previewOwner() == this)
             m_preview->followCursor(QCursor::pos()); // follow mouse
         else if (!m_preview->isVisible() && i >= 0 && i == m_hover &&
                  !m_hoverTimer.isActive())
@@ -12972,6 +13009,49 @@ int main(int argc, char **argv) {
             check(splitRestored && ratioRestored && crossed &&
                   foreignCleared && scrollTransferred && leaveKept,
                   "split session+ratio after hide, preview crosses/clears panes");
+        }
+
+        // Folder hover follows cursor like any file (preview path is
+        // the inner file, entry path the dir), badge fixed at (6,6).
+        {
+            QString fd = tmp.path() + "/fold", sub = fd + "/sub";
+            QDir().mkpath(sub);
+            QImage im(160, 120, QImage::Format_RGB32); im.fill(Qt::blue);
+            im.save(sub + "/one.png"); im.save(sub + "/two.png");
+            QWidget host; host.resize(1200, 600); host.show();
+            FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
+            v.navigate(fd);
+            for (int i = 0; i < 200 && v.entryCount() < 1; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+            bool savedFill = g_previewFill; g_previewFill = false;
+            bool followed = false, badgeFixed = false;
+            if (v.hoverPath(sub) && v.previewPtr()->isVisible()) {
+                QCoreApplication::processEvents();
+                QPoint before = v.previewPtr()->pos();
+                QPoint c = v.mapToGlobal(QPoint(75, 60));
+                QCursor::setPos(c + QPoint(24, 12));
+                QMouseEvent mv(QEvent::MouseMove, QPointF(99, 72),
+                               QPointF(c + QPoint(24, 12)),
+                               Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+                QCoreApplication::sendEvent(&v, &mv);
+                QCoreApplication::processEvents();
+                QPoint d = v.previewPtr()->pos() - before;
+                followed = qAbs(d.x() - 24) <= 2 && qAbs(d.y() - 12) <= 2;
+                badgeFixed = v.previewPtr()->indexText() == "1/2" &&
+                             v.previewPtr()->indexRect().topLeft() == QPoint(6, 6);
+                printf("[folder-follow] before %d,%d after %d,%d badge %s %d,%d\n",
+                       before.x(), before.y(), v.previewPtr()->pos().x(),
+                       v.previewPtr()->pos().y(),
+                       qPrintable(v.previewPtr()->indexText()),
+                       v.previewPtr()->indexRect().x(),
+                       v.previewPtr()->indexRect().y());
+            }
+            v.previewPtr()->closePreview();
+            g_previewFill = savedFill;
+            check(followed && badgeFixed,
+                  "folder preview follows cursor, index badge fixed");
         }
 
 
