@@ -2642,7 +2642,11 @@ public:
         connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, target] {
             QImage img = watcher->result();
             watcher->deleteLater();
-            if (img.isNull() || m_path != p || m_isVideo || !isVisible()) return;
+            if (m_path != p || m_isVideo || !isVisible()) return;
+            if (img.isNull()) { // uncached/undecodable: icon, not blank wedge
+                showIcon(p, m_anchorCursor);
+                return;
+            }
             m_basePixmap = QPixmap::fromImage(img);
             cacheInsert(p, m_basePixmap);
             QPixmap pm = (!target.isEmpty() && img.size() == target)
@@ -7468,6 +7472,7 @@ protected:
     QStringList m_folderFiles;
     int m_folderIdx = 0;
     QString m_folderPreviewDir;
+    qint64 m_folderDirMtime = -1;
     PreviewPack m_folderPack; // loaded once per folder, not per step
     QHash<QString, QPixmap> m_folderThumbs;
     void showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
@@ -7483,6 +7488,42 @@ protected:
         if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty())
             QSettings().setValue("folderPreviewIdx/" + folderKey(m_folderPreviewDir),
                                  m_folderIdx);
+    }
+    void scanFolderFiles(const QString &dir) {
+        m_folderDirMtime =
+            QFileInfo(dir).lastModified().toMSecsSinceEpoch();
+        m_folderFiles.clear();
+        QDirIterator it(dir, QDir::Files | QDir::NoDotAndDotDot);
+        int scanned = 0;
+        while (it.hasNext() && scanned < 20000 &&
+               m_folderFiles.size() < 5000) {
+            ++scanned;
+            QString fp = it.next();
+            if (kindOf(QFileInfo(fp).fileName(), false) != Kind::Other)
+                m_folderFiles << fp;
+        }
+        std::sort(m_folderFiles.begin(), m_folderFiles.end(),
+                  [](const QString &a, const QString &b) {
+                      return QFileInfo(a).fileName().toLower() <
+                             QFileInfo(b).fileName().toLower();
+                  });
+    }
+    // Downloads since last preview: dir mtime moved, inner list
+    // (and remembered index) is stale. Rescan, keep current file.
+    void refreshFolderFiles() {
+        if (m_folderPreviewDir.isEmpty()) return;
+        qint64 mt = QFileInfo(m_folderPreviewDir)
+                        .lastModified().toMSecsSinceEpoch();
+        if (!m_folderFiles.isEmpty() && mt == m_folderDirMtime) return;
+        QString cur = m_folderFiles.isEmpty() ? QString()
+            : m_folderFiles[(m_folderIdx % m_folderFiles.size() +
+                             m_folderFiles.size()) % m_folderFiles.size()];
+        scanFolderFiles(m_folderPreviewDir);
+        int at = cur.isEmpty() ? -1 : m_folderFiles.indexOf(cur);
+        if (at >= 0) m_folderIdx = at;
+        else if (!m_folderFiles.isEmpty())
+            m_folderIdx = qBound(0, m_folderIdx,
+                                 int(m_folderFiles.size()) - 1);
     }
     void showFolderFile() {
         if (m_folderFiles.isEmpty()) {
@@ -7559,24 +7600,9 @@ protected:
                 m_folderPack = PreviewPack();
                 m_folderIdx = QSettings().value(
                     "folderPreviewIdx/" + folderKey(e.path), 0).toInt();
-                // Bounded, name-only scan on the GUI thread: entryInfoList
-                // stats+sorts the whole folder (gocryptfs freeze). Cap
-                // scanned entries too, not just collected ones.
-                QDirIterator it(e.path, QDir::Files | QDir::NoDotAndDotDot);
-                int scanned = 0;
-                while (it.hasNext() && scanned < 20000 &&
-                       m_folderFiles.size() < 5000) {
-                    ++scanned;
-                    QString fp = it.next();
-                    if (kindOf(QFileInfo(fp).fileName(), false) != Kind::Other)
-                        m_folderFiles << fp;
-                }
-                std::sort(m_folderFiles.begin(), m_folderFiles.end(),
-                          [](const QString &a, const QString &b) {
-                              return QFileInfo(a).fileName().toLower() <
-                                     QFileInfo(b).fileName().toLower();
-                          });
-            }
+                // Bounded, name-only scan (see scanFolderFiles).
+                scanFolderFiles(e.path);
+            } else refreshFolderFiles();
             showFolderFile();
         }
         else {
@@ -7657,10 +7683,16 @@ protected:
         // Left/Right while previewing: cycle previews (wrapping), never
         // move the grid selection/focus.
         m_stepClock.restart();
-        if (!m_folderPreviewDir.isEmpty() && m_hover >= 0 &&
-            m_hover < m_entries.size() &&
-            m_entries[m_hover].path == m_folderPreviewDir &&
-            !m_folderFiles.isEmpty()) {
+        // Folder state alone decides: on fresh open m_hover/entries
+        // can be reset by the async listing landing after hover,
+        // and gating on them silently dropped Left/Right until
+        // entering the folder rebuilt the state.
+        if (!m_folderPreviewDir.isEmpty()) {
+            refreshFolderFiles();
+            if (m_folderFiles.isEmpty()) return;
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[folder-step] idx=%d n=%d delta=%d\n",
+                        m_folderIdx, int(m_folderFiles.size()), delta);
             m_folderIdx += delta;
             m_preview->attachTo(window());
             m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0,0)), window()->size()));
@@ -7963,6 +7995,11 @@ protected:
             update();
             requestVisibleThumbs();
         };
+        if (!m_preview->isVisible() &&
+            (ev->key() == Qt::Key_Right || ev->key() == Qt::Key_Left ||
+             ev->key() == Qt::Key_Up || ev->key() == Qt::Key_Down) &&
+            previewKey(ev->key()))
+            return;
         if (m_preview->isVisible()) {
             if (ev->key() == Qt::Key_Escape) { closeOwnPreview(); return; }
             // Space always focuses (video controls live there), even mid-preview
@@ -9090,11 +9127,23 @@ public:
         }
     }
     bool previewKey(int key) {
-        if (!m_preview->isVisible() || previewOwner() != this) return false;
+        bool arrow = key == Qt::Key_Right || key == Qt::Key_Left ||
+                     key == Qt::Key_Up || key == Qt::Key_Down;
+        if (!m_preview->isVisible()) {
+            // Arrow during hover dwell/decode on a folder: show
+            // now and apply the step, never drop the key.
+            if (!arrow || m_hover < 0 || m_hover >= m_entries.size() ||
+                m_entries[m_hover].kind != Kind::Dir)
+                return false;
+            m_hoverTimer.stop();
+            showHover();
+            if (!m_preview->isVisible()) return false;
+        }
+        if (previewOwner() != this) return false;
         if (key == Qt::Key_Space) { focusHovered(); return true; }
         if (key == Qt::Key_Right) { stepHover(1); return true; }
         if (key == Qt::Key_Left) { stepHover(-1); return true; }
-        if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty()) {
+        if (!m_folderPreviewDir.isEmpty()) {
             if (key == Qt::Key_Up) { stepHover(-10); return true; }
             if (key == Qt::Key_Down) { stepHover(10); return true; }
         }
@@ -11091,8 +11140,12 @@ protected:
         }
         if (obj == m_embLabel && ev->type() == QEvent::Enter) refreshEmbTooltip();
         if (handlePaneEvent(obj, ev)) return true;
+        // Preview up: arrows belong to it even if a line edit
+        // somehow holds focus (fresh-open focus state).
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
-            view() && !qobject_cast<QLineEdit *>(QApplication::focusWidget())) {
+            view() && (!qobject_cast<QLineEdit *>(QApplication::focusWidget()) ||
+                       (FileView::previewOwnerView() &&
+                        FileView::previewOwnerView()->previewPtr()->isVisible()))) {
             auto *k = static_cast<QKeyEvent *>(ev);
             if (k->key() == Qt::Key_Shift || k->key() == Qt::Key_Control) {
                 if (ev->type() == QEvent::KeyPress) view()->closePreviewIfAny();
@@ -13048,10 +13101,33 @@ int main(int argc, char **argv) {
                        v.previewPtr()->indexRect().x(),
                        v.previewPtr()->indexRect().y());
             }
+            // Left/Right cycle; then hover state reset (fresh-open
+            // async listing / leave) must not drop the next step.
+            bool cycled = false;
+            if (v.previewPtr()->isVisible() && v.previewKey(Qt::Key_Right))
+                cycled = v.previewPtr()->path() == sub + "/two.png";
+            if (cycled && v.previewKey(Qt::Key_Right))
+                cycled = v.previewPtr()->path() == sub + "/one.png";
+            else cycled = false;
+            // New download since preview: stale list must refresh,
+            // current file kept, next step lands on the new file.
+            im.save(sub + "/three.png");
+            QFile df(sub);
+            df.open(QIODevice::ReadOnly);
+            df.setFileTime(QDateTime::currentDateTime().addSecs(5),
+                           QFileDevice::FileModificationTime);
+            df.close();
+            if (cycled && v.previewKey(Qt::Key_Right))
+                cycled = v.previewPtr()->path() == sub + "/three.png" &&
+                         v.previewPtr()->indexText() == "2/3";
+            else cycled = false;
+            printf("[folder-cycle] cycled=%d path=%s badge=%s\n", cycled,
+                   qPrintable(v.previewPtr()->path()),
+                   qPrintable(v.previewPtr()->indexText()));
             v.previewPtr()->closePreview();
             g_previewFill = savedFill;
-            check(followed && badgeFixed,
-                  "folder preview follows cursor, index badge fixed");
+            check(followed && badgeFixed && cycled,
+                  "folder preview follows cursor, badge fixed, cycle survives hover reset");
         }
 
 
