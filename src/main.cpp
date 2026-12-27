@@ -11399,7 +11399,12 @@ private:
             undoLastTransfer();
             forEachView([](FileView *fv) { fv->refresh(); });
         });
-        file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] { addTab(view()->dir()); });
+        file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] {
+            QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+            if (docs.isEmpty() || !QFileInfo(docs).isDir()) docs = QDir::homePath() + "/Documents";
+            if (!QFileInfo(docs).isDir()) docs = QDir::homePath();
+            addTab(docs);
+        });
         file->addAction("New Folder", QKeySequence("F10"), this, [this] {
             bool ok = false;
             QString name = QInputDialog::getText(this, "New Folder", "Name:", QLineEdit::Normal, "", &ok);
