@@ -218,12 +218,28 @@ static QImage ffmpegDecodeImage(const QStringList &args, int timeoutMs = 3000) {
         QProcess proc;
         proc.start(bin, args);
         HelperGuard guard(proc);
-        if (!proc.waitForFinished(timeoutMs)) { proc.kill(); proc.waitForFinished(500); }
-        else {
-            QImage img = QImage::fromData(proc.readAllStandardOutput());
-            if (!img.isNull()) return img;
+        if (!proc.waitForStarted(3000)) {
+            // Failed start (bad-arch/corrupt bundled binary):
+            // waitForFinished also returns false here, instantly --
+            // that is not a timeout, retry system ffmpeg.
+            if (bin == "ffmpeg") break;
+            continue;
         }
+        if (!proc.waitForFinished(timeoutMs)) {
+            proc.kill(); proc.waitForFinished(500);
+            // Timed out, not codec-missing: retrying the same decode
+            // on system ffmpeg just doubles the worker block (6s)
+            // and the heat, every negative-cache expiry.
+            return {};
+        }
+        QImage img = QImage::fromData(proc.readAllStandardOutput());
+        if (!img.isNull()) return img;
         if (bin == "ffmpeg") break;
+        // Bundled resolved to the PATH binary itself: no second run.
+        if (QFileInfo(bin).canonicalFilePath() ==
+            QFileInfo(QStandardPaths::findExecutable("ffmpeg"))
+                .canonicalFilePath())
+            break;
     }
     return {};
 }
@@ -1244,6 +1260,38 @@ static QPair<bool, QString> compactPackFile(const QString &path, bool autoMode =
 }
 
 // ------------------------------------------------------------- thumb worker
+static bool isSvgPath(const QString &path) {
+    return path.endsWith(".svg", Qt::CaseInsensitive) ||
+           path.endsWith(".svgz", Qt::CaseInsensitive);
+}
+// SVG without the Qt qsvg plugin: Deckard ffmpeg has no librsvg, so
+// rsvg-convert first, then system ffmpeg (distro builds usually link
+// librsvg). Shared by thumb and hover decode -- hover used to skip
+// this and show the icon on rsvg-only systems.
+static QImage decodeSvg(const QString &path, QSize box) {
+    QProcess rp;
+    rp.start("rsvg-convert", {"-w", QString::number(box.width()),
+                              "-h", QString::number(box.height()),
+                              "--keep-aspect-ratio", path});
+    HelperGuard rg(rp);
+    if (rp.waitForFinished(3000)) {
+        QImage img = QImage::fromData(rp.readAllStandardOutput());
+        if (!img.isNull()) return img;
+    } else { rp.kill(); rp.waitForFinished(500); }
+    QProcess sp;
+    QString sscale = QString("scale='min(%1,iw)':'min(%2,ih)':"
+                             "force_original_aspect_ratio=decrease")
+                         .arg(box.width()).arg(box.height());
+    sp.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path,
+                        "-frames:v", "1", "-vf", sscale,
+                        "-compression_level", "0", "-pred", "none",
+                        "-f", "image2pipe", "-vcodec", "png", "-"});
+    HelperGuard sg(sp);
+    if (sp.waitForFinished(3000))
+        return QImage::fromData(sp.readAllStandardOutput());
+    sp.kill(); sp.waitForFinished(500);
+    return {};
+}
 static QImage decodeImage(const QString &path, int maxDim) {
     QImageReader r(path);
     r.setAutoTransform(true);
@@ -1252,38 +1300,15 @@ static QImage decodeImage(const QString &path, int maxDim) {
     // big SVGs (unbounded render complexity) go straight to the ffmpeg
     // subprocess below, where the 3s cap applies.
     bool huge = s.isValid() && qint64(s.width()) * s.height() > 64LL * 1024 * 1024;
-    bool bigSvg = path.endsWith(".svg", Qt::CaseInsensitive) &&
+    bool bigSvg = isSvgPath(path) &&
                   QFileInfo(path).size() > 2 * 1024 * 1024;
     if (!huge && !bigSvg) {
         if (s.isValid()) r.setScaledSize(s.scaled(maxDim, maxDim, Qt::KeepAspectRatio));
         QImage img = r.read();
         if (!img.isNull()) return img;
     }
-    // SVG without the Qt qsvg plugin (libqt6svg6): Deckard ffmpeg has no
-    // librsvg, so it returns nothing. rsvg-convert first, then system
-    // ffmpeg (distro builds usually link librsvg).
-    if (path.endsWith(".svg", Qt::CaseInsensitive) ||
-        path.endsWith(".svgz", Qt::CaseInsensitive)) {
-        QProcess rp;
-        rp.start("rsvg-convert", {"-w", QString::number(maxDim),
-                                  "-h", QString::number(maxDim),
-                                  "--keep-aspect-ratio", path});
-        HelperGuard rg(rp);
-        if (rp.waitForFinished(3000)) {
-            QImage img = QImage::fromData(rp.readAllStandardOutput());
-            if (!img.isNull()) return img;
-        } else rp.kill();
-        QProcess sp;
-        QString sscale = QString("scale='min(%1,iw)':-2").arg(maxDim);
-        sp.start("ffmpeg", {"-v", "quiet", "-threads", "1", "-i", path,
-                            "-frames:v", "1", "-vf", sscale,
-                            "-f", "image2pipe", "-vcodec", "png", "-"});
-        HelperGuard sg(sp);
-        if (sp.waitForFinished(3000)) {
-            QImage img = QImage::fromData(sp.readAllStandardOutput());
-            if (!img.isNull()) return img;
-        } else sp.kill();
-    }
+    // SVG without the Qt qsvg plugin: Deckard ffmpeg has no librsvg.
+    if (isSvgPath(path)) return decodeSvg(path, QSize(maxDim, maxDim));
     // Qt image-format plugins for webp/avif/heic/jxl are often not installed;
     // ffmpeg (already a dependency) decodes all of them.
     // Bound BOTH dims: width-only scale turned portrait WebP into a
@@ -1305,7 +1330,7 @@ static QImage decodeImageFit(const QString &path, QSize box) {
     r.setAutoTransform(true);
     QSize nat = r.size();
     bool huge = nat.isValid() && qint64(nat.width()) * nat.height() > 64LL * 1024 * 1024;
-    bool bigSvg = path.endsWith(".svg", Qt::CaseInsensitive) &&
+    bool bigSvg = isSvgPath(path) &&
                   QFileInfo(path).size() > 2 * 1024 * 1024;
     QImage img;
     if (!huge && !bigSvg && nat.isValid()) {
@@ -1315,7 +1340,8 @@ static QImage decodeImageFit(const QString &path, QSize box) {
         r.setScaledSize(t.scaled(box, Qt::KeepAspectRatio));
         img = r.read();
     }
-    if (img.isNull()) {
+    if (img.isNull() && isSvgPath(path)) img = decodeSvg(path, box);
+    else if (img.isNull()) {
         // No Qt plugin (webp/avif/...): ffmpeg, bounded BOTH dims,
         // fastest PNG pipe (default compression cost ~350ms extra).
         QString scale = QString("scale='min(%1,iw)':'min(%2,ih)':"
@@ -1606,6 +1632,21 @@ static QImage makeFontThumb(const QString &path, QSize size = QSize(150, 118),
                             bool sample = false) {
     if (QFileInfo(path).size() > 32LL * 1024 * 1024)
         return sample ? QImage() : makeSystemIconThumb(path);
+    // Hover sample cache: load+render is 20-90ms and serialized;
+    // re-hovering the same font must not pay it again. Cap 8.
+    static QMutex sampleMutex;
+    static QHash<QString, QImage> sampleCache;
+    static QStringList sampleOrder;
+    QString sampleKey;
+    if (sample) {
+        QFileInfo fi(path);
+        sampleKey = path + "|" + QString::number(fi.lastModified().toMSecsSinceEpoch())
+                    + "|" + QString::number(fi.size())
+                    + "|" + QString::number(size.width())
+                    + "x" + QString::number(size.height());
+        QMutexLocker sl(&sampleMutex);
+        if (sampleCache.contains(sampleKey)) return sampleCache[sampleKey];
+    }
     static QMutex fontMutex; // QFontDatabase: serialize load+render+remove
     QMutexLocker lock(&fontMutex);
     int id = QFontDatabase::addApplicationFont(path);
@@ -1614,19 +1655,38 @@ static QImage makeFontThumb(const QString &path, QSize size = QSize(150, 118),
     if (fams.isEmpty()) { QFontDatabase::removeApplicationFont(id);
         return sample ? QImage() : makeSystemIconThumb(path); }
     QString fam = fams.first();
+    // Variant-blind otherwise: DejaVuSans-Bold.ttf previewed as
+    // Regular when the family is installed. Match a style name
+    // appearing in the filename.
+    QString styleName;
+    {
+        QString fn = QFileInfo(path).completeBaseName().toLower()
+                         .remove('-').remove('_').remove(' ');
+        for (const QString &st : QFontDatabase::styles(fam)) {
+            QString key = st.toLower().remove(' ');
+            if (key.size() > 2 && key != "regular" && fn.contains(key))
+                { styleName = st; break; }
+        }
+    }
+    auto makeFont = [&](int px) {
+        QFont f = styleName.isEmpty() ? QFont(fam)
+                                      : QFontDatabase::font(fam, styleName, -1);
+        f.setPixelSize(px);
+        return f;
+    };
     QImage img(size, QImage::Format_RGB32);
     img.fill(QColor(250, 250, 247));
     QPainter p(&img);
     p.setRenderHint(QPainter::TextAntialiasing);
     p.setPen(QColor(30, 32, 38));
     if (!sample) {
-        QFont f(fam); f.setPixelSize(64);
+        QFont f = makeFont(64);
         p.setFont(f);
         p.drawText(img.rect(), Qt::AlignCenter, "Aa");
     } else {
         int x = 28, y = 18;
         auto line = [&](const QString &text, int px, const QColor &c) {
-            QFont f(fam); f.setPixelSize(px);
+            QFont f = makeFont(px);
             p.setFont(f); p.setPen(c);
             QFontMetrics fm(f);
             y += fm.ascent();
@@ -1643,6 +1703,13 @@ static QImage makeFontThumb(const QString &path, QSize size = QSize(150, 118),
     }
     p.end();
     QFontDatabase::removeApplicationFont(id);
+    if (sample) {
+        QMutexLocker sl(&sampleMutex);
+        sampleCache[sampleKey] = img;
+        sampleOrder.removeAll(sampleKey); sampleOrder.append(sampleKey);
+        while (sampleOrder.size() > 8)
+            sampleCache.remove(sampleOrder.takeFirst());
+    }
     return img;
 }
 static bool textPreviewDark() {
@@ -2374,10 +2441,13 @@ public:
         if (total <= 0) { m_indexLabel->text.clear(); m_indexLabel->hide(); return; }
         QString t = QString("%1/%2").arg(i).arg(total);
         if (m_indexLabel->text == t && m_indexLabel->isVisible()) return;
+        // Shorter text (10/10 -> 1/10): repaint old+new rect or the
+        // wider badge's tail stays in the backing store as a ghost.
+        QRect oldRect = m_indexLabel->labelRect();
         m_indexLabel->text = t;
         m_indexLabel->setGeometry(rect());
         m_indexLabel->show(); m_indexLabel->raise();
-        m_indexLabel->update(m_indexLabel->labelRect());
+        m_indexLabel->update(oldRect.united(m_indexLabel->labelRect()));
     }
     QString indexText() const { return m_indexLabel->text; }
     QRect indexRect() const { return m_indexLabel->labelRect(); }
@@ -2576,6 +2646,11 @@ public:
         // never restart animation on resize/place/re-hover.
         if (m_movie && m_path == path && isVisible()) { placeAt(cursor); return; }
         stopMovie();
+        // Every show invalidates in-flight decodes, cached or not:
+        // a stale watcher for this same path (close/re-hover, bounds
+        // toggle) returns null by design and must not icon-ify the
+        // current preview.
+        const quint64 gen = ++m_previewGen;
         setUpdatesEnabled(false);
         m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         resetTransform(); m_basePixmap = QPixmap();
@@ -2588,7 +2663,7 @@ public:
         // (cropped/even-rounded/small), and recomputing fit on decode
         // finish shifted/re-centred the preview. Final decode is scaled
         // into this exact target, so nothing moves.
-        QSize target;
+        QSize target, natSize;
         {
             QImageReader reader(path);
             reader.setAutoTransform(true);
@@ -2598,6 +2673,7 @@ public:
                 QSize nat = reader.size();
                 if (reader.transformation() >= QImageIOHandler::TransformationRotate90)
                     nat.transpose();
+                natSize = nat;
                 target = fitSize(nat, cap);
             }
         }
@@ -2630,6 +2706,16 @@ public:
             }
         }
         bool cached = m_hoverCache.contains(path);
+        // Cache is exact-size now but keyed by path only: after a
+        // bounds/fill toggle or window grow, a smaller cached decode
+        // would upscale-blur forever. Show it as placeholder, then
+        // re-decode at the new target (unless source is that small).
+        bool cachedOk = cached && (target.isEmpty() ||
+            (m_hoverCache[path].width() >= target.width() - 2 &&
+             m_hoverCache[path].height() >= target.height() - 2) ||
+            (!natSize.isEmpty() &&
+             natSize.width() <= m_hoverCache[path].width() + 2 &&
+             natSize.height() <= m_hoverCache[path].height() + 2));
         if (cached) {
             m_cacheOrder.removeAll(path); m_cacheOrder.append(path);
             m_basePixmap = m_hoverCache[path];
@@ -2647,16 +2733,16 @@ public:
         placeAt(cursor);
         show(); raise();
         endSwap();
-        if (cached) return;
+        if (cachedOk) return;
         // Decode full image scaled to fit, off the UI thread, on a
         // dedicated 2-thread preview pool; stale hovers drop out before
         // decoding instead of queueing full decodes on the global pool.
-        const quint64 gen = ++m_previewGen;
         QString p = path;
         auto *watcher = new QFutureWatcher<QImage>(this);
-        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, target] {
+        connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, p, cursor, cap, target, gen] {
             QImage img = watcher->result();
             watcher->deleteLater();
+            if (m_previewGen.load() != gen) return; // stale decode
             if (m_path != p || m_isVideo || !isVisible()) return;
             if (img.isNull()) { // uncached/undecodable: icon, not blank wedge
                 showIcon(p, m_anchorCursor);
@@ -2748,9 +2834,10 @@ public:
         canvas.fill(Qt::transparent);
         QPainter cp(&canvas);
         cp.setRenderHint(QPainter::SmoothPixmapTransform);
-        // Never upscale a small theme icon into blur (Breeze gives 256).
-        QSize is = pm.size().scaled(qMin(256, qMin(box.width() - 32, qMax(128, pm.width() * 2))),
-                                     qMin(256, qMin(box.height() - 32, qMax(128, pm.height() * 2))),
+        // Never upscale a small theme icon into blur (Breeze gives
+        // 256; raster themes may give 16-128 -- draw at native size).
+        QSize is = pm.size().scaled(qMin(256, qMin(box.width() - 32, pm.width())),
+                                     qMin(256, qMin(box.height() - 32, pm.height())),
                                      Qt::KeepAspectRatio);
         cp.drawPixmap(QPoint((box.width() - is.width()) / 2,
                              (box.height() - is.height()) / 2),
@@ -5196,7 +5283,9 @@ public:
     bool searchMode() const { return m_searchMode; }
     void setGridMode(bool g) { m_grid = g; updateScroll(); update(); requestVisibleThumbs(); }
     bool gridMode() const { return m_grid; }
-    void setShowHidden(bool s) { setShowHiddenFiles(s); setShowHiddenFolders(s); }
+    void setShowHidden(bool s) { // both, one reload (not two)
+        m_showHiddenFiles = m_showHiddenFolders = s; reloadForHidden();
+    }
     void setShowHiddenFiles(bool s) {
         if (m_showHiddenFiles == s && !m_dir.isEmpty()) { /* still reload below */ }
         m_showHiddenFiles = s; reloadForHidden();
@@ -6005,7 +6094,7 @@ public:
             finishFilterApply(false);
             return;
         }
-        if (m_filterRunning) { m_filterPending = true; return; }
+        if (m_filterRunning) { m_filterPending = true; ++m_filterGen; return; } // cancel stale run
         FilterSpec spec = parseFilterQuery();
         QVector<float> semEmb;
         bool semPending = false;
@@ -6050,6 +6139,11 @@ public:
             struct Scored { float score; int index; };
             QVector<Scored> hits;
             for (int ei = 0; ei < base.size(); ++ei) {
+                // Stale run (new keystroke/hue/amount/navigation):
+                // stop, esp. transparent filter's per-file decodes --
+                // otherwise every slider tick queues a full-folder
+                // decode pass behind the previous one.
+                if (gen != m_filterGen.load()) break; // completion discards/reruns
                 Entry &e = base[ei];
                 bool semanticFilter = spec.indexedOnly || !semEmb.isEmpty() ||
                                       !tagTokens.isEmpty() || simActive;
@@ -7514,7 +7608,8 @@ protected:
         else if (kind == Kind::Audio) m_preview->showAudio(path, thumb, QCursor::pos());
         else if (kind == Kind::Pdf) m_preview->showGenerated(path, QCursor::pos(), 2, thumb);
         else if (kind == Kind::Archive) m_preview->showGenerated(path, QCursor::pos(), 3, thumb);
-        else m_preview->showImage(path, thumb, QCursor::pos());
+        else if (kind == Kind::Font) m_preview->showGenerated(path, QCursor::pos(), 5, thumb);
+        else m_preview->showIcon(path, QCursor::pos());
     }
     void saveFolderIdx() {
         if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty())
@@ -7546,7 +7641,10 @@ protected:
         if (m_folderPreviewDir.isEmpty()) return;
         qint64 mt = QFileInfo(m_folderPreviewDir)
                         .lastModified().toMSecsSinceEpoch();
-        if (!m_folderFiles.isEmpty() && mt == m_folderDirMtime) return;
+        // Empty list too: bypassing the mtime check rescanned up to
+        // 20k entries on the GUI thread per arrow press/hover in an
+        // empty or other-only folder. A new file moves dir mtime.
+        if (mt == m_folderDirMtime) return;
         QString cur = m_folderFiles.isEmpty() ? QString()
             : m_folderFiles[(m_folderIdx % m_folderFiles.size() +
                              m_folderFiles.size()) % m_folderFiles.size()];
@@ -7721,7 +7819,9 @@ protected:
         // entering the folder rebuilt the state.
         if (!m_folderPreviewDir.isEmpty()) {
             refreshFolderFiles();
-            if (m_folderFiles.isEmpty()) return;
+            // Nothing to cycle: fall through to grid neighbours
+            // instead of eating every arrow in an empty folder.
+            if (!m_folderFiles.isEmpty()) {
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr, "[folder-step] idx=%d n=%d delta=%d\n",
                         m_folderIdx, int(m_folderFiles.size()), delta);
@@ -7730,11 +7830,13 @@ protected:
             m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0,0)), window()->size()));
             showFolderFile();
             return;
+            }
         }
         if (m_entries.isEmpty()) return;
         int i = m_hover;
         for (int n = 0; n < m_entries.size(); ++n) {
-            i = (i + delta + int(m_entries.size())) % int(m_entries.size());
+            int sz = int(m_entries.size());
+            i = ((i + delta) % sz + sz) % sz; // m_hover may be -1
             if (true) {
                 m_hover = i;
                 ensureVisible(i);
@@ -9269,7 +9371,8 @@ private:
     QThreadPool m_textPool;
     QThreadPool m_queryPool;
     QTimer m_colorTimer;
-    quint64 m_searchGen = 0, m_filterGen = 0;
+    quint64 m_searchGen = 0;
+    std::atomic<quint64> m_filterGen{0}; // worker polls for cancel
     bool m_filterRunning = false, m_filterPending = false;
     bool m_indexSemanticReady = false, m_indexSemanticLoading = false;
     bool m_indexSemanticWant = false;
@@ -10768,8 +10871,10 @@ public:
                                          : "Move tab to left pane",
                            this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
             menu.addAction("Close tab", this, [this, tw, idx] {
-                if (tw->count() > 1) { QWidget *w = tw->widget(idx); tw->removeTab(idx); closeViewAsync(w); }
-                else if (tw == m_tabs2) { m_tabs2->hide(); }
+                // Same as tabCloseRequested (X): last right tab hides
+                // the pane, active pane resets, split button syncs.
+                // (Old code hid the pane but left tab+active+button.)
+                emit tw->tabCloseRequested(idx);
             });
             menu.exec(tw->tabBar()->mapToGlobal(pos));
         });
@@ -10839,6 +10944,7 @@ public:
             
             if (m_tabs2->count() == 0 && view()) addTab(view()->dir(), m_tabs2);
             m_paneSplit->setSizes({width() / 2, width() / 2});
+            syncChrome(); // split button checked (Ctrl+\ path too)
         } else {
             while (m_tabs2->count() > 0) {
                 QWidget *w = m_tabs2->widget(0);
@@ -11193,12 +11299,25 @@ protected:
         if (obj == m_embLabel && ev->type() == QEvent::Enter) refreshEmbTooltip();
         if (handlePaneEvent(obj, ev)) return true;
         // Preview up: arrows belong to it even if a line edit
-        // somehow holds focus (fresh-open focus state).
+        // somehow holds focus (fresh-open focus state). Arrows ONLY:
+        // letters/space/shift typed into search/filter must edit
+        // text, not transform/toggle/close the preview.
+        bool editingText =
+            qobject_cast<QLineEdit *>(QApplication::focusWidget()) ||
+            qobject_cast<QTextEdit *>(QApplication::focusWidget()) ||
+            qobject_cast<QPlainTextEdit *>(QApplication::focusWidget());
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
-            view() && (!qobject_cast<QLineEdit *>(QApplication::focusWidget()) ||
+            view() && (!editingText ||
                        (FileView::previewOwnerView() &&
                         FileView::previewOwnerView()->previewPtr()->isVisible()))) {
             auto *k = static_cast<QKeyEvent *>(ev);
+            bool arrowKey = k->key() == Qt::Key_Left ||
+                            k->key() == Qt::Key_Right ||
+                            k->key() == Qt::Key_Up ||
+                            k->key() == Qt::Key_Down;
+            if (editingText && !arrowKey) {
+                // fall through to the line edit
+            } else
             if (k->key() == Qt::Key_Shift || k->key() == Qt::Key_Control) {
                 if (ev->type() == QEvent::KeyPress) view()->closePreviewIfAny();
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
@@ -11729,9 +11848,9 @@ private:
             forEachView([this](FileView *fv) { fv->setGridMode(m_grid); });
         });
         gridAct->setCheckable(true); gridAct->setChecked(m_grid);
-        auto *hiddenAct = viewMenu->addAction("Show Hidden Files\tCtrl+H");
+        auto *hiddenAct = viewMenu->addAction("Show Hidden Files + Folders\tCtrl+H");
         auto *hiddenDirAct = viewMenu->addAction("Show Hidden Folders");
-        hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHiddenFiles);
+        hiddenAct->setCheckable(true); hiddenAct->setChecked(m_showHiddenFiles && m_showHiddenFolders);
         hiddenDirAct->setCheckable(true); hiddenDirAct->setChecked(m_showHiddenFolders);
         // Ctrl+H toggles hidden files+folders together.
         hiddenAct->setShortcut(QKeySequence("Ctrl+H"));
@@ -11741,9 +11860,7 @@ private:
             QSettings("photon", "photon").setValue("showHiddenFiles", on);
             QSettings("photon", "photon").setValue("showHiddenFolders", on);
             hiddenAct->setChecked(on); hiddenDirAct->setChecked(on);
-            forEachView([on](FileView *fv) {
-                fv->setShowHiddenFiles(on); fv->setShowHiddenFolders(on);
-            });
+            forEachView([on](FileView *fv) { fv->setShowHidden(on); });
         });
         connect(hiddenDirAct, &QAction::triggered, this, [this, hiddenDirAct] {
             m_showHiddenFolders = !m_showHiddenFolders;
@@ -13176,10 +13293,59 @@ int main(int argc, char **argv) {
             printf("[folder-cycle] cycled=%d path=%s badge=%s\n", cycled,
                    qPrintable(v.previewPtr()->path()),
                    qPrintable(v.previewPtr()->indexText()));
+            // Badge shrink (10/10 -> 1/10) must not leave a ghost tail.
+            bool badgeShrink = false;
+            if (v.previewPtr()->isVisible()) {
+                for (int i = 0; i < 200; ++i) { // decode landed?
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QImage c = v.previewPtr()->grab().toImage();
+                    if (c.pixelColor(c.width() / 2, c.height() / 2).blue() > 200)
+                        break;
+                    QThread::msleep(5);
+                }
+                v.previewPtr()->setIndex(10, 10);
+                QCoreApplication::processEvents();
+                int wide = v.previewPtr()->indexRect().width();
+                v.previewPtr()->setIndex(1, 10);
+                QCoreApplication::processEvents();
+                QImage shot = v.previewPtr()->grab().toImage();
+                int tailX = 6 + wide - 3;
+                badgeShrink = tailX < shot.width() &&
+                    shot.pixelColor(tailX, 12).blue() > 150; // blue image
+                printf("[badge-shrink] wide=%d tailX=%d px=%d,%d,%d size=%dx%d\n",
+                       wide, tailX, shot.pixelColor(tailX, 12).red(),
+                       shot.pixelColor(tailX, 12).green(),
+                       shot.pixelColor(tailX, 12).blue(),
+                       shot.width(), shot.height());
+            }
+            check(badgeShrink, "index badge shrink leaves no ghost");
             v.previewPtr()->closePreview();
             g_previewFill = savedFill;
             check(followed && badgeFixed && cycled,
                   "folder preview follows cursor, badge fixed, cycle survives hover reset");
+        }
+        // Empty folder preview: Right must reach the grid neighbour,
+        // not be eaten (and not rescan the empty dir per press).
+        {
+            QString ed = tmp.path() + "/emptycase";
+            QDir().mkpath(ed + "/aaa-empty");
+            QImage im(160, 120, QImage::Format_RGB32); im.fill(Qt::green);
+            im.save(ed + "/zzz.png");
+            QWidget host; host.resize(1200, 600); host.show();
+            FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
+            v.navigate(ed);
+            for (int i = 0; i < 200 && v.entryCount() < 2; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QThread::msleep(5);
+            }
+            bool stepped = false;
+            if (v.hoverPath(ed + "/aaa-empty") &&
+                v.previewPtr()->isVisible() && v.previewKey(Qt::Key_Right))
+                stepped = v.previewPtr()->path() == ed + "/zzz.png";
+            printf("[empty-folder] stepped=%d path=%s\n", stepped,
+                   qPrintable(v.previewPtr()->path()));
+            v.previewPtr()->closePreview();
+            check(stepped, "empty folder arrow reaches grid neighbour");
         }
 
 
@@ -13717,7 +13883,7 @@ int main(int argc, char **argv) {
         int i = args.indexOf("--bench-color");
         QString dir = args.value(i + 1), want = args.value(i + 2).toLower();
         int bucket = -1;
-        for (auto &e : colorPalette()) if (e.first.toLower() == want) bucket = bucketForColor(e.second);
+        for (auto &e : colorPalette()) if (e.first.toLower() == want) bucket = want == "transparent" ? 15 : bucketForColor(e.second);
         if (bucket < 0) { printf("unknown colour %s\n", qPrintable(want)); return 1; }
         for (const QFileInfo &fi : QDir(dir).entryInfoList(QDir::Files)) {
             if (kindOf(fi.fileName(), false) != Kind::Image) continue;
