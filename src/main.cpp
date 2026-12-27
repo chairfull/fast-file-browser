@@ -2602,6 +2602,17 @@ public:
     void applyImageTransform() {
         QImage img = m_basePixmap.toImage();
         if (m_invert) img.invertPixels();
+        // Pre-scale to cell cover size once: paint was smooth-scaling
+        // every thumb every repaint (~20ms/frame). 1:1 draw after.
+        if (img.width() > 150 || img.height() > 118) {
+            QSize sz = img.size().scaled(QSize(150, 118),
+                                         Qt::KeepAspectRatioByExpanding);
+            QImage scaled = img.scaled(sz, Qt::IgnoreAspectRatio,
+                                       Qt::SmoothTransformation);
+            int x = (sz.width() - 150) / 2, y = (sz.height() - 118) / 2;
+            img = scaled.copy(qMax(0, x), qMax(0, y),
+                              qMin(150, sz.width()), qMin(118, sz.height()));
+        }
         QPixmap pm = QPixmap::fromImage(img);
         QTransform t;
         t.rotate(m_rot * 90);
@@ -5317,6 +5328,17 @@ public:
         if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
     }
     static QString folderKey(const QString &path) { return folderSettingsKey(path); }
+    static QString trashFilesDir() {
+        return QDir::cleanPath(QDir::homePath() + "/.local/share/Trash/files");
+    }
+    static bool isTrashDir(const QString &path) {
+        return QDir::cleanPath(path) == trashFilesDir();
+    }
+    static QString dirDisplayName(const QString &path) {
+        if (isTrashDir(path)) return "Trash";
+        QString n = QFileInfo(path).fileName();
+        return n.isEmpty() ? path : n;
+    }
     void loadFolderCats(const QString &path) {
         int mask = QSettings().value("folderCats/" + folderKey(path), 31).toInt();
         for (int i = 0; i < 5; ++i) m_cats[i] = mask & (1 << i);
@@ -5362,7 +5384,8 @@ public:
         m_back.push_back(m_dir);
         loadDir(m_forward.takeLast(), true);
     }
-    void goUp() { navigate(QFileInfo(m_dir).absolutePath()); }
+    void goUp() { navigate(isTrashDir(m_dir) ? QDir::homePath()
+                                             : QFileInfo(m_dir).absolutePath()); }
     void refresh() {
         invalidateIndex();
         invalidateListingCache(m_dir);
@@ -5459,6 +5482,7 @@ public:
                 m_searchMode = false;
                 m_searchQuery.clear();
                 m_dir = path;
+                m_loadClock.restart();
                 closeOwnPreview();
                 ++m_generation;
                 m_countPool.clear(); // previous folder's queued counts
@@ -5577,6 +5601,8 @@ public:
                 else if (resetScroll) m_offset = 0;
                 if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
                 m_watcher->addPath(path);
+                QString parentDir = QFileInfo(path).absolutePath();
+                if (parentDir != path) m_watcher->addPath(parentDir);
                 updateScroll();
                 update();
                 requestVisibleThumbs();
@@ -5611,7 +5637,7 @@ public:
                 QMutexLocker lock(&g_listingMutex);
                 auto it = g_listingCache.find(listingCacheKey(path, showHiddenFiles, showHiddenFolders));
                 if (it != g_listingCache.end() &&
-                    QDateTime::currentMSecsSinceEpoch() - it->first < 30000) {
+                    QDateTime::currentMSecsSinceEpoch() - it->first < 300000) {
                     fresh = it->second;
                     fromCache = true;
                 }
@@ -6849,7 +6875,15 @@ protected:
         // rect synchronously; painting every visible cell each move
         // would make that atomic repaint the new lag.
         QRect clip = ev->rect();
-        p.fillRect(clip, palette().base());
+        QColor bg = palette().base().color();
+        if (isTrashDir(m_dir)) { // pastel red, blended with theme
+            bool dark = bg.lightness() < 128;
+            QColor red = dark ? QColor(120, 40, 44) : QColor(248, 205, 205);
+            bg = QColor((bg.red() * 3 + red.red()) / 4,
+                        (bg.green() * 3 + red.green()) / 4,
+                        (bg.blue() * 3 + red.blue()) / 4);
+        }
+        p.fillRect(clip, bg);
         int first = 0, last = 0;
         visibleRange(0, &first, &last);
         if (m_grid) { // name/meta font, once instead of per cell
@@ -7035,8 +7069,8 @@ protected:
                     p.setPen(sh);
                     p.drawText(rect.translated(1, 1), align, txt); // down-right: strong
                     p.setPen(QColor(0, 0, 0, 14));
-                    for (QPoint o : {QPoint(-1,-1),QPoint(0,-1),QPoint(1,-1),QPoint(-1,0),
-                                     QPoint(1,0),QPoint(-1,1),QPoint(0,1)})
+                    for (QPoint o : {QPoint(-1,-1),QPoint(1,-1),
+                                     QPoint(-1,1),QPoint(1,1)})
                         p.drawText(rect.translated(o), align, txt); // outline: faint
                     p.setPen(fg);
                     p.drawText(rect, align, txt);
@@ -7384,9 +7418,27 @@ protected:
             return qAbs(cellRect(a).center().y() - height() / 2) <
                    qAbs(cellRect(b).center().y() - height() / 2);
         });
+        // Folder montages (scan+seed-decode subfolders) and recursive
+        // counts are the enter/go-up lag on HDD: they compete with the
+        // listing + file thumbs. Files first; folder work after a
+        // settle delay (scrolling later is past it, so immediate).
+        const bool folderWorkReady = !m_loadClock.isValid() ||
+                                     m_loadClock.elapsed() > 700;
+        bool folderWorkWaiting = false;
+        static QHash<QString, QPair<qint64, qint64>> countCache; // path -> (ms,count)
         for (int i : order) {
             Entry &e = m_entries[i];
-            if (e.isDir && e.dirCount < 0 && !e.countRequested) {
+            if (e.isDir && e.dirCount < 0) {
+                auto cit = countCache.constFind(e.path);
+                if (cit != countCache.constEnd() &&
+                    QDateTime::currentMSecsSinceEpoch() - cit->first < 120000)
+                    e.dirCount = cit->second;
+            }
+            if (e.isDir && !folderWorkReady &&
+                (e.dirCount < 0 || (g_iconsEnabled && e.thumb.isNull() &&
+                                    !e.thumbRequested)))
+                folderWorkWaiting = true;
+            if (e.isDir && folderWorkReady && e.dirCount < 0 && !e.countRequested) {
                 e.countRequested = true;
                 QString path = e.path;
                 m_countPool.start([this, gen, path] {
@@ -7409,6 +7461,8 @@ protected:
                     }
                     if (visited >= 250000 && count < 100000) count = 100000;
                     QMetaObject::invokeMethod(this, [this, gen, path, count] {
+                        countCache.insert(path,
+                            {QDateTime::currentMSecsSinceEpoch(), count});
                         if (gen != m_generation) return;
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
@@ -7423,6 +7477,7 @@ protected:
                 });
             }
             if (!g_iconsEnabled) continue;
+            if (e.isDir && !folderWorkReady) continue; // montage after files
             if (e.thumbRequested || !e.thumb.isNull()) continue;
             if (e.kind == Kind::Other) {
                 // QIcon/QPixmap are GUI-thread only: resolve here, cache by ext.
@@ -7578,6 +7633,13 @@ protected:
                 }
                 if (img.isNull()) { finish(QImage(), {}, false); return; }
                 finish(img, jpeg, generated);
+            });
+        }
+        if (folderWorkWaiting && !m_folderWorkDeferred) {
+            m_folderWorkDeferred = true;
+            QTimer::singleShot(750, this, [this] {
+                m_folderWorkDeferred = false;
+                requestVisibleThumbs();
             });
         }
     }
@@ -8001,6 +8063,13 @@ protected:
             else m_selected = i;
             update();
             contextMenu(ev->globalPosition().toPoint());
+        } else if (i < 0 && ev->button() == Qt::RightButton &&
+                   isTrashDir(m_dir)) {
+            QMenu menu(this);
+            menu.addAction("Empty Trash", this, [this] { emptyTrash(); });
+            m_menuOpen = true; closePreviewNow();
+            menu.exec(ev->globalPosition().toPoint());
+            m_menuOpen = false;
         } else if (i < 0 && ev->button() == Qt::LeftButton &&
                    !(ev->modifiers() & (Qt::ControlModifier | Qt::ShiftModifier))) {
             m_selection.clear(); update();
@@ -8187,9 +8256,10 @@ protected:
                             emit focusRequested(m_entries[idx]); }
         }
             break;
-        case Qt::Key_F2: renameSelected(); break;
+        case Qt::Key_F2: if (!isTrashDir(m_dir)) renameSelected(); break;
         case Qt::Key_Delete:
-            if (ev->modifiers() & Qt::ShiftModifier) deleteSelected();
+            if ((ev->modifiers() & Qt::ShiftModifier) || isTrashDir(m_dir))
+                deleteSelected();
             else trashSelected();
             break;
         case Qt::Key_A:
@@ -8252,6 +8322,13 @@ protected:
         const Entry e = m_entries[m_selected];
         QMenu menu(this);
         menu.addAction("Open", this, [this] { openEntry(m_selected); });
+        if (isTrashDir(m_dir)) {
+            menu.addAction("Restore", this, [this] { restoreSelected(); });
+            menu.addAction("Delete Permanently", this,
+                           [this] { deleteSelected(); });
+            menu.addAction("Empty Trash", this, [this] { emptyTrash(); });
+            menu.addSeparator();
+        }
         QMenu *pinMenu = menu.addMenu("📌 Pin to Board");
         for (const QString &board : pinboardNames())
             pinMenu->addAction(board, this, [this, e, board] { pinTo(e, board); });
@@ -8412,8 +8489,10 @@ protected:
         menu.addAction("Cut\tCtrl+X", this, [this] { copySelected(true); });
         menu.addAction("Paste\tCtrl+V", this, [this] { pasteHere(); });
         menu.addSeparator();
-        menu.addAction("Rename…\tF2", this, [this] { renameSelected(); });
-        menu.addAction("Move to Trash\tDel", this, [this] { trashSelected(); });
+        if (!isTrashDir(m_dir)) {
+            menu.addAction("Rename…\tF2", this, [this] { renameSelected(); });
+            menu.addAction("Move to Trash\tDel", this, [this] { trashSelected(); });
+        }
         menu.addAction("Copy Path", this, [e] { QGuiApplication::clipboard()->setText(e.path); });
         menu.addSeparator();
         menu.addAction("Properties\tP", this, [this] {
@@ -8456,6 +8535,68 @@ protected:
         for (const QString &p : paths) if (QFile::moveToTrash(p)) ++done;
         if (done) { invalidateIndex(); refresh(); }
         emit status(QString("Trashed %1 of %2").arg(done).arg(paths.size()));
+    }
+    // Freedesktop trash: files/ + info/<name>.trashinfo (Path= original).
+    static QString trashOriginalPath(const QString &trashedPath) {
+        QString info = QFileInfo(trashedPath).absolutePath() + "/../info/" +
+                       QFileInfo(trashedPath).fileName() + ".trashinfo";
+        QFile f(QDir::cleanPath(info));
+        if (!f.open(QIODevice::ReadOnly)) return {};
+        for (const QByteArray &line : f.readAll().split('\n'))
+            if (line.startsWith("Path=")) {
+                QString orig = QUrl::fromPercentEncoding(line.mid(5).trimmed());
+                if (QFileInfo(orig).isRelative())
+                    orig = QDir::homePath() + "/" + orig;
+                return QDir::cleanPath(orig);
+            }
+        return {};
+    }
+    void restoreSelected() {
+        QStringList paths = selectedPaths();
+        int done = 0;
+        for (const QString &path : paths) {
+            QString orig = trashOriginalPath(path);
+            if (orig.isEmpty()) continue;
+            QDir().mkpath(QFileInfo(orig).absolutePath());
+            QString dst = orig;
+            if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
+                QString base = QFileInfo(orig).completeBaseName();
+                QString ext = QFileInfo(orig).suffix();
+                for (int n = 2;; ++n) {
+                    dst = QFileInfo(orig).absolutePath() + "/" + base +
+                          " (" + QString::number(n) + ")" +
+                          (ext.isEmpty() ? "" : "." + ext);
+                    if (!QFile::exists(dst)) break;
+                }
+            }
+            if (movePathNoOverwrite(path, dst)) {
+                QFile::remove(QDir::cleanPath(
+                    QFileInfo(path).absolutePath() + "/../info/" +
+                    QFileInfo(path).fileName() + ".trashinfo"));
+                ++done;
+            }
+        }
+        if (done) { invalidateIndex(); refresh(); }
+        emit status(QString("Restored %1 of %2").arg(done).arg(paths.size()));
+    }
+    void emptyTrash() {
+        QDir files(trashFilesDir());
+        QStringList names = files.entryList(QDir::AllEntries | QDir::Hidden |
+                                            QDir::NoDotAndDotDot);
+        if (names.isEmpty()) { emit status("Trash empty"); return; }
+        if (QMessageBox::question(this, "Empty Trash?",
+                QString("Permanently delete %1 item(s)?").arg(names.size()))
+                != QMessageBox::Yes) return;
+        int done = 0;
+        for (const QString &n : names) {
+            if (removePathWithPerms(files.filePath(n))) {
+                QFile::remove(QDir::cleanPath(trashFilesDir() +
+                                              "/../info/" + n + ".trashinfo"));
+                ++done;
+            }
+        }
+        invalidateIndex(); refresh();
+        emit status(QString("Emptied Trash: %1 item(s)").arg(done));
     }
     void deleteSelected() {
         QStringList paths = selectedPaths();
@@ -9012,6 +9153,8 @@ public:
     }
     QString m_pinboardName;
     int m_loadToken = 0;
+    QElapsedTimer m_loadClock; // since listing landed: defer folder work
+    bool m_folderWorkDeferred = false;
     QString m_loadingDir; // in-flight loadDir target, empty when idle
     int m_hiddenDotFiles = 0;
     int m_hiddenDotFolders = 0;
@@ -9473,7 +9616,8 @@ public:
         add("Pictures", SP::writableLocation(SP::PicturesLocation), "▧");
         add("Music", SP::writableLocation(SP::MusicLocation), "♪");
         add("Videos", SP::writableLocation(SP::MoviesLocation), "▶");
-        add("Trash", QDir::homePath() + "/.local/share/Trash/files", "♻");
+        QDir().mkpath(FileView::trashFilesDir());
+        add("Trash", FileView::trashFilesDir(), "♻");
         add("Root", "/", "⬢");
         rows.push_back({false, "Pinboard", "photon://pinboard", "📌"}); // virtual folder
 
@@ -11017,12 +11161,11 @@ public:
         v->setShowSize(m_showSize);
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
-        int i = tw->addTab(v, QFileInfo(dir).fileName().isEmpty() ? dir : QFileInfo(dir).fileName());
+        int i = tw->addTab(v, FileView::dirDisplayName(dir));
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
             QTabWidget *owner = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
             int idx = owner->indexOf(v);
-            QString name = QFileInfo(p).fileName();
-            owner->setTabText(idx, name.isEmpty() ? p : name);
+            owner->setTabText(idx, FileView::dirDisplayName(p));
             // Full path lives here now (no breadcrumb bar);
             // refreshMemory appends tab-data stats below it.
             owner->tabBar()->setTabToolTip(idx, p);
@@ -11202,8 +11345,7 @@ public:
     }
     static QString titleFolderName(const QString &dir) {
         if (dir == "/") return "/";
-        QString name = QFileInfo(dir).fileName();
-        return name.isEmpty() ? dir : name;
+        return FileView::dirDisplayName(dir);
     }
     static QString composeTitle(const QStringList &dirs,
                                 const QString &ram = QString()) {
