@@ -133,6 +133,20 @@ static bool isPackFile(const QString &name) {
            name == ".embeddings-dino.pack" || name == ".embeddings-clip.pack" ||
            name == ".ocr.pack" || name == ".face.pack" || name == ".meta.pack";
 }
+// Freedesktop trash (home trash; QFile::moveToTrash agrees, incl.
+// XDG_DATA_HOME). Browsing it must never write sidecars or accept
+// pastes: items there are owned by their .trashinfo.
+static QString photonTrashFilesDir() {
+    QString xdg = qEnvironmentVariable("XDG_DATA_HOME");
+    QString base = xdg.startsWith('/') ? xdg
+                                       : QDir::homePath() + "/.local/share";
+    return QDir::cleanPath(base + "/Trash/files");
+}
+static bool isInTrashPath(const QString &path) {
+    QString clean = QDir::cleanPath(path);
+    QString trash = photonTrashFilesDir();
+    return clean == trash || clean.startsWith(trash + "/");
+}
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
@@ -1853,7 +1867,8 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     // 8 images, write them into that folder's pack, montage from them,
     // move on. Grid icons only (cells==2); hover 4x4 stays pack-only.
     // Runs on thumb pool after file thumbs (dirs queued last).
-    if (thumbs.size() < cells * cells && cells == 2 && g_sidecarEnabled) {
+    if (thumbs.size() < cells * cells && cells == 2 && g_sidecarEnabled &&
+        !isInTrashPath(path)) {
         QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot);
         int scanned = 0, seeded = 0;
         while (it.hasNext() && seeded < 8 && scanned < 2000) {
@@ -2602,17 +2617,6 @@ public:
     void applyImageTransform() {
         QImage img = m_basePixmap.toImage();
         if (m_invert) img.invertPixels();
-        // Pre-scale to cell cover size once: paint was smooth-scaling
-        // every thumb every repaint (~20ms/frame). 1:1 draw after.
-        if (img.width() > 150 || img.height() > 118) {
-            QSize sz = img.size().scaled(QSize(150, 118),
-                                         Qt::KeepAspectRatioByExpanding);
-            QImage scaled = img.scaled(sz, Qt::IgnoreAspectRatio,
-                                       Qt::SmoothTransformation);
-            int x = (sz.width() - 150) / 2, y = (sz.height() - 118) / 2;
-            img = scaled.copy(qMax(0, x), qMax(0, y),
-                              qMin(150, sz.width()), qMin(118, sz.height()));
-        }
         QPixmap pm = QPixmap::fromImage(img);
         QTransform t;
         t.rotate(m_rot * 90);
@@ -3513,7 +3517,8 @@ static int filterScoreEntry(Entry &e, const QVector<FilterToken> &compiled) {
     return scoreFilterTokens(meta, e.isDir, e.kind, e.size, compiled);
 }
 // Shared directory-listing cache: same folder in another tab is instant.
-static QHash<QString, QPair<qint64, QVector<Entry>>> g_listingCache;
+struct ListingCacheEntry { qint64 ms; qint64 dirMtimeMs; QVector<Entry> entries; };
+static QHash<QString, ListingCacheEntry> g_listingCache;
 static QMutex g_listingMutex;
 static QString listingCacheKey(const QString &path, bool hiddenFiles,
                                bool hiddenFolders) {
@@ -3536,14 +3541,14 @@ static void pruneListingCacheLocked() {
     const qint64 kMaxEntries = 60000;
     auto totalEntries = [] {
         qint64 n = 0;
-        for (const auto &v : g_listingCache) n += v.second.size();
+        for (const auto &v : g_listingCache) n += v.entries.size();
         return n;
     };
     while (g_listingCache.size() > 1 &&
            (g_listingCache.size() > kMaxFolders || totalEntries() > kMaxEntries)) {
         auto oldest = g_listingCache.begin();
         for (auto it = g_listingCache.begin(); it != g_listingCache.end(); ++it)
-            if (it.value().first < oldest.value().first) oldest = it;
+            if (it.value().ms < oldest.value().ms) oldest = it;
         g_listingCache.erase(oldest);
     }
 }
@@ -3969,6 +3974,7 @@ static qint64 treeSize(const QString &p, const std::atomic<bool> *cancel = nullp
 static QString autoRename(const QString &dst) {
     QFileInfo fi(dst);
     QString base = fi.completeBaseName(), ext = fi.suffix();
+    if (base.isEmpty()) { base = fi.fileName(); ext.clear(); } // ".bashrc"
     for (int n = 2;; ++n) {
         QString cand = QDir(fi.absolutePath()).filePath(
             base + " (" + QString::number(n) + ")" + (ext.isEmpty() ? "" : "." + ext));
@@ -4154,8 +4160,23 @@ static QString undoLastTransfer() {
             }
         } else if (op.wasCopy) {
             if (removePartial(op.dst)) ++done;
-        } else {
-            if (movePathNoOverwrite(op.dst, op.src)) ++done;
+        } else if (movePathNoOverwrite(op.dst, op.src)) {
+            // Undoing a cut out of Trash puts the item back: its
+            // .trashinfo was removed on the way out, recreate it.
+            if (QFileInfo(op.src).absolutePath() == photonTrashFilesDir()) {
+                QString info = QDir::cleanPath(photonTrashFilesDir() +
+                    "/../info/" + QFileInfo(op.src).fileName() + ".trashinfo");
+                QDir().mkpath(QFileInfo(info).absolutePath());
+                QFile f(info);
+                if (f.open(QIODevice::WriteOnly))
+                    f.write("[Trash Info]\nPath=" +
+                            QUrl::toPercentEncoding(op.dst, "/") +
+                            "\nDeletionDate=" +
+                            QDateTime::currentDateTime()
+                                .toString("yyyy-MM-ddThh:mm:ss").toUtf8() +
+                            "\n");
+            }
+            ++done;
         }
     }
     return QString("Undid %1 of %2").arg(done).arg(ops.size());
@@ -5328,12 +5349,11 @@ public:
         if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
     }
     static QString folderKey(const QString &path) { return folderSettingsKey(path); }
-    static QString trashFilesDir() {
-        return QDir::cleanPath(QDir::homePath() + "/.local/share/Trash/files");
-    }
+    static QString trashFilesDir() { return photonTrashFilesDir(); }
     static bool isTrashDir(const QString &path) {
         return QDir::cleanPath(path) == trashFilesDir();
     }
+    static bool isInTrash(const QString &path) { return isInTrashPath(path); }
     static QString dirDisplayName(const QString &path) {
         if (isTrashDir(path)) return "Trash";
         QString n = QFileInfo(path).fileName();
@@ -5547,7 +5567,8 @@ public:
                         bool doCompact = false;
                         {
                             QMutexLocker l(&cm);
-                            if (sz > 8 * 1024 * 1024 &&
+                            if (!isInTrashPath(pdir) &&
+                                sz > 8 * 1024 * 1024 &&
                                 !compacted.contains(pdir)) {
                                 compacted.insert(pdir);
                                 doCompact = true;
@@ -5636,13 +5657,23 @@ public:
             {
                 QMutexLocker lock(&g_listingMutex);
                 auto it = g_listingCache.find(listingCacheKey(path, showHiddenFiles, showHiddenFolders));
+                // 300s cache, but only while the dir itself is
+                // untouched: create/delete/rename moves dir mtime,
+                // so a closed folder changed externally relists on
+                // re-enter instead of showing 5-min-stale entries.
                 if (it != g_listingCache.end() &&
-                    QDateTime::currentMSecsSinceEpoch() - it->first < 300000) {
-                    fresh = it->second;
+                    QDateTime::currentMSecsSinceEpoch() - it->ms < 300000 &&
+                    QFileInfo(path).lastModified().toMSecsSinceEpoch() ==
+                        it->dirMtimeMs) {
+                    fresh = it->entries;
                     fromCache = true;
                 }
             }
             if (!fromCache) {
+                // Capture before listing: a change mid-listing then
+                // mismatches on next hit and relists.
+                qint64 dirMtimeMs =
+                    QFileInfo(path).lastModified().toMSecsSinceEpoch();
                 QDir d(path);
                 if (!d.exists())
                     res.error = "Folder does not exist: " + path;
@@ -5672,7 +5703,7 @@ public:
                 if (res.error.isEmpty()) {
                     QMutexLocker lock(&g_listingMutex);
                     g_listingCache[listingCacheKey(path, showHiddenFiles, showHiddenFolders)] =
-                        {QDateTime::currentMSecsSinceEpoch(), fresh};
+                        {QDateTime::currentMSecsSinceEpoch(), dirMtimeMs, fresh};
                     pruneListingCacheLocked();
                 }
             }
@@ -6377,7 +6408,8 @@ static QVector<float> embFromBytesOld(const QByteArray &b) {
                m_embScanDir == m_dir;
     }
     void queueEmbeddings(bool background = false) {
-        if (m_searchMode || (!background && !isVisible())) return;
+        if (m_searchMode || isInTrash(m_dir) ||
+            (!background && !isVisible())) return; // never index Trash
         // Visible cached thumbs first: embedding scan (pack parse +
         // model warmup) must not compete with first paint. Retry
         // until the thumb pool drains; explicit calls coalesce.
@@ -6876,7 +6908,7 @@ protected:
         // would make that atomic repaint the new lag.
         QRect clip = ev->rect();
         QColor bg = palette().base().color();
-        if (isTrashDir(m_dir)) { // pastel red, blended with theme
+        if (isInTrash(m_dir)) { // pastel red, blended with theme
             bool dark = bg.lightness() < 128;
             QColor red = dark ? QColor(120, 40, 44) : QColor(248, 205, 205);
             bg = QColor((bg.red() * 3 + red.red()) / 4,
@@ -7337,7 +7369,8 @@ protected:
                            bool appendPack) {
         FileView *v = w.view.data();
         if (!v || w.gen != v->m_generation.load()) return;
-        if (generated && appendPack && !w.searchMode)
+        if (generated && appendPack && !w.searchMode &&
+            !isInTrashPath(v->m_dir))
             v->m_pack.appendAsync(w.name, w.mtime, w.size, jpeg);
         if (w.force && generated) v->m_forceRegen.remove(w.path);
         for (int i = 0; i < v->m_entries.size(); ++i) {
@@ -7425,14 +7458,19 @@ protected:
         const bool folderWorkReady = !m_loadClock.isValid() ||
                                      m_loadClock.elapsed() > 700;
         bool folderWorkWaiting = false;
-        static QHash<QString, QPair<qint64, qint64>> countCache; // path -> (ms,count)
+        // path -> (ms, count, dirMtimeMs): dir mtime moves on
+        // direct add/remove, so external changes recount on
+        // re-enter instead of showing a 2-min-stale count.
+        static QHash<QString, std::tuple<qint64, qint64, qint64>> countCache;
         for (int i : order) {
             Entry &e = m_entries[i];
             if (e.isDir && e.dirCount < 0) {
                 auto cit = countCache.constFind(e.path);
                 if (cit != countCache.constEnd() &&
-                    QDateTime::currentMSecsSinceEpoch() - cit->first < 120000)
-                    e.dirCount = cit->second;
+                    QDateTime::currentMSecsSinceEpoch() - std::get<0>(*cit) < 120000 &&
+                    QFileInfo(e.path).lastModified().toMSecsSinceEpoch() ==
+                        std::get<2>(*cit))
+                    e.dirCount = std::get<1>(*cit);
             }
             if (e.isDir && !folderWorkReady &&
                 (e.dirCount < 0 || (g_iconsEnabled && e.thumb.isNull() &&
@@ -7441,7 +7479,9 @@ protected:
             if (e.isDir && folderWorkReady && e.dirCount < 0 && !e.countRequested) {
                 e.countRequested = true;
                 QString path = e.path;
-                m_countPool.start([this, gen, path] {
+                qint64 dirMtimeMs =
+                    QFileInfo(path).lastModified().toMSecsSinceEpoch();
+                m_countPool.start([this, gen, path, dirMtimeMs] {
                     // Cancellable + bounded: a recursive count is a
                     // nice-to-have label, never a reason to hog CPU/IO
                     // after the user scrolled/navigated away. Stale
@@ -7460,9 +7500,11 @@ protected:
                         if (it.fileInfo().isFile()) ++count;
                     }
                     if (visited >= 250000 && count < 100000) count = 100000;
-                    QMetaObject::invokeMethod(this, [this, gen, path, count] {
+                    QMetaObject::invokeMethod(this, [this, gen, path, count, dirMtimeMs] {
+                        if (countCache.size() > 4096) countCache.clear();
                         countCache.insert(path,
-                            {QDateTime::currentMSecsSinceEpoch(), count});
+                            {QDateTime::currentMSecsSinceEpoch(), count,
+                             dirMtimeMs});
                         if (gen != m_generation) return;
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
@@ -8256,9 +8298,12 @@ protected:
                             emit focusRequested(m_entries[idx]); }
         }
             break;
-        case Qt::Key_F2: if (!isTrashDir(m_dir)) renameSelected(); break;
+        case Qt::Key_F2: if (!isInTrash(m_dir)) renameSelected(); break;
         case Qt::Key_Delete:
-            if ((ev->modifiers() & Qt::ShiftModifier) || isTrashDir(m_dir))
+            // In Trash (incl. inside a trashed folder) Del is
+            // permanent + confirm; moveToTrash there deletes
+            // silently with no confirm at all.
+            if ((ev->modifiers() & Qt::ShiftModifier) || isInTrash(m_dir))
                 deleteSelected();
             else trashSelected();
             break;
@@ -8489,7 +8534,7 @@ protected:
         menu.addAction("Cut\tCtrl+X", this, [this] { copySelected(true); });
         menu.addAction("Paste\tCtrl+V", this, [this] { pasteHere(); });
         menu.addSeparator();
-        if (!isTrashDir(m_dir)) {
+        if (!isInTrash(m_dir)) {
             menu.addAction("Rename…\tF2", this, [this] { renameSelected(); });
             menu.addAction("Move to Trash\tDel", this, [this] { trashSelected(); });
         }
@@ -8545,9 +8590,14 @@ protected:
         for (const QByteArray &line : f.readAll().split('\n'))
             if (line.startsWith("Path=")) {
                 QString orig = QUrl::fromPercentEncoding(line.mid(5).trimmed());
+                if (orig.isEmpty()) return {}; // corrupt info: nowhere
                 if (QFileInfo(orig).isRelative())
                     orig = QDir::homePath() + "/" + orig;
-                return QDir::cleanPath(orig);
+                orig = QDir::cleanPath(orig);
+                // Corrupt/crafted info pointing back into Trash (or
+                // /) would strand the item info-less; refuse.
+                if (orig == "/" || isInTrashPath(orig)) return {};
+                return orig;
             }
         return {};
     }
@@ -8559,16 +8609,8 @@ protected:
             if (orig.isEmpty()) continue;
             QDir().mkpath(QFileInfo(orig).absolutePath());
             QString dst = orig;
-            if (QFile::exists(dst) || QFileInfo(dst).isSymLink()) {
-                QString base = QFileInfo(orig).completeBaseName();
-                QString ext = QFileInfo(orig).suffix();
-                for (int n = 2;; ++n) {
-                    dst = QFileInfo(orig).absolutePath() + "/" + base +
-                          " (" + QString::number(n) + ")" +
-                          (ext.isEmpty() ? "" : "." + ext);
-                    if (!QFile::exists(dst)) break;
-                }
-            }
+            if (QFile::exists(dst) || QFileInfo(dst).isSymLink())
+                dst = autoRename(orig);
             if (movePathNoOverwrite(path, dst)) {
                 QFile::remove(QDir::cleanPath(
                     QFileInfo(path).absolutePath() + "/../info/" +
@@ -8581,22 +8623,37 @@ protected:
     }
     void emptyTrash() {
         QDir files(trashFilesDir());
-        QStringList names = files.entryList(QDir::AllEntries | QDir::Hidden |
-                                            QDir::NoDotAndDotDot);
-        if (names.isEmpty()) { emit status("Trash empty"); return; }
+        QStringList names = files.entryList(
+            QDir::AllEntries | QDir::Hidden | QDir::System |
+            QDir::NoDotAndDotDot);
+        // Our own sidecars in Trash (older builds wrote them) are
+        // not user items: don't count them, still sweep them.
+        QStringList items;
+        for (const QString &n : names)
+            if (!isPackFile(n)) items << n;
+        if (items.isEmpty()) { emit status("Trash empty"); return; }
         if (QMessageBox::question(this, "Empty Trash?",
-                QString("Permanently delete %1 item(s)?").arg(names.size()))
+                QString("Permanently delete %1 item(s)?").arg(items.size()))
                 != QMessageBox::Yes) return;
         int done = 0;
         for (const QString &n : names) {
             if (removePathWithPerms(files.filePath(n))) {
                 QFile::remove(QDir::cleanPath(trashFilesDir() +
                                               "/../info/" + n + ".trashinfo"));
-                ++done;
+                if (!isPackFile(n)) ++done;
             }
         }
+        // Orphan .trashinfo (item deleted elsewhere / cut out by
+        // older builds): sweep, or they accumulate forever.
+        QDir info(QDir::cleanPath(trashFilesDir() + "/../info"));
+        for (const QString &n : info.entryList(QDir::Files | QDir::Hidden))
+            if (n.endsWith(".trashinfo") &&
+                !QFile::exists(files.filePath(n.chopped(10))) &&
+                !QFileInfo(files.filePath(n.chopped(10))).isSymLink())
+                QFile::remove(info.filePath(n));
         invalidateIndex(); refresh();
-        emit status(QString("Emptied Trash: %1 item(s)").arg(done));
+        emit status(QString("Emptied Trash: %1 of %2 item(s)")
+                        .arg(done).arg(items.size()));
     }
     void deleteSelected() {
         QStringList paths = selectedPaths();
@@ -8605,7 +8662,13 @@ protected:
                 QString("Permanently delete %1 item(s)?").arg(paths.size()))
                 != QMessageBox::Yes) return;
         int done = 0;
-        for (const QString &p : paths) if (removePathWithPerms(p)) ++done;
+        for (const QString &p : paths) {
+            if (!removePathWithPerms(p)) continue;
+            if (QFileInfo(p).absolutePath() == trashFilesDir())
+                QFile::remove(QDir::cleanPath(trashFilesDir() + "/../info/" +
+                              QFileInfo(p).fileName() + ".trashinfo"));
+            ++done;
+        }
         if (done) { invalidateIndex(); refresh(); }
         emit status(QString("Deleted %1 of %2").arg(done).arg(paths.size()));
     }
@@ -8733,6 +8796,11 @@ protected:
         transferActive = true;
         m_transferActive = true; // closeViewAsync waits on poolsIdle()
         QString dest = destDir.isEmpty() ? m_dir : destDir;
+        if (isInTrash(dest)) { // would orphan: no .trashinfo
+            emit status("Trash: Restore or Delete Permanently");
+            if (resultOut) *resultOut = {0, int(paths.size())};
+            return false;
+        }
         // Pre-scan: find every conflict BEFORE anything moves.
         QStringList conflicts;
         for (const QString &raw : paths) {
@@ -8776,7 +8844,14 @@ protected:
         }
         if (!undo.isEmpty()) { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
         for (const UndoOp &op : undo)
-            if (!op.wasCopy) pinboardMoved(op.src, op.dst);
+            if (!op.wasCopy) {
+                pinboardMoved(op.src, op.dst);
+                // Cut out of Trash: the item left, its info must too.
+                if (QFileInfo(op.src).absolutePath() == trashFilesDir())
+                    QFile::remove(QDir::cleanPath(
+                        trashFilesDir() + "/../info/" +
+                        QFileInfo(op.src).fileName() + ".trashinfo"));
+            }
         invalidateListingCache(dest);
         for (const QString &p : paths)
             invalidateListingCache(QFileInfo(p).absolutePath());
@@ -9382,6 +9457,21 @@ public:
     }
     static FileView *previewOwnerView() { return previewOwner(); }
     HoverPreview *previewPtr() const { return m_preview; }
+    // --test-transfer helpers
+    bool selectPath(const QString &path) {
+        for (int i = 0; i < m_entries.size(); ++i)
+            if (m_entries[i].path == path) { setSingleSelection(i); return true; }
+        return false;
+    }
+    qint64 entryDirCount(const QString &path) const {
+        for (const Entry &e : m_entries)
+            if (e.path == path) return e.dirCount;
+        return -2;
+    }
+    void restoreSel() { restoreSelected(); }
+    void deleteSel() { deleteSelected(); }
+    void emptyTrashNow() { emptyTrash(); }
+    static QString trashOrig(const QString &p) { return trashOriginalPath(p); }
     void focusHovered() {
         if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
             !m_folderFiles.isEmpty()) {
@@ -11548,6 +11638,7 @@ private:
             addTab(docs);
         });
         file->addAction("New Folder", QKeySequence("F10"), this, [this] {
+            if (FileView::isInTrash(view()->dir())) return; // orphan
             bool ok = false;
             QString name = QInputDialog::getText(this, "New Folder", "Name:", QLineEdit::Normal, "", &ok);
             name = name.trimmed();
@@ -13579,8 +13670,8 @@ int main(int argc, char **argv) {
                 for (const QString &suffix :
                      {QString(), QString("|hf"), QString("|hd"),
                       QString("|hf|hd")})
-                    g_listingCache[dir + suffix] = {now, {}};
-                g_listingCache[other + "|hf"] = {now, {}};
+                    g_listingCache[dir + suffix] = {now, 0, {}};
+                g_listingCache[other + "|hf"] = {now, 0, {}};
             }
             invalidateListingCache(dir);
             bool cleared, keptOther;
@@ -13928,6 +14019,400 @@ int main(int argc, char **argv) {
                    tabs.isEmpty() ? -1
                        : tabs[0]->mapTo(&win, QPoint(0, 0)).y(),
                    left ? left->height() : -1);
+        }
+        // ---- Trash + folder-enter lag audit (Dec 27 ships) ----
+        {
+            auto pumpUntil = [](auto pred, int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    if (pred()) return true;
+                    QThread::msleep(5);
+                }
+                return pred();
+            };
+            auto answerBox = [](QMessageBox::StandardButton btn) {
+                QTimer::singleShot(80, [btn] {
+                    for (QWidget *w : QApplication::topLevelWidgets())
+                        if (auto *mb = qobject_cast<QMessageBox *>(w))
+                            if (auto *b = mb->button(btn)) b->click();
+                });
+            };
+            const QString xdg = tmp.path() + "/xdg";
+            qputenv("XDG_DATA_HOME", xdg.toUtf8());
+            const QString trashFiles = FileView::trashFilesDir();
+            const QString trashInfo = QDir::cleanPath(trashFiles + "/../info");
+            QDir().mkpath(trashFiles); QDir().mkpath(trashInfo);
+            auto mkTrash = [&](const QString &name, const QString &orig) {
+                write(trashInfo + "/" + name + ".trashinfo",
+                      "[Trash Info]\nPath=" +
+                      QUrl::toPercentEncoding(orig, "/") +
+                      "\nDeletionDate=2026-12-27T00:00:00\n");
+            };
+            printf("[trash] files=%s\n", qPrintable(trashFiles));
+            check(trashFiles == xdg + "/Trash/files",
+                  "trash dir follows XDG_DATA_HOME (moveToTrash agrees)");
+
+            // Symlink safety: delete-permanent must never follow links.
+            QString outside = tmp.path() + "/outside";
+            QDir().mkpath(outside);
+            write(outside + "/precious.txt", "keep");
+            if (::symlink(outside.toUtf8().constData(),
+                      (trashFiles + "/linkdir").toUtf8().constData()) != 0) {}
+            mkTrash("linkdir", tmp.path() + "/orig/linkdir");
+            QDir().mkpath(trashFiles + "/realdir");
+            write(trashFiles + "/realdir/inner.txt", "x");
+            if (::symlink(outside.toUtf8().constData(),
+                      (trashFiles + "/realdir/escape").toUtf8().constData()) != 0) {}
+            mkTrash("realdir", tmp.path() + "/orig/realdir");
+            check(removePathWithPerms(trashFiles + "/linkdir") &&
+                  QFile::exists(outside + "/precious.txt"),
+                  "delete trashed symlink-to-dir leaves target intact");
+            check(removePathWithPerms(trashFiles + "/realdir") &&
+                  QFile::exists(outside + "/precious.txt"),
+                  "delete trashed dir with escaping symlink leaves target intact");
+
+            // .trashinfo parsing
+            write(trashFiles + "/a=b c.txt", "eq");
+            write(trashInfo + "/a=b c.txt.trashinfo",
+                  "[Trash Info]\nPath=" + (tmp.path() + "/orig/a=b c.txt").toUtf8() +
+                  "\nDeletionDate=2026-12-27T00:00:00\n");
+            check(FileView::trashOrig(trashFiles + "/a=b c.txt") ==
+                      tmp.path() + "/orig/a=b c.txt",
+                  "trashinfo Path with = and space");
+            write(trashFiles + "/uni.txt", "u");
+            mkTrash("uni.txt", tmp.path() + "/orig/café ☃.txt");
+            check(FileView::trashOrig(trashFiles + "/uni.txt") ==
+                      tmp.path() + "/orig/café ☃.txt",
+                  "trashinfo percent-encoded unicode");
+            write(trashFiles + "/empty.txt", "e");
+            write(trashInfo + "/empty.txt.trashinfo",
+                  "[Trash Info]\nPath=\nDeletionDate=2026-12-27T00:00:00\n");
+            check(FileView::trashOrig(trashFiles + "/empty.txt").isEmpty(),
+                  "trashinfo empty Path restores nowhere");
+            write(trashFiles + "/self.txt", "s");
+            mkTrash("self.txt", trashFiles + "/self.txt");
+            check(FileView::trashOrig(trashFiles + "/self.txt").isEmpty(),
+                  "trashinfo Path inside Trash restores nowhere");
+            write(trashFiles + "/orphan.txt", "o");
+            check(FileView::trashOrig(trashFiles + "/orphan.txt").isEmpty(),
+                  "orphan trashed file has no original");
+
+            // Restore through the view
+            QWidget host; host.resize(1200, 600); host.show();
+            FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
+            v.navigate(trashFiles);
+            pumpUntil([&] { return v.dir() == trashFiles && v.entryCount() >= 4; },
+                      5000);
+            QDir().mkpath(tmp.path() + "/orig");
+            check(v.selectPath(trashFiles + "/a=b c.txt"), "select trashed eq");
+            v.restoreSel();
+            pumpUntil([&] { return QFile::exists(tmp.path() + "/orig/a=b c.txt"); },
+                      3000);
+            check(QFile::exists(tmp.path() + "/orig/a=b c.txt") &&
+                  !QFile::exists(trashInfo + "/a=b c.txt.trashinfo"),
+                  "restore =/space file, info removed");
+            // Conflict: original exists + broken symlink at (2)
+            write(trashFiles + "/conf.txt", "new");
+            mkTrash("conf.txt", tmp.path() + "/orig/conf.txt");
+            write(tmp.path() + "/orig/conf.txt", "old");
+            if (::symlink("/nonexistent-target",
+                      (tmp.path() + "/orig/conf (2).txt").toUtf8().constData()) != 0) {}
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/conf.txt"); }, 5000);
+            v.restoreSel();
+            check(QFile::exists(tmp.path() + "/orig/conf (3).txt") &&
+                  !QFile::exists(trashFiles + "/conf.txt"),
+                  "restore conflict skips broken-symlink (2) to (3)");
+            write(trashFiles + "/.bashrc", "new");
+            mkTrash(".bashrc", tmp.path() + "/orig/.bashrc");
+            write(tmp.path() + "/orig/.bashrc", "old");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/.bashrc"); },
+                      5000);
+            // hidden files may be filtered out of the listing; restore
+            // by selection only if visible, else check naming directly
+            if (v.selectPath(trashFiles + "/.bashrc")) {
+                v.restoreSel();
+                check(QFile::exists(tmp.path() + "/orig/.bashrc (2)"),
+                      "restore conflict hidden file keeps dot name");
+            } else {
+                printf("[trash] .bashrc hidden from listing, naming unprobed\n");
+                check(autoRename(tmp.path() + "/orig/.bashrc") ==
+                          tmp.path() + "/orig/.bashrc (2)",
+                      "autoRename hidden file keeps dot name");
+            }
+            // Parent deleted -> recreated; dir tree restores
+            QDir().mkpath(trashFiles + "/tree/sub");
+            write(trashFiles + "/tree/sub/leaf.txt", "leaf");
+            mkTrash("tree", tmp.path() + "/gone/deep/tree");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/tree"); }, 5000);
+            v.restoreSel();
+            check(QFile::exists(tmp.path() + "/gone/deep/tree/sub/leaf.txt"),
+                  "restore recreates deleted parent, tree intact");
+            // Parent is now a file: fail, keep item + info
+            write(tmp.path() + "/blocker", "file");
+            write(trashFiles + "/blocked.txt", "b");
+            mkTrash("blocked.txt", tmp.path() + "/blocker/blocked.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/blocked.txt"); },
+                      5000);
+            v.restoreSel();
+            check(QFile::exists(trashFiles + "/blocked.txt") &&
+                  QFile::exists(trashInfo + "/blocked.txt.trashinfo"),
+                  "restore under a file fails, item+info kept");
+            // Orphan restore: stays put
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/orphan.txt"); },
+                      5000);
+            v.restoreSel();
+            check(QFile::exists(trashFiles + "/orphan.txt"),
+                  "orphan restore leaves item in Trash");
+            // Delete permanently removes info; cancel keeps both
+            write(trashFiles + "/del.txt", "d");
+            mkTrash("del.txt", tmp.path() + "/orig/del.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/del.txt"); }, 5000);
+            answerBox(QMessageBox::No);
+            v.deleteSel();
+            check(QFile::exists(trashFiles + "/del.txt"),
+                  "delete-permanently cancel keeps item");
+            answerBox(QMessageBox::Yes);
+            v.deleteSel();
+            check(!QFile::exists(trashFiles + "/del.txt") &&
+                  !QFile::exists(trashInfo + "/del.txt.trashinfo"),
+                  "delete-permanently removes item and info");
+            // Del inside a trashed subfolder: permanent, not re-trash
+            QDir().mkpath(trashFiles + "/subtrash");
+            write(trashFiles + "/subtrash/inner.txt", "i");
+            mkTrash("subtrash", tmp.path() + "/orig/subtrash");
+            v.navigate(trashFiles + "/subtrash");
+            pumpUntil([&] {
+                return v.dir() == trashFiles + "/subtrash" &&
+                       v.selectPath(trashFiles + "/subtrash/inner.txt");
+            }, 5000);
+            QKeyEvent delKey(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+            answerBox(QMessageBox::No);
+            QApplication::sendEvent(&v, &delKey);
+            pumpUntil([] { return false; }, 300);
+            check(QFile::exists(trashFiles + "/subtrash/inner.txt"),
+                  "Del in trashed subfolder asks confirm, cancel keeps");
+            v.selectPath(trashFiles + "/subtrash/inner.txt");
+            answerBox(QMessageBox::Yes);
+            QApplication::sendEvent(&v, &delKey);
+            pumpUntil([] { return false; }, 300);
+            printf("[trash] xdg trash after Del: %s\n",
+                   qPrintable(QDir(xdg + "/Trash/files").entryList(
+                       QDir::AllEntries | QDir::NoDotAndDotDot).join(",")));
+            check(!QFile::exists(trashFiles + "/subtrash/inner.txt") &&
+                  !QFile::exists(trashFiles + "/inner.txt") &&
+                  !QFile::exists(xdg + "/Trash/files/inner.txt"),
+                  "Del in trashed subfolder deletes, not re-trashes to root");
+            v.goUp();
+            pumpUntil([&] { return v.dir() == trashFiles; }, 5000);
+            check(v.dir() == trashFiles, "go-up from trashed subfolder to Trash");
+            // Paste into Trash root: refused (would orphan)
+            write(tmp.path() + "/paste-me.txt", "p");
+            auto *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(tmp.path() + "/paste-me.txt")});
+            QGuiApplication::clipboard()->setMimeData(mime);
+            QKeyEvent pasteKey(QEvent::KeyPress, Qt::Key_V,
+                               Qt::ControlModifier);
+            QApplication::sendEvent(&v, &pasteKey);
+            pumpUntil([] { return false; }, 500);
+            check(!QFile::exists(trashFiles + "/paste-me.txt") &&
+                  QFile::exists(tmp.path() + "/paste-me.txt"),
+                  "paste into Trash refused");
+            // Cut from Trash + paste elsewhere: info must not orphan
+            write(trashFiles + "/cutme.txt", "c");
+            mkTrash("cutme.txt", tmp.path() + "/orig/cutme.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/cutme.txt"); },
+                      5000);
+            QKeyEvent cutKey(QEvent::KeyPress, Qt::Key_X, Qt::ControlModifier);
+            QApplication::sendEvent(&v, &cutKey);
+            QString cutDest = tmp.path() + "/cutdest";
+            QDir().mkpath(cutDest);
+            v.navigate(cutDest);
+            pumpUntil([&] { return v.dir() == cutDest; }, 5000);
+            QApplication::sendEvent(&v, &pasteKey);
+            pumpUntil([&] { return QFile::exists(cutDest + "/cutme.txt"); },
+                      5000);
+            check(QFile::exists(cutDest + "/cutme.txt") &&
+                  !QFile::exists(trashInfo + "/cutme.txt.trashinfo"),
+                  "cut out of Trash removes info");
+            undoLastTransfer();
+            check(QFile::exists(trashFiles + "/cutme.txt") &&
+                  FileView::trashOrig(trashFiles + "/cutme.txt") ==
+                      cutDest + "/cutme.txt",
+                  "undo cut back into Trash recreates info");
+            v.navigate(trashFiles);
+            pumpUntil([&] { return v.dir() == trashFiles; }, 5000);
+            // Browsing Trash writes no sidecar packs
+            QImage im(320, 240, QImage::Format_RGB32); im.fill(Qt::red);
+            im.save(trashFiles + "/pic.png");
+            mkTrash("pic.png", tmp.path() + "/orig/pic.png");
+            QDir().mkpath(trashFiles + "/imgdir");
+            im.save(trashFiles + "/imgdir/one.png");
+            mkTrash("imgdir", tmp.path() + "/orig/imgdir");
+            v.refresh();
+            pumpUntil([&] { return v.loadedThumbCount() > 0; }, 10000);
+            pumpUntil([] { return false; }, 1500); // deferred montage + appends
+            check(!QFile::exists(trashFiles + "/.photon.pack") &&
+                  !QFile::exists(trashFiles + "/.previews.pack") &&
+                  !QFile::exists(trashFiles + "/imgdir/.photon.pack") &&
+                  !QFile::exists(trashFiles + "/imgdir/.previews.pack"),
+                  "browsing Trash writes no .photon.pack");
+            // Empty Trash: symlink target safe, orphan info + pack + socket swept
+            if (::symlink(outside.toUtf8().constData(),
+                      (trashFiles + "/link2").toUtf8().constData()) != 0) {}
+            mkTrash("link2", tmp.path() + "/orig/link2");
+            write(trashInfo + "/ghost.txt.trashinfo",
+                  "[Trash Info]\nPath=/nowhere/ghost.txt\n");
+            write(trashFiles + "/.photon.pack", "junk");
+            int sfd2 = ::socket(AF_UNIX, SOCK_STREAM, 0);
+            if (sfd2 >= 0) {
+                sockaddr_un addr{};
+                addr.sun_family = AF_UNIX;
+                QByteArray sp = QFile::encodeName(trashFiles + "/sock");
+                if (sp.size() < int(sizeof(addr.sun_path))) {
+                    memcpy(addr.sun_path, sp.constData(), size_t(sp.size() + 1));
+                    ::bind(sfd2, reinterpret_cast<sockaddr *>(&addr),
+                           sizeof(addr));
+                }
+            }
+            answerBox(QMessageBox::No);
+            v.emptyTrashNow();
+            check(QFile::exists(trashFiles + "/pic.png"),
+                  "empty-trash cancel keeps items");
+            answerBox(QMessageBox::Yes);
+            v.emptyTrashNow();
+            pumpUntil([] { return false; }, 300);
+            QStringList leftFiles = QDir(trashFiles).entryList(
+                QDir::AllEntries | QDir::Hidden | QDir::System |
+                QDir::NoDotAndDotDot);
+            QStringList leftInfo = QDir(trashInfo).entryList(
+                QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+            printf("[trash] after empty files=%s info=%s\n",
+                   qPrintable(leftFiles.join(",")),
+                   qPrintable(leftInfo.join(",")));
+            check(leftFiles.isEmpty() && leftInfo.isEmpty() &&
+                  QFile::exists(outside + "/precious.txt"),
+                  "empty Trash sweeps files+info+pack+socket, target intact");
+            if (sfd2 >= 0) ::close(sfd2);
+            v.goUp();
+            pumpUntil([&] { return v.dir() == QDir::homePath(); }, 5000);
+            check(v.dir() == QDir::homePath(), "go-up from Trash to Home");
+            qunsetenv("XDG_DATA_HOME");
+
+            // Listing cache: external change in a closed folder must
+            // show on re-enter (300s cache + dir mtime validation)
+            QString bdir = tmp.path() + "/bdir", other = tmp.path() + "/other";
+            QDir().mkpath(bdir); QDir().mkpath(other);
+            write(bdir + "/one.zzq", "1");
+            v.navigate(bdir);
+            pumpUntil([&] { return v.dir() == bdir && v.entryCount() == 1; },
+                      5000);
+            v.navigate(other);
+            pumpUntil([&] { return v.dir() == other; }, 5000);
+            write(bdir + "/two.zzq", "2");
+            v.navigate(bdir);
+            bool freshListing = pumpUntil(
+                [&] { return v.dir() == bdir && v.entryCount() == 2; }, 1500);
+            printf("[listing] re-enter entries=%d\n", v.entryCount());
+            check(freshListing,
+                  "re-enter folder sees external add (listing cache validated)");
+            // Count cache: external add inside subfolder, re-enter
+            QString cdir = tmp.path() + "/cdir";
+            QDir().mkpath(cdir + "/sub");
+            write(cdir + "/sub/a.txt", "a");
+            v.navigate(cdir);
+            bool counted = pumpUntil(
+                [&] { return v.entryDirCount(cdir + "/sub") == 1; }, 10000);
+            v.navigate(other);
+            pumpUntil([&] { return v.dir() == other; }, 5000);
+            write(cdir + "/sub/b.txt", "b");
+            write(cdir + "/sub/c.txt", "c");
+            v.navigate(cdir);
+            bool recounted = pumpUntil(
+                [&] { return v.entryDirCount(cdir + "/sub") == 3; }, 10000);
+            check(counted && recounted,
+                  "folder count refreshes after external adds (count cache validated)");
+            // Deferred folder work still lands; rapid away/back safe
+            QString mdir = tmp.path() + "/mdir";
+            QDir().mkpath(mdir + "/pics");
+            QImage pim(160, 120, QImage::Format_RGB32); pim.fill(Qt::blue);
+            pim.save(mdir + "/pics/p1.png"); pim.save(mdir + "/pics/p2.png");
+            v.navigate(mdir);
+            pumpUntil([&] { return v.dir() == mdir; }, 5000);
+            v.navigate(other);
+            v.navigate(mdir);
+            bool montage = pumpUntil(
+                [&] { return v.dir() == mdir && v.loadedThumbCount() > 0; },
+                10000);
+            check(montage, "deferred montage lands after rapid away/back");
+
+            // Hover transform must not crush to cell size (prescale ship)
+            QString hdir = tmp.path() + "/hdir";
+            QDir().mkpath(hdir);
+            QImage chk(1600, 1200, QImage::Format_RGB32);
+            for (int y = 0; y < 1200; ++y)
+                for (int x = 0; x < 1600; ++x)
+                    chk.setPixel(x, y, ((x / 4 + y / 4) % 2) ? 0xffffff
+                                                              : 0x000000);
+            chk.save(hdir + "/chk.png");
+            bool savedFill2 = g_previewFill; g_previewFill = false;
+            v.navigate(hdir);
+            pumpUntil([&] { return v.dir() == hdir && v.entryCount() == 1; },
+                      5000);
+            bool sharp = false;
+            if (v.hoverPath(hdir + "/chk.png") && v.previewPtr()->isVisible()) {
+                pumpUntil([&] {
+                    QImage s = v.previewPtr()->grab().toImage();
+                    return s.width() > 300;
+                }, 10000);
+                v.previewKey(Qt::Key_Q); // flip: applyImageTransform
+                pumpUntil([] { return false; }, 400);
+                QImage s = v.previewPtr()->grab().toImage();
+                int mn = 255, mx = 0;
+                for (int x = s.width() / 4; x < 3 * s.width() / 4; ++x) {
+                    int g = qGray(s.pixel(x, s.height() / 2));
+                    mn = qMin(mn, g); mx = qMax(mx, g);
+                }
+                printf("[hover-flip] size=%dx%d grey %d..%d\n",
+                       s.width(), s.height(), mn, mx);
+                sharp = s.width() > 300 && mn < 40 && mx > 215;
+                v.previewPtr()->closePreview();
+            }
+            g_previewFill = savedFill2;
+            check(sharp, "hover Q flip keeps full-res image (no cell prescale)");
+
+            // New Tab opens Documents, falls back Home when missing
+            {
+                MainWindow win(tmp.path());
+                win.show();
+                pumpUntil([] { return false; }, 300);
+                auto tabDirs = [&] {
+                    QStringList ds;
+                    for (FileView *fv : win.findChildren<FileView *>())
+                        ds << fv->dir();
+                    return ds;
+                };
+                QKeyEvent ct(QEvent::KeyPress, Qt::Key_T, Qt::ControlModifier);
+                QApplication::sendEvent(&win, &ct);
+                pumpUntil([] { return false; }, 500);
+                QString docs = QStandardPaths::writableLocation(
+                    QStandardPaths::DocumentsLocation);
+                QString expect = QFileInfo(docs).isDir() ? docs
+                                 : QFileInfo(QDir::homePath() + "/Documents").isDir()
+                                       ? QDir::homePath() + "/Documents"
+                                       : QDir::homePath();
+                printf("[newtab] expect=%s tabs=%s\n", qPrintable(expect),
+                       qPrintable(tabDirs().join(" | ")));
+                check(tabDirs().contains(expect),
+                      "Ctrl+T opens Documents (Home fallback)");
+            }
         }
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
