@@ -142,10 +142,28 @@ static QString photonTrashFilesDir() {
                                        : QDir::homePath() + "/.local/share";
     return QDir::cleanPath(base + "/Trash/files");
 }
+static QString canonicalPrefixPath(const QString &path) {
+    // Canonicalise the longest existing prefix (symlinked Trash, or a
+    // restore target under a symlink into Trash, must still match).
+    QString clean = QDir::cleanPath(path);
+    QString cur = clean, rest;
+    while (!cur.isEmpty() && cur != "/") {
+        QString canon = QFileInfo(cur).canonicalFilePath();
+        if (!canon.isEmpty())
+            return rest.isEmpty() ? canon : QDir::cleanPath(canon + rest);
+        int slash = cur.lastIndexOf('/');
+        rest = cur.mid(slash) + rest;
+        cur = cur.left(slash);
+    }
+    return clean;
+}
 static bool isInTrashPath(const QString &path) {
     QString clean = QDir::cleanPath(path);
     QString trash = photonTrashFilesDir();
-    return clean == trash || clean.startsWith(trash + "/");
+    if (clean == trash || clean.startsWith(trash + "/")) return true;
+    QString canon = canonicalPrefixPath(clean);
+    QString canonTrash = canonicalPrefixPath(trash);
+    return canon == canonTrash || canon.startsWith(canonTrash + "/");
 }
 static bool g_sidecarEnabled = true;
 static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
@@ -3522,15 +3540,17 @@ static QHash<QString, ListingCacheEntry> g_listingCache;
 static QMutex g_listingMutex;
 static QString listingCacheKey(const QString &path, bool hiddenFiles,
                                bool hiddenFolders) {
-    return path + (hiddenFiles ? "|hf" : "") + (hiddenFolders ? "|hd" : "");
+    // NUL separator: a sibling folder literally named "x|hf" must not
+    // collide with folder "x" shown with hidden files.
+    return path + QChar(0) + (hiddenFiles ? "f" : "") +
+           (hiddenFolders ? "d" : "");
 }
+// Recursive folder counts, shared across views (GUI thread only).
+static QHash<QString, std::tuple<qint64, qint64, qint64>> g_countCache;
 static void invalidateListingCache(const QString &path) {
     QMutexLocker lock(&g_listingMutex);
-    // Sweep every variant, present and future: plain key plus any
-    // "|..." suffix. A sibling folder literally named "x|hf" loses
-    // its cache entry too -- harmless, it just relists.
     for (auto it = g_listingCache.begin(); it != g_listingCache.end();)
-        it = (it.key() == path || it.key().startsWith(path + "|"))
+        it = (it.key() == path || it.key().startsWith(path + QChar(0)))
                  ? g_listingCache.erase(it)
                  : std::next(it);
 }
@@ -5025,6 +5045,8 @@ class FileView : public QWidget {
         int hiddenDotFiles = 0;
         int hiddenDotFolders = 0;
         QString error;
+        bool fromCache = false;
+        qint64 cacheAgeMs = 0;
     };
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
@@ -5220,6 +5242,7 @@ public:
 
     QString dir() const { return m_dir; }
     void autoFaceSort() {
+        if (isInTrash(m_dir)) return; // moving out orphans .trashinfo
         const QString root = faceDestRoot();
         if (root.isEmpty() || !QFileInfo(root).isDir()) {
             emit status("👤 No face destination root — right-click folder to mark");
@@ -5351,7 +5374,9 @@ public:
     static QString folderKey(const QString &path) { return folderSettingsKey(path); }
     static QString trashFilesDir() { return photonTrashFilesDir(); }
     static bool isTrashDir(const QString &path) {
-        return QDir::cleanPath(path) == trashFilesDir();
+        return QDir::cleanPath(path) == trashFilesDir() ||
+               canonicalPrefixPath(path) ==
+                   canonicalPrefixPath(trashFilesDir());
     }
     static bool isInTrash(const QString &path) { return isInTrashPath(path); }
     static QString dirDisplayName(const QString &path) {
@@ -5412,11 +5437,12 @@ public:
         if (m_searchMode) {
             if (!m_searchQuery.isEmpty()) search(m_searchQuery);
         } else {
-            loadDir(m_dir, false);
+            loadDir(m_dir, false, 2); // explicit: validate + recount
         }
     }
 
-    void loadDir(const QString &path, bool resetScroll) {
+    // freshMode: 0 cache ok, 1 bypass cache, 2 bypass + recount folders
+    void loadDir(const QString &path, bool resetScroll, int freshMode = 0) {
         m_pinboardName.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
@@ -5436,6 +5462,8 @@ public:
         if (!sameDir) m_reloadTimer.stop();
         bool showHiddenFiles = m_showHiddenFiles;
         bool showHiddenFolders = m_showHiddenFolders;
+        if (isTrashDir(path)) // trashed dotfiles must stay restorable
+            showHiddenFiles = showHiddenFolders = true;
         // Snapshot view state so filtering + sorting can run in the
         // listing worker; changing either triggers a fresh loadDir.
         int catMask = 0;
@@ -5448,7 +5476,7 @@ public:
             qWarning() << "[load] start" << g_bootClock.elapsed() << "ms" << path << "token" << token;
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
-                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token] {
+                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token, freshMode] {
             ListedFolder lr = watcher->result();
             watcher->deleteLater();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -5464,12 +5492,42 @@ public:
             m_hiddenDotFiles = lr.hiddenDotFiles;
             m_hiddenDotFolders = lr.hiddenDotFolders;
             const QString loadError = lr.error;
+            const bool fromCache = lr.fromCache;
+            const qint64 cacheAgeMs = lr.cacheAgeMs;
+            // Stale-while-revalidate: cached paint is instant, but an
+            // in-place edit / subfolder change while the folder was
+            // closed moves no dir mtime, so validate in background.
+            if (fromCache && cacheAgeMs > 2000 && freshMode == 0)
+                QTimer::singleShot(0, this, [this, path, token] {
+                    if (m_dir == path && m_loadToken == token)
+                        loadDir(path, false, 2);
+                });
+            QStringList keepSelected;
+            QString keepCurrent;
+            if (sameDir && !resetScroll && !wasSearch) {
+                keepSelected = selectedPaths();
+                if (m_selected >= 0 && m_selected < m_entries.size())
+                    keepCurrent = m_entries[m_selected].path;
+            }
                 if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_baseEntries.size()) {
                     bool same = true;
                     for (int i = 0; i < fresh.size(); ++i)
                         if (fresh[i].name != m_baseEntries[i].name || fresh[i].mtime != m_baseEntries[i].mtime ||
                             fresh[i].size != m_baseEntries[i].size) { same = false; break; }
                     if (same) { // watcher fired on our own pack append: no-op
+                        if (freshMode == 2) {
+                            // Entries unchanged but a deep change can
+                            // still stale recursive counts: recount.
+                            for (auto *list : {&m_entries, &m_baseEntries})
+                                for (auto &e : *list)
+                                    if (e.isDir) {
+                                        e.dirCount = -1;
+                                        e.countRequested = false;
+                                        g_countCache.remove(e.path);
+                                    }
+                            m_loadClock.restart();
+                            requestVisibleThumbs();
+                        }
                         return; // keep loaded pack; loadedPack is empty (files-first)
                     }
                 }
@@ -5616,6 +5674,26 @@ public:
                 m_anchor = m_selected;
                 m_selection.clear();
                 if (m_selected >= 0) m_selection.insert(m_selected);
+                if (!keepSelected.isEmpty()) {
+                    m_selection.clear();
+                    for (int i = 0; i < m_entries.size(); ++i) {
+                        if (keepSelected.contains(m_entries[i].path))
+                            m_selection.insert(i);
+                        if (m_entries[i].path == keepCurrent) {
+                            m_selected = i; m_anchor = i;
+                        }
+                    }
+                    if (m_selection.isEmpty() && m_selected >= 0)
+                        m_selection.insert(m_selected);
+                }
+                if (freshMode == 2 && sameDir)
+                    for (auto *list : {&m_entries, &m_baseEntries})
+                        for (auto &e : *list)
+                            if (e.isDir && e.dirCount >= 0) {
+                                e.dirCount = -1;
+                                e.countRequested = false;
+                                g_countCache.remove(e.path);
+                            }
                 if (resetScroll && !sameDir)
                     m_offset = QSettings("photon", "photon")
                         .value("folderScroll/" + folderKey(path), 0).toInt();
@@ -5650,11 +5728,11 @@ public:
             return p;
         }();
         watcher->setFuture(QtConcurrent::run(listPool,
-            [path, showHiddenFiles, showHiddenFolders, catMask, sortMode, dirsFirst] {
+            [path, showHiddenFiles, showHiddenFolders, catMask, sortMode, dirsFirst, freshMode] {
             ListedFolder res;
             QVector<Entry> fresh;
             bool fromCache = false;
-            {
+            if (freshMode == 0) {
                 QMutexLocker lock(&g_listingMutex);
                 auto it = g_listingCache.find(listingCacheKey(path, showHiddenFiles, showHiddenFolders));
                 // 300s cache, but only while the dir itself is
@@ -5667,6 +5745,9 @@ public:
                         it->dirMtimeMs) {
                     fresh = it->entries;
                     fromCache = true;
+                    res.fromCache = true;
+                    res.cacheAgeMs =
+                        QDateTime::currentMSecsSinceEpoch() - it->ms;
                 }
             }
             if (!fromCache) {
@@ -7461,7 +7542,7 @@ protected:
         // path -> (ms, count, dirMtimeMs): dir mtime moves on
         // direct add/remove, so external changes recount on
         // re-enter instead of showing a 2-min-stale count.
-        static QHash<QString, std::tuple<qint64, qint64, qint64>> countCache;
+        auto &countCache = g_countCache;
         for (int i : order) {
             Entry &e = m_entries[i];
             if (e.isDir && e.dirCount < 0) {
@@ -8159,6 +8240,22 @@ protected:
         requestVisibleThumbs(); // deferred while hidden (session restore)
         queueEmbeddings();
     }
+    void changeEvent(QEvent *e) override {
+        QWidget::changeEvent(e);
+        if (e->type() == QEvent::ActivationChange) revalidate();
+    }
+public:
+    // Back from an external editor: in-place saves move no dir
+    // mtime and fire no directory watcher, so revalidate.
+    void revalidate() {
+        if (isVisible() &&
+            QGuiApplication::applicationState() == Qt::ApplicationActive &&
+            !m_searchMode && !m_dir.isEmpty() && m_pinboardName.isEmpty() &&
+            m_loadClock.isValid() && m_loadClock.elapsed() > 2000 &&
+            m_loadingDir.isEmpty())
+            loadDir(m_dir, false, 2);
+    }
+private:
 
     void openEntry(int i, bool newTab = false) {
         const Entry e = m_entries[i];
@@ -8441,7 +8538,8 @@ protected:
                 emit personTabRequested(hits, "👤 " + pname, ref);
                 emit status(QString("Person: %1 matches in folder").arg(hits.size()));
             });
-        if (e.kind == Kind::Image || e.kind == Kind::Video) {
+        if (!isInTrash(m_dir) &&
+            (e.kind == Kind::Image || e.kind == Kind::Video)) {
             menu.addAction("👤 Force Face Test", this, [this, e] {
                 QString dir = m_dir, path = e.path, name = e.name;
                 qint64 mtime = e.mtime, size = e.size; Kind kind = e.kind;
@@ -8592,7 +8690,9 @@ protected:
                 QString orig = QUrl::fromPercentEncoding(line.mid(5).trimmed());
                 if (orig.isEmpty()) return {}; // corrupt info: nowhere
                 if (QFileInfo(orig).isRelative())
-                    orig = QDir::homePath() + "/" + orig;
+                    // Spec: relative to the dir the Trash dir resides in.
+                    orig = QDir::cleanPath(photonTrashFilesDir() +
+                                           "/../../" + orig);
                 orig = QDir::cleanPath(orig);
                 // Corrupt/crafted info pointing back into Trash (or
                 // /) would strand the item info-less; refuse.
@@ -8615,6 +8715,7 @@ protected:
                 QFile::remove(QDir::cleanPath(
                     QFileInfo(path).absolutePath() + "/../info/" +
                     QFileInfo(path).fileName() + ".trashinfo"));
+                pinboardMoved(path, dst);
                 ++done;
             }
         }
@@ -9093,6 +9194,7 @@ public:
         emit embedProgress(-2, -2);
     }
     void indexTree() {
+        if (isInTrash(m_dir)) return; // never write packs in Trash
         QString root = m_dir;
         emit status("Indexing tree under " + root + " …");
         auto *watcher = new QFutureWatcher<QString>(this);
@@ -9371,6 +9473,7 @@ public:
             [entries, cancel] { return findDuplicateGroups(entries, cancel.get()); }));
     }
     void compactPack() {
+        if (isInTrash(m_dir)) return;
         // Rewrite .photon.pack keeping only the latest record per key.
         if (m_compacting) {
             emit status("Pack compaction already running");
@@ -9468,6 +9571,25 @@ public:
             if (e.path == path) return e.dirCount;
         return -2;
     }
+    qint64 entrySize(const QString &path) const {
+        for (const Entry &e : m_entries)
+            if (e.path == path) return e.size;
+        return -2;
+    }
+    qint64 entryMtime(const QString &path) const {
+        for (const Entry &e : m_entries)
+            if (e.path == path) return e.mtime;
+        return -2;
+    }
+    int selectPathsForTest(const QStringList &paths) {
+        m_selection.clear();
+        for (int i = 0; i < m_entries.size(); ++i)
+            if (paths.contains(m_entries[i].path)) {
+                m_selection.insert(i); m_selected = i; m_anchor = i;
+            }
+        return m_selection.size();
+    }
+    QStringList selectedPathsForTest() const { return selectedPaths(); }
     void restoreSel() { restoreSelected(); }
     void deleteSel() { deleteSelected(); }
     void emptyTrashNow() { emptyTrash(); }
@@ -10564,6 +10686,12 @@ private:
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
+protected:
+    void changeEvent(QEvent *e) override {
+        QMainWindow::changeEvent(e);
+        if (e->type() == QEvent::ActivationChange)
+            forEachView([](FileView *fv) { fv->revalidate(); });
+    }
 public:
     void hoverFile(const QString &path) { view()->hoverPath(path); }
     void focusFile(const QString &path) {
@@ -13667,22 +13795,26 @@ int main(int argc, char **argv) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             {
                 QMutexLocker lock(&g_listingMutex);
-                for (const QString &suffix :
-                     {QString(), QString("|hf"), QString("|hd"),
-                      QString("|hf|hd")})
-                    g_listingCache[dir + suffix] = {now, 0, {}};
-                g_listingCache[other + "|hf"] = {now, 0, {}};
+                for (auto [hf, hd] : {std::pair{false, false},
+                                      std::pair{true, false},
+                                      std::pair{false, true},
+                                      std::pair{true, true}})
+                    g_listingCache[listingCacheKey(dir, hf, hd)] = {now, 0, {}};
+                g_listingCache[listingCacheKey(other, true, false)] =
+                    {now, 0, {}};
             }
             invalidateListingCache(dir);
             bool cleared, keptOther;
             {
                 QMutexLocker lock(&g_listingMutex);
-                cleared = !g_listingCache.contains(dir) &&
-                          !g_listingCache.contains(dir + "|hf") &&
-                          !g_listingCache.contains(dir + "|hd") &&
-                          !g_listingCache.contains(dir + "|hf|hd");
-                keptOther = g_listingCache.contains(other + "|hf");
-                g_listingCache.remove(other + "|hf");
+                cleared =
+                    !g_listingCache.contains(listingCacheKey(dir, false, false)) &&
+                    !g_listingCache.contains(listingCacheKey(dir, true, false)) &&
+                    !g_listingCache.contains(listingCacheKey(dir, false, true)) &&
+                    !g_listingCache.contains(listingCacheKey(dir, true, true));
+                keptOther = g_listingCache.contains(
+                    listingCacheKey(other, true, false));
+                g_listingCache.remove(listingCacheKey(other, true, false));
             }
             check(cleared && keptOther,
                   "listing cache invalidation clears all variants");
@@ -14414,6 +14546,353 @@ int main(int argc, char **argv) {
                       "Ctrl+T opens Documents (Home fallback)");
             }
         }
+
+        // ---- Dec 28 audit probes (Dec 27 ships, second round) ----
+        {
+            auto pumpUntil = [](auto pred, int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    if (pred()) return true;
+                    QThread::msleep(5);
+                }
+                return pred();
+            };
+            auto answerBox = [](QMessageBox::StandardButton btn) {
+                QTimer::singleShot(80, [btn] {
+                    for (QWidget *w : QApplication::topLevelWidgets())
+                        if (auto *mb = qobject_cast<QMessageBox *>(w))
+                            if (auto *b = mb->button(btn)) b->click();
+                });
+            };
+            const QString xdg = tmp.path() + "/xdg2";
+            qputenv("XDG_DATA_HOME", xdg.toUtf8());
+            const QString trashFiles = FileView::trashFilesDir();
+            const QString trashInfo = QDir::cleanPath(trashFiles + "/../info");
+            QDir().mkpath(trashFiles); QDir().mkpath(trashInfo);
+            auto mkTrash = [&](const QString &name, const QString &orig) {
+                write(trashInfo + "/" + name + ".trashinfo",
+                      "[Trash Info]\nPath=" +
+                      QUrl::toPercentEncoding(orig, "/") +
+                      "\nDeletionDate=2026-12-28T00:00:00\n");
+            };
+            QWidget host; host.resize(1200, 600); host.show();
+            FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
+
+            // Trashed dotfiles must be visible/restorable with hidden off
+            write(trashFiles + "/.bashrc", "new");
+            mkTrash(".bashrc", tmp.path() + "/orig2/.bashrc");
+            QDir().mkpath(trashFiles + "/.hiddendir");
+            write(trashFiles + "/.hiddendir/inner.txt", "i");
+            mkTrash(".hiddendir", tmp.path() + "/orig2/.hiddendir");
+            v.navigate(trashFiles);
+            bool dotVisible = pumpUntil([&] {
+                return v.dir() == trashFiles &&
+                       v.selectPath(trashFiles + "/.bashrc");
+            }, 5000);
+            printf("[audit] trashed .bashrc visible=%d entries=%d\n",
+                   int(dotVisible), v.entryCount());
+            check(dotVisible, "trashed dotfile visible in Trash (hidden off)");
+            if (dotVisible) {
+                v.restoreSel();
+                check(QFile::exists(tmp.path() + "/orig2/.bashrc"),
+                      "trashed dotfile restores");
+            }
+            check(pumpUntil([&] {
+                      return v.selectPath(trashFiles + "/.hiddendir");
+                  }, 5000),
+                  "trashed dotfolder visible in Trash (hidden off)");
+
+            // Multi-select restore, both claiming the same original
+            write(trashFiles + "/dup1.txt", "one");
+            write(trashFiles + "/dup2.txt", "two");
+            mkTrash("dup1.txt", tmp.path() + "/orig2/dup.txt");
+            mkTrash("dup2.txt", tmp.path() + "/orig2/dup.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/dup2.txt"); },
+                      5000);
+            v.selectPathsForTest({trashFiles + "/dup1.txt",
+                                  trashFiles + "/dup2.txt"});
+            v.restoreSel();
+            check(QFile::exists(tmp.path() + "/orig2/dup.txt") &&
+                  QFile::exists(tmp.path() + "/orig2/dup (2).txt") &&
+                  !QFile::exists(trashInfo + "/dup1.txt.trashinfo") &&
+                  !QFile::exists(trashInfo + "/dup2.txt.trashinfo"),
+                  "multi restore same original keeps both, infos gone");
+
+            // Filter inside Trash, restore the filtered item
+            write(trashFiles + "/filterme.txt", "f");
+            mkTrash("filterme.txt", tmp.path() + "/orig2/filterme.txt");
+            write(trashFiles + "/other.txt", "o");
+            mkTrash("other.txt", tmp.path() + "/orig2/other.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(trashFiles + "/filterme.txt"); },
+                      5000);
+            v.setFilter("filterme");
+            pumpUntil([&] { return v.entryCount() == 1; }, 5000);
+            bool filt = v.entryCount() == 1 &&
+                        v.selectPath(trashFiles + "/filterme.txt");
+            if (filt) v.restoreSel();
+            v.setFilter("");
+            check(filt && QFile::exists(tmp.path() + "/orig2/filterme.txt"),
+                  "filter in Trash + restore filtered item");
+
+            // Relative Path= resolves from the trash dir's parent
+            write(trashFiles + "/rel.txt", "r");
+            write(trashInfo + "/rel.txt.trashinfo",
+                  "[Trash Info]\nPath=orig2/rel.txt\n"
+                  "DeletionDate=2026-12-28T00:00:00\n");
+            printf("[audit] relative Path -> %s\n",
+                   qPrintable(FileView::trashOrig(trashFiles + "/rel.txt")));
+            check(FileView::trashOrig(trashFiles + "/rel.txt") ==
+                      xdg + "/orig2/rel.txt",
+                  "relative trashinfo Path from trash parent dir");
+
+            // External trash change while viewing Trash (watcher)
+            v.refresh();
+            pumpUntil([&] { return v.dir() == trashFiles; }, 5000);
+            write(trashFiles + "/external.txt", "e");
+            mkTrash("external.txt", tmp.path() + "/orig2/external.txt");
+            check(pumpUntil([&] {
+                      return v.selectPath(trashFiles + "/external.txt");
+                  }, 5000),
+                  "external add to Trash appears while viewing");
+
+            // Trash entered via symlink is still Trash
+            QString link = tmp.path() + "/trashlink";
+            if (::symlink(trashFiles.toUtf8().constData(),
+                          link.toUtf8().constData()) != 0) {}
+            v.navigate(link);
+            pumpUntil([&] { return v.dir() == link; }, 5000);
+            printf("[audit] via symlink dir=%s isInTrash=%d\n",
+                   qPrintable(v.dir()), int(FileView::isInTrash(v.dir())));
+            check(FileView::isInTrash(v.dir()),
+                  "Trash via symlink recognised as Trash");
+            write(trashFiles + "/viadel.txt", "d");
+            mkTrash("viadel.txt", tmp.path() + "/orig2/viadel.txt");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(link + "/viadel.txt"); },
+                      5000);
+            QKeyEvent delKey(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+            answerBox(QMessageBox::No);
+            QApplication::sendEvent(&v, &delKey);
+            pumpUntil([] { return false; }, 400);
+            check(QFile::exists(trashFiles + "/viadel.txt"),
+                  "Del in symlinked Trash asks confirm, cancel keeps");
+            write(tmp.path() + "/paste2.txt", "p");
+            auto *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(tmp.path() + "/paste2.txt")});
+            QGuiApplication::clipboard()->setMimeData(mime);
+            QKeyEvent pasteKey(QEvent::KeyPress, Qt::Key_V,
+                               Qt::ControlModifier);
+            QApplication::sendEvent(&v, &pasteKey);
+            pumpUntil([] { return false; }, 500);
+            check(!QFile::exists(trashFiles + "/paste2.txt"),
+                  "paste into symlinked Trash refused");
+
+            write(trashFiles + "/evil.txt", "e");
+            write(trashInfo + "/evil.txt.trashinfo",
+                  "[Trash Info]\nPath=" + (link + "/evil.txt").toUtf8() +
+                  "\nDeletionDate=2026-12-28T00:00:00\n");
+            check(FileView::trashOrig(trashFiles + "/evil.txt").isEmpty(),
+                  "restore target via symlink into Trash refused");
+
+            // Split: Trash in both panes, restore in one, other follows
+            FileView v2(&host); v2.setGeometry(0, 0, 600, 600); v2.show();
+            v.navigate(trashFiles); v2.navigate(trashFiles);
+            pumpUntil([&] {
+                return v.selectPath(trashFiles + "/other.txt") &&
+                       v2.selectPath(trashFiles + "/other.txt");
+            }, 5000);
+            v.restoreSel();
+            check(pumpUntil([&] {
+                      return !v2.selectPath(trashFiles + "/other.txt");
+                  }, 5000),
+                  "second Trash pane follows restore in first");
+
+            // Empty Trash with read-only tree
+            QDir().mkpath(trashFiles + "/rodir");
+            write(trashFiles + "/rodir/ro.txt", "ro");
+            mkTrash("rodir", tmp.path() + "/orig2/rodir");
+            ::chmod((trashFiles + "/rodir/ro.txt").toUtf8().constData(), 0444);
+            ::chmod((trashFiles + "/rodir").toUtf8().constData(), 0555);
+            answerBox(QMessageBox::Yes);
+            v.emptyTrashNow();
+            pumpUntil([] { return false; }, 500);
+            QStringList left = QDir(trashFiles).entryList(
+                QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+            printf("[audit] after empty left=%s\n",
+                   qPrintable(left.join(",")));
+            check(left.isEmpty(), "empty Trash removes read-only tree");
+            qunsetenv("XDG_DATA_HOME");
+
+            // In-place edit while staying in folder (watcher path)
+            QString sdir = tmp.path() + "/sdir", odir = tmp.path() + "/odir";
+            QDir().mkpath(sdir); QDir().mkpath(odir);
+            write(sdir + "/edit.zzq", "1");
+            v.navigate(sdir);
+            pumpUntil([&] { return v.entrySize(sdir + "/edit.zzq") == 1; },
+                      5000);
+            write(sdir + "/edit.zzq", QByteArray(100, 'x'));
+            pumpUntil([] { return false; }, 2500);
+            printf("[audit] in-place edit pre-activation size=%lld active=%d\n",
+                   (long long)v.entrySize(sdir + "/edit.zzq"),
+                   int(host.isActiveWindow()));
+            QEvent act(QEvent::ActivationChange);
+            QApplication::sendEvent(&v, &act);
+            bool stayed = pumpUntil(
+                [&] { return v.entrySize(sdir + "/edit.zzq") == 100; }, 5000);
+            printf("[audit] in-place edit while open size=%lld\n",
+                   (long long)v.entrySize(sdir + "/edit.zzq"));
+            check(stayed, "in-place edit + window reactivation refreshes size");
+
+            // In-place edit while folder closed, then re-enter
+            v.navigate(odir);
+            pumpUntil([&] { return v.dir() == odir; }, 5000);
+            write(sdir + "/edit.zzq", QByteArray(200, 'y'));
+            pumpUntil([] { return false; }, 2500);
+            v.navigate(sdir);
+            bool reentered = pumpUntil(
+                [&] { return v.entrySize(sdir + "/edit.zzq") == 200; }, 5000);
+            printf("[audit] in-place edit + re-enter size=%lld\n",
+                   (long long)v.entrySize(sdir + "/edit.zzq"));
+            check(reentered,
+                  "re-enter sees in-place edit made while away");
+
+            // Selection survives a same-folder reload (watcher/SWR)
+            write(sdir + "/aaa.zzq", "a");
+            v.refresh();
+            pumpUntil([&] { return v.selectPath(sdir + "/edit.zzq"); }, 5000);
+            write(sdir + "/zzz.zzq", "z");
+            pumpUntil([&] { return v.selectPath(sdir + "/zzz.zzq"); }, 5000);
+            // watcher reload landed; selection was edit.zzq before it,
+            // selectPath above moved it -- re-probe cleanly:
+            v.selectPath(sdir + "/edit.zzq");
+            write(sdir + "/yyy.zzq", "y");
+            pumpUntil([&] { return v.entryCount() >= 4; }, 5000);
+            pumpUntil([] { return false; }, 600);
+            check(v.selectedPathsForTest() == QStringList{sdir + "/edit.zzq"},
+                  "selection survives watcher reload");
+
+            // Deep count change (recorded, cosmetic label tradeoff)
+            QString cdir = tmp.path() + "/cdir2";
+            QDir().mkpath(cdir + "/sub/inner");
+            write(cdir + "/sub/inner/a.txt", "a");
+            v.navigate(cdir);
+            pumpUntil([&] { return v.entryDirCount(cdir + "/sub") == 1; },
+                      10000);
+            v.navigate(odir);
+            pumpUntil([&] { return v.dir() == odir; }, 5000);
+            write(cdir + "/sub/inner/b.txt", "b");
+            write(cdir + "/sub/inner/c.txt", "c");
+            pumpUntil([] { return false; }, 2500);
+            v.navigate(cdir);
+            pumpUntil([] { return false; }, 3000);
+            bool deepCount = pumpUntil(
+                [&] { return v.entryDirCount(cdir + "/sub") == 3; }, 10000);
+            printf("[audit] deep count after re-enter=%lld (true 3)\n",
+                   (long long)v.entryDirCount(cdir + "/sub"));
+            check(deepCount, "deep count refreshes on re-enter validate");
+
+            // Subfolder internal change: entry mtime/montage on re-enter
+            QString mdir = tmp.path() + "/mdir2";
+            QDir().mkpath(mdir + "/pics");
+            write(mdir + "/.photon.pack", "");
+            QImage pim(160, 120, QImage::Format_RGB32); pim.fill(Qt::red);
+            pim.save(mdir + "/pics/p1.png");
+            v.navigate(mdir);
+            pumpUntil([&] { return v.loadedThumbCount() > 0; }, 10000);
+            qint64 picsMtime = v.entryMtime(mdir + "/pics");
+            v.navigate(odir);
+            pumpUntil([&] { return v.dir() == odir; }, 5000);
+            pumpUntil([] { return false; }, 1100); // cross 1s mtime grain
+            pim.fill(Qt::blue);
+            pim.save(mdir + "/pics/p2.png");
+            qint64 trueMtime =
+                QFileInfo(mdir + "/pics").lastModified().toSecsSinceEpoch();
+            pumpUntil([] { return false; }, 2500);
+            v.navigate(mdir);
+            bool montageFresh = pumpUntil(
+                [&] { return v.entryMtime(mdir + "/pics") == trueMtime; },
+                5000);
+            printf("[audit] pics mtime entry=%lld true=%lld was=%lld\n",
+                   (long long)v.entryMtime(mdir + "/pics"),
+                   (long long)trueMtime, (long long)picsMtime);
+            check(montageFresh,
+                  "re-enter sees subfolder change (montage can refresh)");
+
+            // Listing cache key collision: "x" vs sibling "x|hf"
+            QString xdir = tmp.path() + "/x", xhf = tmp.path() + "/x|hf";
+            QDir().mkpath(xdir); QDir().mkpath(xhf);
+            write(xdir + "/a.zzq", "a");
+            write(xhf + "/b.zzq", "b"); write(xhf + "/c.zzq", "c");
+            struct timespec ts[2] = {{1700000000, 0}, {1700000000, 0}};
+            ::utimensat(AT_FDCWD, xdir.toUtf8().constData(), ts, 0);
+            ::utimensat(AT_FDCWD, xhf.toUtf8().constData(), ts, 0);
+            v.navigate(xhf);
+            pumpUntil([&] { return v.dir() == xhf && v.entryCount() == 2; },
+                      5000);
+            v.navigate(xdir);
+            pumpUntil([&] { return v.dir() == xdir && v.entryCount() == 1; },
+                      5000);
+            v.setShowHiddenFiles(true);
+            bool noCollision = pumpUntil(
+                [&] { return v.selectPath(xdir + "/a.zzq"); }, 3000);
+            printf("[audit] x|hf collision entries=%d xmtime=%lld xhfmtime=%lld\n",
+                   v.entryCount(),
+                   (long long)QFileInfo(xdir).lastModified().toMSecsSinceEpoch(),
+                   (long long)QFileInfo(xhf).lastModified().toMSecsSinceEpoch());
+            check(noCollision && v.entryCount() == 1,
+                  "listing cache: x hidden-variant != sibling x|hf");
+            v.setShowHiddenFiles(false);
+
+            // Deferred folder work: hide before deferral, show after
+            QString hdir = tmp.path() + "/hdir2";
+            QDir().mkpath(hdir + "/pics");
+            pim.save(hdir + "/pics/p1.png");
+            v.navigate(hdir);
+            pumpUntil([&] { return v.dir() == hdir; }, 5000);
+            v.hide();
+            pumpUntil([] { return false; }, 1600);
+            v.show();
+            check(pumpUntil([&] { return v.loadedThumbCount() > 0; }, 10000),
+                  "deferred montage lands after hide/show past deferral");
+
+            // New Tab with zero tabs, then split + Ctrl+T
+            {
+                MainWindow win(tmp.path());
+                win.show();
+                pumpUntil([] { return false; }, 400);
+                QKeyEvent cw(QEvent::KeyPress, Qt::Key_W,
+                             Qt::ControlModifier);
+                for (int i = 0; i < 6; ++i) {
+                    QApplication::sendEvent(&win, &cw);
+                    pumpUntil([] { return false; }, 200);
+                }
+                int before = 0;
+                for (QTabWidget *tw : win.findChildren<QTabWidget *>())
+                    before += tw->count();
+                QKeyEvent ct(QEvent::KeyPress, Qt::Key_T,
+                             Qt::ControlModifier);
+                QApplication::sendEvent(&win, &ct);
+                pumpUntil([] { return false; }, 600);
+                QStringList ds;
+                for (FileView *fv : win.findChildren<FileView *>())
+                    ds << fv->dir();
+                QString docs = QStandardPaths::writableLocation(
+                    QStandardPaths::DocumentsLocation);
+                QString expect = QFileInfo(docs).isDir() ? docs
+                                 : QFileInfo(QDir::homePath() + "/Documents").isDir()
+                                       ? QDir::homePath() + "/Documents"
+                                       : QDir::homePath();
+                printf("[audit] zero-tab Ctrl+T before=%d tabs=%s expect=%s\n",
+                       before, qPrintable(ds.join(" | ")),
+                       qPrintable(expect));
+                check(ds.contains(expect),
+                      "Ctrl+T with zero tabs opens Documents");
+            }
+        }
+
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
     }
