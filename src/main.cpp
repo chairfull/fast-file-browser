@@ -55,9 +55,22 @@
 // One long-lived settings object: a temporary QSettings syncs the
 // whole config file to disk when destroyed, and navigate/filter
 // created one per call. Shared instance + periodic/close sync.
+// QSettings also auto-syncs on every setValue: it posts itself an
+// UpdateRequest event whose handler rewrites the whole config file
+// on the GUI thread. Navigate setValue(folderScroll) therefore put
+// a ~25ms (VM) / ~110ms (HDD) config rewrite in the event queue
+// ahead of the listing-finished event -- the fixed listing floor.
+// Swallow UpdateRequest; explicit sync() (timer/close) still writes.
+struct PhotonSettings : QSettings {
+    PhotonSettings() : QSettings("photon", "photon") {}
+    bool event(QEvent *e) override {
+        if (e->type() == QEvent::UpdateRequest) return true;
+        return QSettings::event(e);
+    }
+};
 static QSettings &appSettings() {
     static QSettings *s = [] {
-        auto *v = new QSettings("photon", "photon");
+        auto *v = new PhotonSettings;
         v->setAtomicSyncRequired(false);
         return v;
     }();
@@ -454,9 +467,24 @@ static std::atomic<int> g_indexPauseMs{250};
 static std::atomic<int> g_ocrMode{0};
 static std::atomic<bool> g_forceFaceRecheck{false};
 static std::atomic<int> g_thumbPending{0}; // icons first-class priority
+static std::atomic<int> g_thumbQueued{0}; // pending but not yet running
 static std::atomic<qint64> g_thumbJobs{0}, g_thumbPackDecodes{0},
     g_thumbGenerated{0}, g_thumbCacheHits{0}, g_thumbCoalesced{0};
 static QElapsedTimer g_bootClock; // started in main(), PHOTON_DEBUG timings
+struct PhotonApp : QApplication {
+    using QApplication::QApplication;
+    bool notify(QObject *o, QEvent *e) override {
+        static const bool debug = qEnvironmentVariableIsSet("PHOTON_DEBUG");
+        if (!debug) return QApplication::notify(o, e);
+        QElapsedTimer t; t.start();
+        bool r = QApplication::notify(o, e);
+        if (t.elapsed() >= 4)
+            qWarning() << "[gui]" << g_bootClock.elapsed() << t.elapsed()
+                       << "ms event" << int(e->type())
+                       << o->metaObject()->className() << o->objectName();
+        return r;
+    }
+};
 static void dbgBoot(const char *what, const QString &extra = QString()) {
     if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
         qWarning() << "[boot]" << g_bootClock.elapsed() << "ms" << what << extra;
@@ -1992,8 +2020,15 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     }
     return out;
 }
+static std::atomic<int> g_thumbSize{-1};
 static int thumbSizeSetting() {
-    return appSettings().value("thumbSize", 168).toInt();
+    // Read per thumb key/decode: cache, refreshed by settings dialog.
+    int v = g_thumbSize.load();
+    if (v < 0) {
+        v = appSettings().value("thumbSize", 168).toInt();
+        g_thumbSize.store(v);
+    }
+    return v;
 }
 static bool hasRealAlpha(const QImage &img) {
     if (img.isNull() || !img.hasAlphaChannel()) return false;
@@ -5136,6 +5171,8 @@ class FileView : public QWidget {
         QString error;
         bool fromCache = false;
         qint64 cacheAgeMs = 0;
+        qint64 submitMs = 0, workerStartMs = 0, workerDoneMs = 0;
+        qint64 readdirMs = 0, sortMs = 0;
     };
 public:
     explicit FileView(QWidget *p = nullptr) : QWidget(p) {
@@ -5421,6 +5458,8 @@ public:
         for (const auto &e : m_entries) if (!e.thumb.isNull()) ++n;
         return n;
     }
+    int thumbPoolActive() const { return m_pool.activeThreadCount(); }
+    bool packReady() const { return m_packReady.load(); }
     int hiddenDotCount() const { return m_hiddenDotFiles; }
     int embDone() const { return m_embDone; }
     int embTotal() const { return m_embTotal; }
@@ -5532,6 +5571,7 @@ public:
 
     // freshMode: 0 cache ok, 1 bypass cache, 2 bypass + recount folders
     void loadDir(const QString &path, bool resetScroll, int freshMode = 0) {
+        const qint64 loadT0 = g_bootClock.elapsed();
         m_pinboardName.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
@@ -5565,13 +5605,19 @@ public:
             qWarning() << "[load] start" << g_bootClock.elapsed() << "ms" << path << "token" << token;
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
-                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token, freshMode] {
+                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token, freshMode, loadT0] {
             ListedFolder lr = watcher->result();
             watcher->deleteLater();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
-                qWarning() << "[load]" << path << "entries" << lr.entries.size()
+                qWarning() << "[load]" << g_bootClock.elapsed() << path << "entries" << lr.entries.size()
                            << "token" << token << "current" << m_loadToken
-                           << "error" << lr.error;
+                           << "error" << lr.error
+                           << "guiPrep" << lr.submitMs - loadT0
+                           << "queue" << lr.workerStartMs - lr.submitMs
+                           << "readdir" << lr.readdirMs
+                           << "sort" << lr.sortMs
+                           << "deliver" << g_bootClock.elapsed() - lr.workerDoneMs
+                           << "cache" << lr.fromCache;
             if (token != m_loadToken) return;
             m_loadingDir.clear();
             QVector<Entry> fresh = std::move(lr.entries);
@@ -5686,10 +5732,16 @@ public:
                     int ptoken = token;
                     auto *pw = new QFutureWatcher<PreviewPack>(this);
                     connect(pw, &QFutureWatcher<PreviewPack>::finished, this,
-                            [this, pw, ptoken] {
+                            [this, pw, ptoken, pdir] {
                         PreviewPack pk = pw->result();
                         pw->deleteLater();
-                        if (ptoken != m_loadToken) return;
+                        // Dir, not token: stale-revalidate bumps the
+                        // token and early-returns assuming the pack
+                        // is loaded; token check discarded this load
+                        // and m_packReady stayed false forever (thumb
+                        // workers poll-waiting, settle never done).
+                        (void)ptoken;
+                        if (m_dir != pdir) return;
                         {
                             QMutexLocker lock(&m_packMutex);
                             m_pack = std::move(pk);
@@ -5818,9 +5870,13 @@ public:
             p->setMaxThreadCount(2);
             return p;
         }();
+        const qint64 submitMs = g_bootClock.elapsed();
         watcher->setFuture(QtConcurrent::run(listPool,
-            [path, showHiddenFiles, showHiddenFolders, catMask, sortMode, dirsFirst, freshMode] {
+            [path, showHiddenFiles, showHiddenFolders, catMask, sortMode, dirsFirst, freshMode, submitMs] {
             ListedFolder res;
+            res.submitMs = submitMs;
+            res.workerStartMs = g_bootClock.elapsed();
+            QElapsedTimer stage; stage.start();
             QVector<Entry> fresh;
             bool fromCache = false;
             if (freshMode == 0) {
@@ -5879,6 +5935,7 @@ public:
                     pruneListingCacheLocked();
                 }
             }
+            res.readdirMs = stage.elapsed(); stage.restart();
             // Category filtering + sort here, not on the UI thread.
             QVector<Entry> visible;
             visible.reserve(fresh.size());
@@ -5894,7 +5951,9 @@ public:
                 visible.push_back(std::move(e));
             }
             sortEntries(visible, sortMode, dirsFirst);
+            res.sortMs = stage.elapsed();
             res.entries = std::move(visible);
+            res.workerDoneMs = g_bootClock.elapsed();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 qWarning() << "[load] listed" << path << visible.size();
             // Pack parse NOT in listing path: huge packs must not delay
@@ -7116,6 +7175,16 @@ protected:
     }
 
     void paintEvent(QPaintEvent *ev) override {
+        struct PaintGuard {
+            QElapsedTimer t; QRect clip; int entries;
+            ~PaintGuard() {
+                if (qEnvironmentVariableIsSet("PHOTON_DEBUG") && t.elapsed() >= 3)
+                    qWarning() << "[paint]" << g_bootClock.elapsed()
+                               << t.elapsed() << "ms clip" << clip
+                               << "entries" << entries;
+            }
+        } paintGuard{QElapsedTimer(), ev->rect(), int(m_entries.size())};
+        paintGuard.t.start();
         QPainter p(this);
         p.setRenderHint(QPainter::SmoothPixmapTransform, g_thumbSmooth);
         p.setCompositionMode(QPainter::CompositionMode_SourceOver);
@@ -7801,8 +7870,24 @@ protected:
                     continue;
                 }
             }
+            // Pack index not landed yet: queueing now parks all 4
+            // thumb workers in a 25ms poll-sleep waiting for it
+            // (plus wake latency after). Defer instead; pack-ready
+            // re-calls requestVisibleThumbs. 3s fallback timer in
+            // case pack load is wedged behind a long parse.
+            if (!packWasReady && !searchMode && !force && !e.isDir &&
+                m_loadClock.isValid() && m_loadClock.elapsed() < 3000) {
+                if (!m_packThumbDeferred) {
+                    m_packThumbDeferred = true;
+                    QTimer::singleShot(3100, this, [this] {
+                        m_packThumbDeferred = false;
+                        requestVisibleThumbs();
+                    });
+                }
+                continue;
+            }
             e.thumbRequested = true;
-            ++g_thumbPending; ++g_thumbJobs;
+            ++g_thumbPending; ++g_thumbJobs; ++g_thumbQueued;
             auto extraWaiters = std::make_shared<std::atomic<int>>(0);
             {
                 // Always register the owner waiter (fan-out target);
@@ -7813,6 +7898,7 @@ protected:
                 st.waiters.insert(key, extraWaiters);
             }
             m_pool.start([this, gen, packCopy, packWasReady, name, path, mtime, size, kind, searchMode, force, key, extraWaiters] {
+                --g_thumbQueued;
                 struct Guard { ~Guard() { --g_thumbPending; } } guard;
                 auto finish = [key](const QImage &im, const QByteArray &jp,
                                      bool gen2) {
@@ -9481,6 +9567,7 @@ public:
     int m_loadToken = 0;
     QElapsedTimer m_loadClock; // since listing landed: defer folder work
     bool m_folderWorkDeferred = false;
+    bool m_packThumbDeferred = false;
     QString m_loadingDir; // in-flight loadDir target, empty when idle
     int m_hiddenDotFiles = 0;
     int m_hiddenDotFolders = 0;
@@ -11135,7 +11222,7 @@ public:
         auto *settingsTimer = new QTimer(this);
         connect(settingsTimer, &QTimer::timeout, this,
                 [] { appSettings().sync(); });
-        settingsTimer->start(10000);
+        settingsTimer->start(30000); // sync rewrites config on GUI thread
         auto *modelTimer = new QTimer(this);
         connect(modelTimer, &QTimer::timeout, this, [this] { maybeUnloadModels(); });
         modelTimer->start(30000); // unload models: indexing off / 5min idle
@@ -11987,6 +12074,7 @@ private:
             connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
             if (dlg.exec() == QDialog::Accepted) {
                 st.setValue("thumbSize", size->value());
+                g_thumbSize.store(size->value());
                 st.setValue("thumbFormat", fmt->currentText());
                 st.setValue("thumbQuality", quality->value());
                 st.setValue("thumbSmooth", smooth->isChecked());
@@ -12681,7 +12769,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
             return runPackLockChild(argc, argv, i);
-    QApplication app(argc, argv);
+    PhotonApp app(argc, argv);
     dbgBoot("app created");
     QCoreApplication::setOrganizationName("photon");
     QCoreApplication::setApplicationName("photon");
@@ -15299,16 +15387,30 @@ int main(int argc, char **argv) {
         if (!view) { printf("no view\n"); return 1; }
         auto settle = [&](int ms = 30000) {
             // Total deadline, not per-retry (was 20x60s if pending stuck).
+            // packReady too: file thumbs defer until pack index lands,
+            // so pending==0 alone can precede queueing.
             QElapsedTimer t; t.start();
+            auto done = [&] {
+                return g_thumbPending.load() == 0 && view->packReady();
+            };
             while (t.elapsed() < ms) {
-                pump([] { return g_thumbPending.load() == 0; },
-                     int(ms - t.elapsed()));
+                pump(done, int(ms - t.elapsed()));
                 pump([] { return false; }, 15);
-                if (g_thumbPending.load() == 0) break;
+                if (done()) break;
             }
-            if (g_thumbPending.load() > 0)
-                printf("[bench] settle TIMEOUT pending=%d\n",
-                       g_thumbPending.load());
+            if (!done())
+                printf("[bench] settle TIMEOUT pending=%d queued=%d "
+                       "poolActive=%d packReady=%d loaded=%d jobs=%lld "
+                       "packDecodes=%lld generated=%lld cacheHits=%lld "
+                       "coalesced=%lld\n",
+                       g_thumbPending.load(), g_thumbQueued.load(),
+                       view->thumbPoolActive(), int(view->packReady()),
+                       view->loadedThumbCount(),
+                       (long long)g_thumbJobs.load(),
+                       (long long)g_thumbPackDecodes.load(),
+                       (long long)g_thumbGenerated.load(),
+                       (long long)g_thumbCacheHits.load(),
+                       (long long)g_thumbCoalesced.load());
             fflush(stdout);
             return 0.0;
         };
@@ -15324,6 +15426,8 @@ int main(int argc, char **argv) {
             QFile::remove(tg.path + "/.photon.pack");
             QVector<double> listV, thumbV;
             double coldThumb = -1;
+            qint64 jobs0 = g_thumbJobs.load(), pack0 = g_thumbPackDecodes.load(),
+                   gen0 = g_thumbGenerated.load(), hit0 = g_thumbCacheHits.load();
             for (int k = 0; k < runs; ++k) {
                 view->navigate(root);
                 pump([&] { return view->dir() == root; }, 10000);
@@ -15344,7 +15448,13 @@ int main(int argc, char **argv) {
             printf("%-34s %9.2f ms  (first, pack deleted)\n",
                    qPrintable("enter " + tg.name + " thumbs cold"), coldThumb);
             med["enter " + tg.name + " thumbs cold"] = coldThumb;
-            report("enter " + tg.name + " thumbs warm", thumbV);
+            report("enter " + tg.name + " thumbs warm", thumbV,
+                   QString("jobs=%1 packDecodes=%2 generated=%3 cacheHits=%4 loaded=%5")
+                       .arg(g_thumbJobs.load() - jobs0)
+                       .arg(g_thumbPackDecodes.load() - pack0)
+                       .arg(g_thumbGenerated.load() - gen0)
+                       .arg(g_thumbCacheHits.load() - hit0)
+                       .arg(view->loadedThumbCount()));
         }
         {
             QVector<double> v;
