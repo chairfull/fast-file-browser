@@ -108,6 +108,7 @@
 #include <cstring>
 #include <memory>
 #include <thread>
+#include <chrono>
 #include <pty.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -12515,6 +12516,19 @@ static int runPackLockChild(int argc, char **argv, int i) {
     return 0;
 }
 
+// Bench modes must self-exit even if ctor/pump/destructors wedge
+// (closeEvent _Exits for the same reason; return-from-main does not).
+static void benchWatchdog(int secs, const char *what) {
+    int env = qEnvironmentVariableIntValue("PHOTON_BENCH_TIMEOUT_S");
+    if (env > 0) secs = env;
+    std::thread([secs, what] {
+        std::this_thread::sleep_for(std::chrono::seconds(secs));
+        fprintf(stderr, "[bench] TIMEOUT %ds in %s, pending=%d\n", secs,
+                what, g_thumbPending.load());
+        fflush(stderr); fflush(stdout);
+        std::_Exit(124);
+    }).detach();
+}
 int main(int argc, char **argv) {
     g_bootClock.start();
     for (int i = 1; i < argc; ++i) // --verbose == PHOTON_DEBUG=1
@@ -14917,6 +14931,7 @@ int main(int argc, char **argv) {
         return fails ? 1 : 0;
     }
     if (args.contains("--bench-start")) {
+        benchWatchdog(40, "--bench-start");
         // Cold start: process launch (script wall-clock) -> listing ->
         // visible thumbs settled. Prints internal ms since main().
         int i = args.indexOf("--bench-start");
@@ -14926,10 +14941,12 @@ int main(int argc, char **argv) {
         MainWindow win(dir);
         win.resize(1280, 820);
         win.show();
+        // maxtime>0: processEvents(...,0) drains until empty and can
+        // starve forever under a watcher/repaint event flood.
         auto pump = [](auto pred, int ms) {
             QElapsedTimer t; t.start();
             while (t.elapsed() < ms) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                 if (pred()) return true;
                 QThread::msleep(1);
             }
@@ -14940,15 +14957,19 @@ int main(int argc, char **argv) {
             auto vs = win.findChildren<FileView *>();
             if (!vs.isEmpty() && vs[0]->entryCount() > 0) v = vs[0];
             return v != nullptr;
-        }, 30000);
+        }, 15000);
         qint64 listMs = g_bootClock.elapsed();
-        pump([&] { return g_thumbPending.load() == 0; }, 60000);
-        printf("[bench-start] listing %lld ms thumbs %lld ms entries=%d loaded=%d\n",
+        bool settled = pump([&] { return g_thumbPending.load() == 0; }, 20000);
+        printf("[bench-start] listing %lld ms thumbs %lld ms entries=%d loaded=%d pending=%d%s\n",
                (long long)listMs, (long long)g_bootClock.elapsed(),
-               v ? v->entryCount() : -1, v ? v->loadedThumbCount() : -1);
-        return v ? 0 : 1;
+               v ? v->entryCount() : -1, v ? v->loadedThumbCount() : -1,
+               g_thumbPending.load(), settled ? "" : " TIMEOUT");
+        fflush(stdout);
+        killAllHelpers();
+        std::_Exit(v ? 0 : 1); // destructors can wedge (see closeEvent)
     }
     if (args.contains("--bench-all")) {
+        benchWatchdog(900, "--bench-all");
         // Perf battery over generated testdata (tools/bench-photon.sh).
         // Layout: small/ large/ subfolders/subNN/ media/ search/
         // Medians; first (cold-pack) vs warm where they differ.
@@ -14980,10 +15001,10 @@ int main(int argc, char **argv) {
             fflush(stdout);
             return m;
         };
-        auto pump = [](auto pred, int ms) {
+        auto pump = [](auto pred, int ms) { // maxtime>0, see bench-start
             QElapsedTimer t; t.start();
             while (t.elapsed() < ms) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                 if (pred()) return double(t.elapsed());
                 QThread::msleep(1);
             }
@@ -15125,13 +15146,19 @@ int main(int argc, char **argv) {
         pump([&] { return !win.findChildren<FileView *>().isEmpty(); }, 10000);
         FileView *view = win.findChildren<FileView *>().value(0);
         if (!view) { printf("no view\n"); return 1; }
-        auto settle = [&](int ms = 60000) {
-            // pending==0, brief gap for pack-ready retry wave, recheck.
-            for (int k = 0; k < 20; ++k) {
-                pump([] { return g_thumbPending.load() == 0; }, ms);
+        auto settle = [&](int ms = 30000) {
+            // Total deadline, not per-retry (was 20x60s if pending stuck).
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                pump([] { return g_thumbPending.load() == 0; },
+                     int(ms - t.elapsed()));
                 pump([] { return false; }, 15);
                 if (g_thumbPending.load() == 0) break;
             }
+            if (g_thumbPending.load() > 0)
+                printf("[bench] settle TIMEOUT pending=%d\n",
+                       g_thumbPending.load());
+            fflush(stdout);
             return 0.0;
         };
         settle();
@@ -15237,7 +15264,7 @@ int main(int argc, char **argv) {
             for (int k = 0; k < runs; ++k) {
                 QElapsedTimer t; t.start();
                 view->setColorFilter(bucket, 0.50f, "Red");
-                pump([&] { return view->entryCount() < full; }, 120000);
+                pump([&] { return view->entryCount() < full; }, 60000);
                 double ms = t.elapsed();
                 if (k == 0) first = ms; else v.push_back(ms);
                 filtered = view->entryCount();
@@ -15340,7 +15367,9 @@ int main(int argc, char **argv) {
                   med.value("search query rank", -1));
         printf("Rest is decode (ffmpeg/Qt codecs), stat/readdir, process\n"
                "spawn, paint/blit: same native code in any language.\n");
-        return 0;
+        fflush(stdout);
+        killAllHelpers();
+        std::_Exit(0); // destructors can wedge (see closeEvent)
     }
     if (args.contains("--bench-search")) {
         int i = args.indexOf("--bench-search");

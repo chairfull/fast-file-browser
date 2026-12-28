@@ -90,8 +90,16 @@ PY
 fi
 
 export QT_QPA_PLATFORM=offscreen
-export XDG_CONFIG_HOME="$(dirname "$DATA")/config"
-mkdir -p "$XDG_CONFIG_HOME"
+# Isolate config/data/cache: real models/pinboards/session must not
+# leak into (or hang) the bench. Deckard preserved via env pointers.
+BENCH_HOME="$(dirname "$DATA")"
+export XDG_CONFIG_HOME="$BENCH_HOME/config"
+export XDG_DATA_HOME="$BENCH_HOME/data-home"
+export XDG_CACHE_HOME="$BENCH_HOME/cache"
+mkdir -p "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
+DECK="$HOME/.local/share/photon/deckard-ffmpeg"
+[ -x "$DECK/ffmpeg" ] && export PHOTON_FFMPEG_DIR="$DECK"
+[ -f "$DECK/lib/libmpv.so" ] && export PHOTON_LIBMPV="$DECK/lib/libmpv.so"
 echo "===== paste from here ====="
 echo "photon bench $(date '+%Y-%m-%d %H:%M') runs=$RUNS"
 echo "cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ //') x$(nproc)"
@@ -104,8 +112,15 @@ bin_, dir_, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 wall, listing, thumbs = [], [], []
 for _ in range(runs):
     t = time.time()
-    out = subprocess.run([bin_, "--bench-start", dir_],
-                         capture_output=True, text=True, timeout=120).stdout
+    try:
+        r = subprocess.run([bin_, "--bench-start", dir_],
+                           capture_output=True, text=True, timeout=45)
+        out = r.stdout
+        if r.returncode not in (0, 1) or "[bench-start]" not in out:
+            print(f"cold start run: rc={r.returncode} {r.stderr.strip()[-200:]}")
+    except subprocess.TimeoutExpired as e:
+        print("cold start run: TIMEOUT 45s (killed, continuing)")
+        out = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or "")
     wall.append((time.time() - t) * 1000)
     for tok in out.split():
         pass
@@ -118,5 +133,10 @@ print(f"{'cold start wall':<34} {med(wall):9.2f} ms  ({min(wall):.2f}..{max(wall
 print(f"{'cold start listing (internal)':<34} {med(listing):9.2f} ms")
 print(f"{'cold start thumbs (internal)':<34} {med(thumbs):9.2f} ms")
 PY
-"$BIN" --bench-all "$DATA" "$RUNS"
+# Per-section bound: one hang must not kill the battery/paste block.
+if command -v timeout >/dev/null; then
+  timeout -k 5 660 "$BIN" --bench-all "$DATA" "$RUNS" ||     echo "[bench] --bench-all rc=$? (124=timeout 660s)"
+else
+  "$BIN" --bench-all "$DATA" "$RUNS" || echo "[bench] --bench-all rc=$?"
+fi
 echo "===== paste to here ====="
