@@ -3358,11 +3358,28 @@ private:
 
 // Colour histogram: 12 hue buckets + grey/black/white (indices 12/13/14).
 // Computed from the small thumbnail, so it's nearly free.
+// HSV from packed ARGB, same values as QColor::getHsvF (h=-1 grey)
+// without constructing a QColor per pixel: histogram+stats run over
+// every image in a folder on first colour/tag filter.
+static inline void hsvOf(QRgb px, float &h, float &sat, float &v) {
+    int r = qRed(px), g = qGreen(px), b = qBlue(px);
+    int mx = qMax(r, qMax(g, b)), mn = qMin(r, qMin(g, b));
+    v = mx / 255.0f;
+    sat = mx ? float(mx - mn) / mx : 0.0f;
+    if (mx == mn) { h = -1.0f; return; }
+    float d = float(mx - mn);
+    if (mx == r) h = (g - b) / d + (g < b ? 6.0f : 0.0f);
+    else if (mx == g) h = (b - r) / d + 2.0f;
+    else h = (r - g) / d + 4.0f;
+    h /= 6.0f;
+}
 static QVector<float> colorHistogram(const QImage &img) {
     QVector<float> hist(16, 0.0f); // 15 = transparent fraction
     if (img.isNull()) return hist;
-    QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                       .convertToFormat(QImage::Format_ARGB32);
+    QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    if (small.format() != QImage::Format_ARGB32 &&
+        small.format() != QImage::Format_RGB32)
+        small = small.convertToFormat(QImage::Format_ARGB32);
     float total = 0, transp = 0;
     for (int y = 0; y < small.height(); ++y) {
         const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
@@ -3370,9 +3387,8 @@ static QVector<float> colorHistogram(const QImage &img) {
             float a = qAlpha(line[x]) / 255.0f;
             transp += 1.0f - a;
             if (a < 0.05f) continue; // transparent: no colour
-            QColor c = QColor::fromRgb(line[x]);
             float h, sat, v;
-            c.getHsvF(&h, &sat, &v);
+            hsvOf(line[x], h, sat, v);
             int bucket;
             if (v < 0.14f) bucket = 13;                    // black
             else if (sat < 0.16f) bucket = v > 0.85f ? 14 : 12; // white / grey
@@ -3427,17 +3443,18 @@ struct ImageStats {
 static ImageStats imageStats(const QImage &img) {
     ImageStats st;
     if (img.isNull()) return st;
-    QImage small = img.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::FastTransformation)
-                       .convertToFormat(QImage::Format_RGB32);
+    QImage small = img.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    if (small.format() != QImage::Format_RGB32 &&
+        small.format() != QImage::Format_ARGB32)
+        small = small.convertToFormat(QImage::Format_RGB32);
     int total = 0, skin = 0, green = 0, sky = 0, skyTotal = 0;
     double brightSum = 0;
-    QVector<float> lum(64 * 64, 0);
+    float lum[64 * 64];
     for (int y = 0; y < 64; ++y) {
         const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
         for (int x = 0; x < 64; ++x) {
-            QColor c = QColor::fromRgb(line[x]);
             float h, sat, v;
-            c.getHsvF(&h, &sat, &v);
+            hsvOf(line[x], h, sat, v);
             float hueDeg = h * 360.0f;
             if (hueDeg >= 5 && hueDeg <= 45 && sat >= 0.15f && sat <= 0.65f && v >= 0.35f) ++skin;
             if (hueDeg >= 60 && hueDeg <= 170 && sat > 0.25f && v > 0.15f) ++green;
@@ -6176,8 +6193,9 @@ public:
     // otherwise reads the folder pack (shared single-pass index, pread).
     static bool ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbImages,
                                   QHash<QString, PreviewPack> &packCache,
-                                  QImage *imgOut = nullptr) {
-        if (e.colorKnown) {
+                                  QImage *imgOut = nullptr,
+                                  bool needStats = true) {
+        if (e.colorKnown && (!needStats || e.stats.known)) {
             if (imgOut) *imgOut = thumbImages.value(e.path);
             return true;
         }
@@ -6194,8 +6212,8 @@ public:
             img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
         }
         if (img.isNull()) return false;
-        e.colorHist = colorHistogram(img);
-        e.stats = imageStats(img);
+        if (!e.colorKnown) e.colorHist = colorHistogram(img);
+        if (needStats && !e.stats.known) e.stats = imageStats(img);
         e.colorKnown = true;
         if (imgOut) *imgOut = img;
         return true;
@@ -6220,6 +6238,7 @@ public:
                 e.tintCache = src.tintCache;
             }
             if (!e.colorKnown && src.colorKnown) { e.colorHist = src.colorHist; e.colorKnown = true; }
+            if (!e.stats.known && src.stats.known) e.stats = src.stats;
             if (e.dinoEmb.isEmpty()) e.dinoEmb = src.dinoEmb;
             if (e.clipEmb.isEmpty()) e.clipEmb = src.clipEmb;
             if (e.ocrText.isEmpty()) e.ocrText = src.ocrText;
@@ -6319,10 +6338,10 @@ public:
                         SimDesc desc;
                         if (cit != simCache.constEnd()) {
                             desc = cit.value();
-                            if (!e.colorKnown) ensureColorWorker(e, thumbImages, packCache);
+                            if (!e.colorKnown) ensureColorWorker(e, thumbImages, packCache, nullptr, false);
                         } else {
                             QImage img;
-                            if (!ensureColorWorker(e, thumbImages, packCache, &img) ||
+                            if (!ensureColorWorker(e, thumbImages, packCache, &img, false) ||
                                 img.isNull())
                                 continue;
                             desc = simDescriptor(img, e.colorHist);
@@ -6344,7 +6363,7 @@ public:
                 } else if (spec.semExplicit) continue;
                 if (colorBucket >= 0) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                    if (!ensureColorWorker(e, thumbImages, packCache)) {
+                    if (!ensureColorWorker(e, thumbImages, packCache, nullptr, false)) {
                         // Transparent: no cached thumb yet -- decode
                         // check directly (alpha-capable sources only).
                         if (colorBucket != 15 || e.kind != Kind::Image ||
@@ -6402,9 +6421,10 @@ public:
                     if (it == baseIndex.constEnd()) continue;
                     Entry &dst = m_baseEntries[it.value()];
                     if (!dst.colorKnown) {
-                        dst.colorHist = e.colorHist; dst.stats = e.stats;
+                        dst.colorHist = e.colorHist;
                         dst.colorKnown = true;
                     }
+                    if (!dst.stats.known && e.stats.known) dst.stats = e.stats;
                 }
                 if (m_simCache.size() + newSimDescs.size() > 8192) m_simCache.clear();
                 for (auto it = newSimDescs.constBegin(); it != newSimDescs.constEnd(); ++it)
@@ -14895,6 +14915,432 @@ int main(int argc, char **argv) {
 
         printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
         return fails ? 1 : 0;
+    }
+    if (args.contains("--bench-start")) {
+        // Cold start: process launch (script wall-clock) -> listing ->
+        // visible thumbs settled. Prints internal ms since main().
+        int i = args.indexOf("--bench-start");
+        QString dir = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        QSettings("photon", "photon").setValue("indexingEnabled", false);
+        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        MainWindow win(dir);
+        win.resize(1280, 820);
+        win.show();
+        auto pump = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
+                if (pred()) return true;
+                QThread::msleep(1);
+            }
+            return pred();
+        };
+        FileView *v = nullptr;
+        pump([&] {
+            auto vs = win.findChildren<FileView *>();
+            if (!vs.isEmpty() && vs[0]->entryCount() > 0) v = vs[0];
+            return v != nullptr;
+        }, 30000);
+        qint64 listMs = g_bootClock.elapsed();
+        pump([&] { return g_thumbPending.load() == 0; }, 60000);
+        printf("[bench-start] listing %lld ms thumbs %lld ms entries=%d loaded=%d\n",
+               (long long)listMs, (long long)g_bootClock.elapsed(),
+               v ? v->entryCount() : -1, v ? v->loadedThumbCount() : -1);
+        return v ? 0 : 1;
+    }
+    if (args.contains("--bench-all")) {
+        // Perf battery over generated testdata (tools/bench-photon.sh).
+        // Layout: small/ large/ subfolders/subNN/ media/ search/
+        // Medians; first (cold-pack) vs warm where they differ.
+        // Hot-loop rows isolate language-addressable CPU (histogram,
+        // premultiply, scale, filter scan, pack parse) from I/O-bound
+        // paths (decode, listing, process spawn): the lang-share rows
+        // at the end say what % a language rewrite could even touch.
+        int i = args.indexOf("--bench-all");
+        QString root = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        int runs = qBound(1, args.value(i + 2, "5").toInt(), 21);
+        QSettings("photon", "photon").setValue("indexingEnabled", false);
+        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        auto median = [](QVector<double> v) {
+            if (v.isEmpty()) return -1.0;
+            std::sort(v.begin(), v.end());
+            return v.size() % 2 ? v[v.size() / 2]
+                                : (v[v.size() / 2 - 1] + v[v.size() / 2]) / 2;
+        };
+        QHash<QString, double> med;
+        auto report = [&](const QString &name, QVector<double> v,
+                          const QString &note = QString()) {
+            double m = median(v);
+            med[name] = m;
+            auto mm = std::minmax_element(v.begin(), v.end());
+            printf("%-34s %9.2f ms  (%.2f..%.2f n=%d)%s%s\n",
+                   qPrintable(name), m, v.isEmpty() ? -1 : *mm.first,
+                   v.isEmpty() ? -1 : *mm.second, int(v.size()),
+                   note.isEmpty() ? "" : "  ", qPrintable(note));
+            fflush(stdout);
+            return m;
+        };
+        auto pump = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 0);
+                if (pred()) return double(t.elapsed());
+                QThread::msleep(1);
+            }
+            return pred() ? double(t.elapsed()) : -1.0;
+        };
+        auto timeIt = [&](auto fn, int n) {
+            QVector<double> v;
+            for (int k = 0; k < n; ++k) {
+                QElapsedTimer t; t.start();
+                fn(k);
+                v.push_back(t.nsecsElapsed() / 1e6);
+            }
+            return v;
+        };
+        printf("== decode / thumbs (OS cache warm, no pack) ==\n");
+        QString media = root + "/media";
+        for (const char *f : {"photo.jpg", "photo.png", "photo.webp",
+                              "alpha.png"}) {
+            QString p = media + "/" + f;
+            if (!QFile::exists(p)) continue;
+            QImage probe;
+            auto v = timeIt([&](int) { probe = makeImageThumb(p); }, runs);
+            report(QString("thumb ") + f, v,
+                   probe.isNull() ? "FAILED" : QString("%1x%2").arg(probe.width()).arg(probe.height()));
+            auto hv = timeIt([&](int) { probe = decodeImageFit(p, QSize(1280, 960)); }, runs);
+            report(QString("hover ") + f, hv,
+                   probe.isNull() ? "FAILED" : QString("%1x%2").arg(probe.width()).arg(probe.height()));
+        }
+        if (QFile::exists(media + "/clip.mp4")) {
+            QImage probe;
+            auto v = timeIt([&](int) { probe = makeVideoPoster(media + "/clip.mp4"); }, runs);
+            report("thumb clip.mp4 poster", v, probe.isNull() ? "FAILED" : "");
+        }
+        printf("== hot loops (language-addressable CPU) ==\n");
+        QImage photo(media + "/photo.jpg");
+        QImage thumb = makeImageThumb(media + "/photo.jpg");
+        if (!thumb.isNull()) {
+            volatile float sink = 0;
+            auto v = timeIt([&](int) {
+                for (int k = 0; k < 100; ++k) {
+                    sink += colorHistogram(thumb)[0];
+                    sink += imageStats(thumb).bright;
+                }
+            }, runs);
+            for (double &x : v) x /= 100;
+            report("loop histogram+stats /image", v);
+            auto hv2 = timeIt([&](int) {
+                for (int k = 0; k < 100; ++k) sink += colorHistogram(thumb)[0];
+            }, runs);
+            for (double &x : hv2) x /= 100;
+            report("loop histogram /image", hv2);
+        }
+        QImage alpha(media + "/alpha.png");
+        if (!alpha.isNull()) {
+            QImage argb = alpha.convertToFormat(QImage::Format_ARGB32);
+            auto v = timeIt([&](int) {
+                for (int k = 0; k < 10; ++k)
+                    (void)argb.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+            }, runs);
+            for (double &x : v) x /= 10;
+            report("loop premultiply 1600x1200", v);
+        }
+        if (!photo.isNull()) {
+            auto v = timeIt([&](int) {
+                for (int k = 0; k < 10; ++k)
+                    (void)photo.scaled(168, 168, Qt::KeepAspectRatio,
+                                       Qt::SmoothTransformation);
+            }, runs);
+            for (double &x : v) x /= 10;
+            report("loop smooth scale ->168", v);
+            auto fv = timeIt([&](int) {
+                for (int k = 0; k < 10; ++k)
+                    (void)photo.scaled(168, 168, Qt::KeepAspectRatio,
+                                       Qt::FastTransformation);
+            }, runs);
+            for (double &x : fv) x /= 10;
+            report("loop fast scale ->168", fv);
+        }
+        // Filter scan over the large folder's names (compiled tokens,
+        // precomputed metadata: the real per-keystroke CPU).
+        {
+            QVector<Entry> entries;
+            for (const QFileInfo &fi : QDir(root + "/large").entryInfoList(
+                     QDir::AllEntries | QDir::NoDotAndDotDot, QDir::NoSort)) {
+                Entry e; e.name = fi.fileName(); e.path = fi.absoluteFilePath();
+                e.isDir = fi.isDir(); e.size = fi.size();
+                e.kind = kindOf(e.name, e.isDir);
+                ensureFilterMeta(e);
+                entries.push_back(e);
+            }
+            auto compiled = compileFilterTokens({"apple"});
+            volatile int hits = 0;
+            auto v = timeIt([&](int) {
+                hits = 0;
+                for (Entry &e : entries) if (filterScoreEntry(e, compiled) > 0) ++hits;
+            }, runs);
+            report("loop filter scan large", v,
+                   QString("%1 entries %2 hits").arg(entries.size()).arg(int(hits)));
+            auto gv = timeIt([&](int) {
+                auto c2 = compileFilterTokens({"*.jpg"});
+                hits = 0;
+                for (Entry &e : entries) if (filterScoreEntry(e, c2) > 0) ++hits;
+            }, runs);
+            report("loop filter glob large", gv, QString("%1 hits").arg(int(hits)));
+        }
+        // Pack parse: synthetic 5000-record pack, cache cleared per run.
+        {
+            QString pdir = root + "/packtest";
+            QDir().mkpath(pdir);
+            QByteArray jpeg;
+            { QBuffer b(&jpeg); b.open(QIODevice::WriteOnly); thumb.save(&b, "JPEG", 75); }
+            QFile pf(pdir + "/.photon.pack");
+            if (pf.open(QIODevice::WriteOnly)) {
+                pf.write("PHOTONPK1\n");
+                for (int k = 0; k < 5000; ++k) {
+                    QByteArray name = QString("thumb:img_%1.jpg").arg(k).toUtf8();
+                    quint32 nl = name.size(), il = jpeg.size();
+                    qint64 mt = 1700000000, sz = 12345;
+                    pf.write(reinterpret_cast<const char *>(&nl), 4);
+                    pf.write(name);
+                    pf.write(reinterpret_cast<const char *>(&mt), 8);
+                    pf.write(reinterpret_cast<const char *>(&sz), 8);
+                    pf.write(reinterpret_cast<const char *>(&il), 4);
+                    pf.write(jpeg);
+                }
+            }
+            pf.close();
+            auto v = timeIt([&](int) {
+                PreviewPack::clearPackIndexCache();
+                PreviewPack pack; pack.load(pdir);
+            }, runs);
+            report("loop pack parse 5000 rec", v,
+                   QString("%1 KB").arg(QFileInfo(pdir + "/.photon.pack").size() / 1024));
+        }
+        printf("== folder enter / go-up (listing, then thumbs settled) ==\n");
+        MainWindow win(root);
+        win.resize(1280, 820);
+        win.show();
+        pump([&] { return !win.findChildren<FileView *>().isEmpty(); }, 10000);
+        FileView *view = win.findChildren<FileView *>().value(0);
+        if (!view) { printf("no view\n"); return 1; }
+        auto settle = [&](int ms = 60000) {
+            // pending==0, brief gap for pack-ready retry wave, recheck.
+            for (int k = 0; k < 20; ++k) {
+                pump([] { return g_thumbPending.load() == 0; }, ms);
+                pump([] { return false; }, 15);
+                if (g_thumbPending.load() == 0) break;
+            }
+            return 0.0;
+        };
+        settle();
+        struct Target { QString name, path; int expect; };
+        QVector<Target> targets = {
+            {"small", root + "/small", 20},
+            {"large", root + "/large", 2000},
+            {"subfolders", root + "/subfolders", 60},
+        };
+        for (const Target &tg : targets) {
+            // Cold pack first entry, then warm repeats.
+            QFile::remove(tg.path + "/.photon.pack");
+            QVector<double> listV, thumbV;
+            double coldThumb = -1;
+            for (int k = 0; k < runs; ++k) {
+                view->navigate(root);
+                pump([&] { return view->dir() == root; }, 10000);
+                settle();
+                QElapsedTimer t; t.start();
+                view->navigate(tg.path);
+                double listMs = pump([&] {
+                    return view->dir() == tg.path && view->entryCount() >= tg.expect;
+                }, 30000);
+                (void)listMs;
+                listV.push_back(t.elapsed());
+                settle();
+                double total = t.elapsed();
+                if (k == 0) coldThumb = total; else thumbV.push_back(total);
+            }
+            report("enter " + tg.name + " listing", listV,
+                   QString("%1 entries").arg(tg.expect));
+            printf("%-34s %9.2f ms  (first, pack deleted)\n",
+                   qPrintable("enter " + tg.name + " thumbs cold"), coldThumb);
+            med["enter " + tg.name + " thumbs cold"] = coldThumb;
+            report("enter " + tg.name + " thumbs warm", thumbV);
+        }
+        {
+            QVector<double> v;
+            for (int k = 0; k < runs; ++k) {
+                view->navigate(root + "/subfolders/sub00");
+                pump([&] { return view->entryCount() >= 30; }, 30000);
+                settle();
+                QElapsedTimer t; t.start();
+                view->goUp();
+                pump([&] {
+                    return view->dir() == root + "/subfolders" &&
+                           view->entryCount() >= 60;
+                }, 30000);
+                v.push_back(t.elapsed());
+                settle();
+            }
+            report("go-up to subfolders listing", v);
+        }
+        printf("== filter / colour / search / paint ==\n");
+        view->navigate(root + "/large");
+        pump([&] { return view->entryCount() >= 2000; }, 30000);
+        settle();
+        {
+            QVector<double> v;
+            int full = view->entryCount(), filtered = -1;
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                view->setFilter("apple");
+                pump([&] { return view->entryCount() < full; }, 30000);
+                v.push_back(t.elapsed());
+                filtered = view->entryCount();
+                view->setFilter("");
+                pump([&] { return view->entryCount() >= full; }, 30000);
+                settle();
+            }
+            report("filter typing 'apple' large", v,
+                   QString("%1 -> %2").arg(full).arg(filtered));
+        }
+        {
+            // Seed large pack with every thumb (fully-scrolled folder):
+            // colour first-run then pays pack decode + histogram x2000.
+            QByteArray jpeg;
+            { QBuffer b(&jpeg); b.open(QIODevice::WriteOnly); thumb.save(&b, "JPEG", 75); }
+            QFile pf(root + "/large/.photon.pack");
+            if (pf.open(QIODevice::WriteOnly)) {
+                pf.write("PHOTONPK1\n");
+                for (const QFileInfo &fi : QDir(root + "/large").entryInfoList(
+                         QDir::Files, QDir::NoSort)) {
+                    QByteArray name = ("thumb:" + fi.fileName()).toUtf8();
+                    quint32 nl = name.size(), il = jpeg.size();
+                    qint64 mt = fi.lastModified().toSecsSinceEpoch(), sz = fi.size();
+                    pf.write(reinterpret_cast<const char *>(&nl), 4);
+                    pf.write(name);
+                    pf.write(reinterpret_cast<const char *>(&mt), 8);
+                    pf.write(reinterpret_cast<const char *>(&sz), 8);
+                    pf.write(reinterpret_cast<const char *>(&il), 4);
+                    pf.write(jpeg);
+                }
+            }
+            pf.close();
+            PreviewPack::clearPackIndexCache();
+        }
+        {
+            QVector<double> v;
+            double first = -1;
+            int full = view->entryCount(), filtered = -1;
+            int bucket = bucketForColor(QColor(220, 40, 40));
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                view->setColorFilter(bucket, 0.50f, "Red");
+                pump([&] { return view->entryCount() < full; }, 120000);
+                double ms = t.elapsed();
+                if (k == 0) first = ms; else v.push_back(ms);
+                filtered = view->entryCount();
+                view->setColorFilter(-1, 0.15f, "");
+                pump([&] { return view->entryCount() >= full; }, 30000);
+                settle();
+            }
+            printf("%-34s %9.2f ms  (first, histograms cold)\n",
+                   "colour filter red large first", first);
+            med["colour filter red large first"] = first;
+            report("colour filter red large warm", v,
+                   QString("%1 -> %2").arg(full).arg(filtered));
+        }
+        {
+            QVector<double> buildV, queryV;
+            qint64 n = 0, hits = 0;
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                auto index = buildIndex(root + "/search", false);
+                buildV.push_back(t.elapsed());
+                n = index.size();
+                t.restart();
+                QVector<QPair<int, QString>> h;
+                for (auto &e : index) {
+                    int s = scoreMatch(e.nameLower, e.pathLower, {"apple", "fruit"});
+                    if (s > 0) h.push_back({s, e.rel});
+                }
+                std::sort(h.begin(), h.end(),
+                          [](auto &a, auto &b) { return a.first > b.first; });
+                queryV.push_back(t.nsecsElapsed() / 1e6);
+                hits = h.size();
+            }
+            report("search index build", buildV, QString("%1 names").arg(n));
+            report("search query rank", queryV, QString("%1 hits").arg(hits));
+        }
+        {
+            view->navigate(root + "/large");
+            pump([&] { return view->entryCount() >= 2000; }, 30000);
+            settle();
+            QVector<double> v;
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                for (int j = 0; j < 20; ++j) view->repaint();
+                v.push_back(t.nsecsElapsed() / 1e6 / 20);
+            }
+            report("scroll paint /frame large", v, "offscreen raster");
+            QVector<double> pv;
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                QKeyEvent pg(QEvent::KeyPress, Qt::Key_PageDown, Qt::NoModifier);
+                QApplication::sendEvent(view, &pg);
+                view->repaint();
+                pv.push_back(t.nsecsElapsed() / 1e6);
+                settle();
+            }
+            report("page-down + paint large", pv);
+        }
+        printf("== montage / count ==\n");
+        {
+            QImage m;
+            auto v = timeIt([&](int) {
+                m = makeFolderThumb(root + "/subfolders/sub00");
+            }, runs);
+            report("montage sub00 (pack warm)", v, m.isNull() ? "FAILED" : "");
+            QVector<double> cv;
+            qint64 count = 0;
+            for (int k = 0; k < runs; ++k) {
+                QElapsedTimer t; t.start();
+                count = 0;
+                QDirIterator it(root + "/subfolders",
+                                QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+                                QDirIterator::Subdirectories);
+                while (it.hasNext()) { it.next(); if (it.fileInfo().isFile()) ++count; }
+                cv.push_back(t.elapsed());
+            }
+            report("count subfolders recursive", cv, QString("%1 files").arg(count));
+        }
+        printf("== language-addressable share ==\n");
+        auto share = [&](const char *what, double loopMs, double totalMs) {
+            if (loopMs < 0 || totalMs <= 0) return;
+            printf("%-34s %9.1f %%  (loop %.2f of %.2f ms; even 2x loop = %.1f%% saved)\n",
+                   what, 100.0 * loopMs / totalMs, loopMs, totalMs,
+                   50.0 * loopMs / totalMs);
+        };
+        share("filter scan / filter typing",
+              med.value("loop filter scan large", -1),
+              med.value("filter typing 'apple' large", -1));
+        share("histogram x2000 / colour 1st",
+              med.value("loop histogram /image", -1) * 2000,
+              med.value("colour filter red large first", -1));
+        share("premultiply / hover alpha.png",
+              med.value("loop premultiply 1600x1200", -1),
+              med.value("hover alpha.png", -1));
+        share("pack parse 5k / enter large warm",
+              med.value("loop pack parse 5000 rec", -1),
+              med.value("enter large thumbs warm", -1));
+        share("search rank / index+rank",
+              med.value("search query rank", -1),
+              med.value("search index build", -1) +
+                  med.value("search query rank", -1));
+        printf("Rest is decode (ffmpeg/Qt codecs), stat/readdir, process\n"
+               "spawn, paint/blit: same native code in any language.\n");
+        return 0;
     }
     if (args.contains("--bench-search")) {
         int i = args.indexOf("--bench-search");
