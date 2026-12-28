@@ -4,6 +4,7 @@
 // pack inside the directory (encrypted for free inside a gocryptfs vault,
 // immune to mount-point changes, never leaked to ~/.cache).
 #include <QApplication>
+#include <dlfcn.h>
 #include <sys/resource.h>
 #include <QMainWindow>
 #include <QTabWidget>
@@ -51,6 +52,17 @@
 #include <QInputDialog>
 #include <QMessageBox>
 #include <QSettings>
+// One long-lived settings object: a temporary QSettings syncs the
+// whole config file to disk when destroyed, and navigate/filter
+// created one per call. Shared instance + periodic/close sync.
+static QSettings &appSettings() {
+    static QSettings *s = [] {
+        auto *v = new QSettings("photon", "photon");
+        v->setAtomicSyncRequired(false);
+        return v;
+    }();
+    return *s;
+}
 #include <QScreen>
 #include <QGuiApplication>
 #include <QFileSystemWatcher>
@@ -294,7 +306,7 @@ static QString folderSettingsKey(const QString &path) {
 // choice (true=enable, false=disable after toggling) and is migrated
 // verbatim, while an absent old value means "never chose" -> default on.
 static bool folderIndexingAllowed(const QString &dir) {
-    QSettings settings("photon", "photon");
+    QSettings &settings = appSettings();
     // Recursive: nearest explicit ancestor wins, so marking a folder
     // indexes its children (present and future) too.
     QString cur = QDir::cleanPath(dir);
@@ -317,7 +329,7 @@ static bool folderIndexingAllowed(const QString &dir) {
     return false; // opt-in per folder (user decision Dec 18)
 }
 static void setFolderIndexingAllowed(const QString &dir, bool allowed) {
-    QSettings settings("photon", "photon");
+    QSettings &settings = appSettings();
     settings.setValue("indexOptOut/" + folderSettingsKey(dir), !allowed);
     settings.remove("indexOptIn/" + QString::number(qHash(dir)));
 }
@@ -1325,7 +1337,57 @@ static QImage decodeSvg(const QString &path, QSize box) {
     sp.kill(); sp.waitForFinished(500);
     return {};
 }
+// WebP straight through libwebp (dlopen, no link dep): Qt webp
+// plugin is often absent, and the ffmpeg fallback pays spawn +
+// PNG-pipe encode/decode (thumb 154ms / hover 187ms on FX-6300).
+// Animated WebP: simple API refuses -> caller falls through.
+static QImage decodeWebpFast(const QString &path, QSize box) {
+    using GetInfoFn = int (*)(const uint8_t *, size_t, int *, int *);
+    using DecodeFn = uint8_t *(*)(const uint8_t *, size_t, uint8_t *, int, int);
+    static GetInfoFn getInfo = nullptr;
+    static DecodeFn decodeBGRA = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        for (const char *lib : {"libwebp.so.7", "libwebp.so"}) {
+            void *h = dlopen(lib, RTLD_LAZY);
+            if (!h) continue;
+            getInfo = reinterpret_cast<GetInfoFn>(dlsym(h, "WebPGetInfo"));
+            decodeBGRA = reinterpret_cast<DecodeFn>(
+                dlsym(h, "WebPDecodeBGRAInto"));
+            if (getInfo && decodeBGRA) break;
+            getInfo = nullptr; decodeBGRA = nullptr;
+        }
+    }
+    if (!getInfo) return {};
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || f.size() > 64 * 1024 * 1024)
+        return {};
+    QByteArray data = f.readAll();
+    int w = 0, h = 0;
+    if (!getInfo(reinterpret_cast<const uint8_t *>(data.constData()),
+                 size_t(data.size()), &w, &h) || w <= 0 || h <= 0 ||
+        qint64(w) * h > 64LL * 1024 * 1024)
+        return {};
+    QImage img(w, h, QImage::Format_ARGB32);
+    if (!decodeBGRA(reinterpret_cast<const uint8_t *>(data.constData()),
+                    size_t(data.size()), img.bits(), int(img.sizeInBytes()),
+                    int(img.bytesPerLine())))
+        return {};
+    if (img.hasAlphaChannel())
+        img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    if (w > box.width() || h > box.height())
+        img = img.scaled(box, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    return img;
+}
+static bool isWebpPath(const QString &path) {
+    return path.endsWith(".webp", Qt::CaseInsensitive);
+}
 static QImage decodeImage(const QString &path, int maxDim) {
+    if (isWebpPath(path)) {
+        QImage img = decodeWebpFast(path, QSize(maxDim, maxDim));
+        if (!img.isNull()) return img;
+    }
     QImageReader r(path);
     r.setAutoTransform(true);
     QSize s = r.size();
@@ -1359,6 +1421,10 @@ static QImage decodeImage(const QString &path, int maxDim) {
 // thread = the 1-2 frame alpha delay). Premultiply here, worker-side:
 // QPixmap::fromImage then copies instead of converting whole frame.
 static QImage decodeImageFit(const QString &path, QSize box) {
+    if (isWebpPath(path)) {
+        QImage img = decodeWebpFast(path, box);
+        if (!img.isNull()) return img;
+    }
     QImageReader r(path);
     r.setAutoTransform(true);
     QSize nat = r.size();
@@ -1746,7 +1812,7 @@ static QImage makeFontThumb(const QString &path, QSize size = QSize(150, 118),
     return img;
 }
 static bool textPreviewDark() {
-    QSettings st("photon", "photon");
+    QSettings &st = appSettings();
     QString mode = st.value("textPreviewTheme", "Auto").toString();
     if (mode == "Dark") return true;
     if (mode == "Light") return false;
@@ -1927,7 +1993,7 @@ static QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = Q
     return out;
 }
 static int thumbSizeSetting() {
-    return QSettings("photon", "photon").value("thumbSize", 168).toInt();
+    return appSettings().value("thumbSize", 168).toInt();
 }
 static bool hasRealAlpha(const QImage &img) {
     if (img.isNull() || !img.hasAlphaChannel()) return false;
@@ -1963,7 +2029,7 @@ static bool sourceMayHaveAlpha(const QString &path) {
     return true; // gif/svg/tif/avif/jxl/heic/kra/...
 }
 static QByteArray toJpeg(const QImage &img) {
-    QSettings st("photon", "photon");
+    QSettings &st = appSettings();
     QString fmt = st.value("thumbFormat", "WEBP").toString();
     int quality = st.value("thumbQuality", 75).toInt();
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
@@ -2523,7 +2589,7 @@ public:
     }
     void toggleInfo() {
         g_previewInfo = !g_previewInfo;
-        QSettings().setValue("previewInfo", g_previewInfo);
+        appSettings().setValue("previewInfo", g_previewInfo);
         updateInfo();
     }
     void updateInfo() {
@@ -3029,7 +3095,7 @@ public:
         endSwap();
         ensureMpv()->setMuted(!g_soundEnabled);
         QSize known = MpvWidget::knownDims(path);
-        bool hwOn = QSettings("photon", "photon").value("hwdec", false).toBool();
+        bool hwOn = appSettings().value("hwdec", false).toBool();
         if (hwOn && known.isEmpty()) {
             // Probe (Deckard ffprobe ~10ms) so tall video never starts
             // VAAPI: hwdec only inside 2048x1152, else software.
@@ -3519,6 +3585,11 @@ struct Entry {
     // label embeddings both exist, so it can't stick at a false 0).
     // QStrings are implicitly shared, so Entry copies stay cheap.
     mutable QString sizeCache, dateCache;
+    // Baked cell (thumb cropped/rounded/checker/badge) + label strip
+    // (shadow text): paint was 30ms/frame on FX-6300, mostly 6x
+    // shadow drawText + smooth scale + rounded clip per cell.
+    mutable QPixmap cellCache, labelCache;
+    mutable QString cellCacheKey, labelCacheKey;
     mutable int adultCache = -1;
     // Filter metadata, computed once per entry.
     QString filterNameLower, filterPathLower, filterExtLower;
@@ -4904,10 +4975,10 @@ private:
 // Root path persisted in QSettings; centroids recomputed from each
 // subfolder's own .photon.pack face records on every run.
 static QString faceDestRoot() {
-    return QSettings("photon", "photon").value("faceDestRoot").toString();
+    return appSettings().value("faceDestRoot").toString();
 }
 static void setFaceDestRoot(const QString &p) {
-    QSettings st("photon", "photon");
+    QSettings &st = appSettings();
     if (p.isEmpty()) st.remove("faceDestRoot");
     else st.setValue("faceDestRoot", QDir::cleanPath(p));
 }
@@ -5385,7 +5456,7 @@ public:
         if (!m_dir.isEmpty()) {
             int mask = 0;
             for (int i = 0; i < 5; ++i) if (m_cats[i]) mask |= (1 << i);
-            QSettings().setValue("folderCats/" + folderKey(m_dir), mask);
+            appSettings().setValue("folderCats/" + folderKey(m_dir), mask);
         }
         if (!m_searchMode && !m_dir.isEmpty()) loadDir(m_dir, false);
     }
@@ -5403,7 +5474,7 @@ public:
         return n.isEmpty() ? path : n;
     }
     void loadFolderCats(const QString &path) {
-        int mask = QSettings().value("folderCats/" + folderKey(path), 31).toInt();
+        int mask = appSettings().value("folderCats/" + folderKey(path), 31).toInt();
         for (int i = 0; i < 5; ++i) m_cats[i] = mask & (1 << i);
     }
     int hiddenTotal() const {
@@ -5465,12 +5536,12 @@ public:
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
         if (!sameDir && !m_dir.isEmpty() && !wasSearch)
-            QSettings("photon", "photon").setValue(
+            appSettings().setValue(
                 "folderScroll/" + folderKey(m_dir), m_offset);
         if (resetScroll) m_pendingQuery.clear();
         if (!sameDir) invalidateIndex();
         loadFolderCats(path); // per-folder type hiding, default show all
-        int sortVal = QSettings().value("folderSort/" + folderKey(path), -1).toInt();
+        int sortVal = appSettings().value("folderSort/" + folderKey(path), -1).toInt();
         if (sortVal >= 0) {
             m_sortMode = SortMode(sortVal / 2);
             m_dirsFirst = sortVal % 2;
@@ -5713,7 +5784,7 @@ public:
                                 g_countCache.remove(e.path);
                             }
                 if (resetScroll && !sameDir)
-                    m_offset = QSettings("photon", "photon")
+                    m_offset = appSettings()
                         .value("folderScroll/" + folderKey(path), 0).toInt();
                 else if (resetScroll) m_offset = 0;
                 if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
@@ -5732,6 +5803,8 @@ public:
                     m_preserveFilterScroll = m_offset;
                     applyFilters(); // fresh listing arrived unfiltered
                 }
+                if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                    qWarning() << "[load] handler" << t.elapsed() << "ms" << path;
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
                     emit status(loadError);
@@ -6176,7 +6249,7 @@ public:
     // (folder or search results). Either or both may be active.
     void setFilter(const QString &query) {
         if (!m_searchMode && !m_dir.isEmpty())
-            QSettings("photon", "photon").setValue(
+            appSettings().setValue(
                 "folderFilter/" + folderKey(m_dir), query.trimmed());
         if (query.trimmed().isEmpty()) { m_dupGroup.clear(); if (m_dupCancel) m_dupCancel->store(true); }
         m_filterQuery = query.trimmed();
@@ -6224,6 +6297,12 @@ public:
     // pending coalescing mean stale keystrokes/hue drags never land.
     // Scoring logic is identical to the old UI-thread loop.
     void applyFilters() {
+        QElapsedTimer filtT; filtT.start();
+        auto filtDbg = [&] {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                qWarning() << "[filter] gui" << filtT.elapsed() << "ms entries"
+                           << m_entries.size() << "base" << m_baseEntries.size();
+        };
         // Merge back thumbnails/colours generated while filtered.
         QHash<QString, int> prevIndex;
         prevIndex.reserve(m_entries.size() * 2);
@@ -6250,10 +6329,44 @@ public:
             m_filterSemWant.clear();
             m_entries = m_baseEntries;
             finishFilterApply(false);
+            filtDbg();
             return;
         }
         if (m_filterRunning) { m_filterPending = true; ++m_filterGen; return; } // cancel stale run
         FilterSpec spec = parseFilterQuery();
+        if (!spec.tokens.isEmpty() && spec.tagTokens.isEmpty() &&
+            spec.semQuery.isEmpty() && !spec.indexedOnly &&
+            m_colorBucket < 0 && !m_simActive && m_dupGroup.isEmpty()) {
+            auto compiled = compileFilterTokens(spec.tokens);
+            QVector<Entry> result;
+            for (Entry &e : m_baseEntries) {
+                if (filterScoreEntry(e, compiled) > 0) { result.push_back(e); continue; }
+                if (!e.ocrText.isEmpty()) {
+                    bool all = true;
+                    for (const QString &t : spec.tokens)
+                        if (!e.ocrText.contains(t)) { all = false; break; }
+                    if (all) result.push_back(e);
+                }
+            }
+            bool semFallback = result.isEmpty() && !m_filterQuery.contains(' ') &&
+                m_filterQuery.size() >= 3 && !m_filterQuery.contains(':') &&
+                m_filterForceSem != m_filterQuery;
+            if (!semFallback) {
+                ++m_filterGen;
+                m_filterSemWant.clear();
+                m_entries = std::move(result);
+                emit status(QString("Filter \"%1\": %2 of %3 shown")
+                                .arg(m_filterQuery).arg(m_entries.size())
+                                .arg(m_baseEntries.size()));
+                finishFilterApply(true);
+                filtDbg();
+                return;
+            }
+            m_filterForceSem = m_filterQuery;
+            emit status(QString("No name matches for \"%1\" — searching meaning…")
+                            .arg(m_filterQuery));
+            spec = parseFilterQuery(); // now with semQuery
+        }
         QVector<float> semEmb;
         bool semPending = false;
         if (!spec.semQuery.isEmpty()) {
@@ -6285,6 +6398,7 @@ public:
         const QString simRefPath = m_simRefPath;
         const QHash<QString, int> dupGroup = m_dupGroup;
         QHash<QString, SimDesc> simCache = m_simCache;
+        filtDbg();
         m_queryPool.start([this, gen, spec, semEmb, semPending, base, thumbImages,
                            colorBucket, colorMinFrac, colorName, filterQuery,
                            simActive, simDesc, simDino, simClip, simRefPath,
@@ -6950,7 +7064,7 @@ protected:
         m_sortMode = mode;
         m_dirsFirst = dirsFirst;
         if (!m_dir.isEmpty())
-            QSettings().setValue("folderSort/" + folderKey(m_dir),
+            appSettings().setValue("folderSort/" + folderKey(m_dir),
                                  int(mode) * 2 + (dirsFirst ? 1 : 0));
         if (!m_searchMode) loadDir(m_dir, false);
     }
@@ -7051,108 +7165,129 @@ protected:
             }
             if (m_grid) {
                 QRect box = r;
-                if (!g_iconsEnabled) {
+                if (!g_iconsEnabled || e.thumb.isNull()) {
                     drawFormatIcon(p, box, e);
-                } else if (!e.thumb.isNull() && e.isDir) {
-                    // Montage clipped into a folder silhouette: tab + body,
-                    // with a darker folder plate peeking out behind.
-                    QRect body = box.adjusted(5, 16, -5, -5);
-                    QPainterPath shape;
-                    shape.addRoundedRect(body, 6, 6);
-                    QPainterPath tab;
-                    tab.addRoundedRect(QRect(body.x(), box.y() + 5, body.width() * 45 / 100, 18), 5, 5);
-                    shape = shape.united(tab);
-                    p.save();
-                    p.translate(3, -3);
-                    p.setPen(Qt::NoPen);
-                    p.setBrush(QColor(196, 144, 44));
-                    p.drawPath(shape);
-                    p.restore();
-                    QSize s = e.thumb.size().scaled(body.size(), Qt::KeepAspectRatioByExpanding);
-                    QRect tr(QPoint(body.center().x() - s.width() / 2, body.center().y() - s.height() / 2), s);
-                    p.save();
-                    p.setClipPath(shape);
-                    p.drawPixmap(tr, e.thumb);
-                    p.restore();
-                    p.setPen(QPen(QColor(240, 190, 80), 2));
-                    p.setBrush(Qt::NoBrush);
-                    p.drawPath(shape);
-                } else if (!e.thumb.isNull() && e.kind == Kind::Text) {
-                    // Page silhouette with folded corner: reads as a document.
-                    QRect body = box.adjusted(10, 4, -10, -4);
-                    int fold = 22;
-                    QPainterPath shape;
-                    shape.moveTo(body.topLeft());
-                    shape.lineTo(body.right() - fold, body.top());
-                    shape.lineTo(body.right(), body.top() + fold);
-                    shape.lineTo(body.right(), body.bottom());
-                    shape.lineTo(body.bottomLeft());
-                    shape.closeSubpath();
-                    QSize s = e.thumb.size().scaled(body.size(), Qt::KeepAspectRatioByExpanding);
-                    QRect tr(QPoint(body.center().x() - s.width() / 2,
-                                    body.center().y() - s.height() / 2), s);
-                    p.save();
-                    p.setClipPath(shape);
-                    p.drawPixmap(tr, e.thumb);
-                    p.restore();
-                    p.setPen(QPen(QColor(170, 180, 195), 2));
-                    p.setBrush(Qt::NoBrush);
-                    p.drawPath(shape);
-                    QPainterPath flap;
-                    flap.moveTo(body.right() - fold, body.top());
-                    flap.lineTo(body.right() - fold, body.top() + fold);
-                    flap.lineTo(body.right(), body.top() + fold);
-                    p.setBrush(QColor(170, 180, 195, 90));
-                    p.drawPath(flap);
-                } else if (!e.thumb.isNull()) {
-                    // Fill the cell (crop overflow) — minimal blank space.
-                    // Selected items shrink inward a tinge to pop.
-                    QRect box2 = m_selection.contains(i) ? box.adjusted(5, 5, -5, -5) : box;
-                    QSize s = e.thumb.size().scaled(box2.size(), Qt::KeepAspectRatioByExpanding);
-                    QRect tr(QPoint(box2.center().x() - s.width() / 2, box2.center().y() - s.height() / 2), s);
-                    p.save();
-                    QPainterPath clip;
-                    clip.addRoundedRect(box2, 8, 8);
-                    p.setClipPath(clip);
-                    if (e.thumb.hasAlphaChannel()) {
-                        // Checkerboard sells transparency: one tiled-brush
-                        // fill anchored to the VIEWPORT (brush origin 0,0
-                        // in widget coords; cells already carry -m_offset),
-                        // so pattern stays still while icons scroll over it.
-                        static const QBrush checker = [] {
-                            QPixmap tile(20, 20);
-                            tile.fill(QColor(235, 235, 235));
-                            QPainter tp(&tile);
-                            tp.fillRect(10, 0, 10, 10, QColor(170, 170, 170));
-                            tp.fillRect(0, 10, 10, 10, QColor(170, 170, 170));
-                            return QBrush(tile);
-                        }();
-                        p.setBrushOrigin(0, 0);
-                        p.fillRect(box2, checker);
-                    }
-                    if (g_blurAdult && entryAdultBlur(e)) {
-                        QPixmap step = e.thumb.scaled(48, 36, Qt::IgnoreAspectRatio,
-                                                      Qt::SmoothTransformation);
-                        step = step.scaled(16, 12, Qt::IgnoreAspectRatio,
-                                           Qt::SmoothTransformation);
-                        p.setRenderHint(QPainter::SmoothPixmapTransform);
-                        p.drawPixmap(box2, step);
-                    } else p.drawPixmap(tr, e.thumb);
-                    p.restore();
-                    if (e.kind == Kind::Video) {
-                        p.save();
-                        p.setRenderHint(QPainter::Antialiasing, true);
-                        p.setBrush(QColor(0, 0, 0, 110)); p.setPen(Qt::NoPen);
-                        p.drawEllipse(box.center(), 19, 19);
-                        p.setBrush(QColor(255, 255, 255, 200));
-                        QPolygonF tri;
-                        QPointF c = box.center();
-                        tri << c + QPointF(-6, -10) << c + QPointF(-6, 10) << c + QPointF(11, 0);
-                        p.drawPolygon(tri);
-                        p.restore();
-                    }
                 } else {
-                    drawFormatIcon(p, box, e);
+                    // Baked cell: crop/round/checker/badge rendered
+                    // once per thumb, painted 1:1 after. Per-frame
+                    // smooth scale + rounded clip + shadow text was
+                    // 30ms/frame on the FX-6300.
+                    const bool blur = g_blurAdult && entryAdultBlur(e);
+                    QString key = QString::number(e.thumb.cacheKey()) +
+                        QChar(0x1f) + QString::number(int(e.kind)) +
+                        (e.isDir ? "d" : "") + (blur ? "b" : "") +
+                        (g_thumbSmooth ? "s" : "");
+                    if (e.cellCacheKey != key || e.cellCache.isNull()) {
+                        QPixmap cell(150, 118);
+                        cell.fill(Qt::transparent);
+                        QPainter cp(&cell);
+                        cp.setRenderHint(QPainter::SmoothPixmapTransform,
+                                         g_thumbSmooth);
+                        QRect cb(0, 0, 150, 118);
+                        if (e.isDir) {
+                            // Montage in folder silhouette + plate behind.
+                            QRect body = cb.adjusted(5, 16, -5, -5);
+                            QPainterPath shape;
+                            shape.addRoundedRect(body, 6, 6);
+                            QPainterPath tab;
+                            tab.addRoundedRect(QRect(body.x(), cb.y() + 5,
+                                body.width() * 45 / 100, 18), 5, 5);
+                            shape = shape.united(tab);
+                            cp.save();
+                            cp.translate(3, -3);
+                            cp.setPen(Qt::NoPen);
+                            cp.setBrush(QColor(196, 144, 44));
+                            cp.drawPath(shape);
+                            cp.restore();
+                            QSize sz = e.thumb.size().scaled(body.size(),
+                                Qt::KeepAspectRatioByExpanding);
+                            QRect tr(QPoint(body.center().x() - sz.width() / 2,
+                                            body.center().y() - sz.height() / 2), sz);
+                            cp.save();
+                            cp.setClipPath(shape);
+                            cp.drawPixmap(tr, e.thumb);
+                            cp.restore();
+                            cp.setPen(QPen(QColor(240, 190, 80), 2));
+                            cp.setBrush(Qt::NoBrush);
+                            cp.drawPath(shape);
+                        } else if (e.kind == Kind::Text) {
+                            // Page silhouette with folded corner.
+                            QRect body = cb.adjusted(10, 4, -10, -4);
+                            int fold = 22;
+                            QPainterPath shape;
+                            shape.moveTo(body.topLeft());
+                            shape.lineTo(body.right() - fold, body.top());
+                            shape.lineTo(body.right(), body.top() + fold);
+                            shape.lineTo(body.right(), body.bottom());
+                            shape.lineTo(body.bottomLeft());
+                            shape.closeSubpath();
+                            QSize sz = e.thumb.size().scaled(body.size(),
+                                Qt::KeepAspectRatioByExpanding);
+                            QRect tr(QPoint(body.center().x() - sz.width() / 2,
+                                            body.center().y() - sz.height() / 2), sz);
+                            cp.save();
+                            cp.setClipPath(shape);
+                            cp.drawPixmap(tr, e.thumb);
+                            cp.restore();
+                            cp.setPen(QPen(QColor(170, 180, 195), 2));
+                            cp.setBrush(Qt::NoBrush);
+                            cp.drawPath(shape);
+                            QPainterPath flap;
+                            flap.moveTo(body.right() - fold, body.top());
+                            flap.lineTo(body.right() - fold, body.top() + fold);
+                            flap.lineTo(body.right(), body.top() + fold);
+                            cp.setBrush(QColor(170, 180, 195, 90));
+                            cp.drawPath(flap);
+                        } else {
+                            QSize sz = e.thumb.size().scaled(cb.size(),
+                                Qt::KeepAspectRatioByExpanding);
+                            QRect tr(QPoint(cb.center().x() - sz.width() / 2,
+                                            cb.center().y() - sz.height() / 2), sz);
+                            cp.save();
+                            QPainterPath clip;
+                            clip.addRoundedRect(cb, 8, 8);
+                            cp.setClipPath(clip);
+                            if (e.thumb.hasAlphaChannel()) {
+                                static const QBrush checker = [] {
+                                    QPixmap tile(20, 20);
+                                    tile.fill(QColor(235, 235, 235));
+                                    QPainter tp(&tile);
+                                    tp.fillRect(10, 0, 10, 10, QColor(170, 170, 170));
+                                    tp.fillRect(0, 10, 10, 10, QColor(170, 170, 170));
+                                    return QBrush(tile);
+                                }();
+                                cp.fillRect(cb, checker);
+                            }
+                            if (blur) {
+                                QPixmap step = e.thumb.scaled(48, 36,
+                                    Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+                                step = step.scaled(16, 12, Qt::IgnoreAspectRatio,
+                                                   Qt::SmoothTransformation);
+                                cp.setRenderHint(QPainter::SmoothPixmapTransform);
+                                cp.drawPixmap(cb, step);
+                            } else cp.drawPixmap(tr, e.thumb);
+                            cp.restore();
+                            if (e.kind == Kind::Video) {
+                                cp.setRenderHint(QPainter::Antialiasing, true);
+                                cp.setBrush(QColor(0, 0, 0, 110));
+                                cp.setPen(Qt::NoPen);
+                                cp.drawEllipse(cb.center(), 19, 19);
+                                cp.setBrush(QColor(255, 255, 255, 200));
+                                QPolygonF tri;
+                                QPointF c = cb.center();
+                                tri << c + QPointF(-6, -10) << c + QPointF(-6, 10)
+                                    << c + QPointF(11, 0);
+                                cp.drawPolygon(tri);
+                            }
+                        }
+                        e.cellCache = cell;
+                        e.cellCacheKey = key;
+                    }
+                    // Selected shrinks inward a tinge to pop (few cells).
+                    if (m_selection.contains(i))
+                        p.drawPixmap(box.adjusted(5, 5, -5, -5), e.cellCache);
+                    else
+                        p.drawPixmap(box.topLeft(), e.cellCache);
                 }
                 if (e.faceChecked) { // cyan halo: face-checked (sanity)
                     p.setPen(Qt::NoPen);
@@ -7165,30 +7300,9 @@ protected:
                     p.setBrush(both ? QColor(255, 80, 180) : QColor(255, 80, 180, 110));
                     p.drawEllipse(QPoint(r.right() - 9, r.top() + 9), 5, 5);
                 }
-                // Name + size overlaid on the preview itself (hover shows it clear).
-                QRect strip(r.x(), r.bottom() - 13, r.width(), 14);
-                // Tint from the image's own average tone, darkened (cached per entry).
-                QColor tint(0, 0, 0);
-                if (!e.thumb.isNull()) {
-                    if (!e.tintCached) {
-                        QImage tiny = e.thumb.scaled(8, 8, Qt::IgnoreAspectRatio,
-                                                     Qt::SmoothTransformation).toImage();
-                        long rr = 0, gg = 0, bb = 0;
-                        for (int y = 4; y < 8; ++y)
-                            for (int x = 0; x < 8; ++x) {
-                                QColor c = tiny.pixelColor(x, y);
-                                rr += c.red(); gg += c.green(); bb += c.blue();
-                            }
-                        e.tintCache = QColor(int(rr / 32 * 0.35), int(gg / 32 * 0.35),
-                                             int(bb / 32 * 0.35));
-                        e.tintCached = true;
-                    }
-                    tint = e.tintCache;
-                }
+                // Name + size overlaid; shadow text baked once per
+                // label state (was 6 drawText/cell/frame).
                 bool sel = m_selection.contains(i);
-                p.setPen(sel ? palette().highlight().color()
-                             : QColor(255, 255, 255,
-                                      e.isDir ? 255 : (i == m_hover ? 255 : 64)));
                 QString meta;
                 if (e.isDir || m_showSize) { // folder count always shown
                     if (e.isDir)
@@ -7197,32 +7311,46 @@ protected:
                              : QString("%1 file%2").arg(QLocale().toString(e.dirCount)).arg(e.dirCount == 1 ? "" : "s");
                     else meta = entrySizeText(e);
                 }
-                int metaW = meta.isEmpty() ? 0 : p.fontMetrics().horizontalAdvance(meta) + 8;
-                auto shadowText = [&](QRect rect, int align, const QString &txt, QColor fg) {
-                    QColor sh(0, 0, 0, qMin(200, fg.alpha()));
-                    p.setPen(sh);
-                    p.drawText(rect.translated(1, 1), align, txt); // down-right: strong
-                    p.setPen(QColor(0, 0, 0, 14));
-                    for (QPoint o : {QPoint(-1,-1),QPoint(1,-1),
-                                     QPoint(-1,1),QPoint(1,1)})
-                        p.drawText(rect.translated(o), align, txt); // outline: faint
-                    p.setPen(fg);
-                    p.drawText(rect, align, txt);
-                };
                 QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
-                shadowText(QRect(r.x() + 4, r.bottom() - 15, r.width() - metaW - 6, 15),
-                           Qt::AlignLeft | Qt::AlignVCenter,
-                           p.fontMetrics().elidedText(displayName(e), Qt::ElideMiddle, r.width() - metaW - 6),
-                           nameFg);
-                if (!meta.isEmpty()) {
-                    QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
-                        : !g_iconsEnabled ? QColor(255, 255, 255, 255)
-                        : QColor(255, 255, 255, e.isDir ? 230 : 180);
-                    shadowText(QRect(r.right() - metaW, r.bottom() - 15, metaW - 4, 15),
-                               Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
+                QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
+                    : !g_iconsEnabled ? QColor(255, 255, 255, 255)
+                    : QColor(255, 255, 255, e.isDir ? 230 : 180);
+                QString lkey = displayName(e) + QChar(0x1f) + meta +
+                    QChar(0x1f) + QString::number(nameFg.rgba()) +
+                    QChar(0x1f) + QString::number(metaFg.rgba()) +
+                    QChar(0x1f) + p.font().family() +
+                    QString::number(p.font().pointSizeF());
+                if (e.labelCacheKey != lkey || e.labelCache.isNull()) {
+                    QPixmap strip(r.width(), 15);
+                    strip.fill(Qt::transparent);
+                    QPainter lp(&strip);
+                    lp.setFont(p.font());
+                    int metaW = meta.isEmpty() ? 0
+                        : lp.fontMetrics().horizontalAdvance(meta) + 8;
+                    auto shadowText = [&](QRect rect, int align,
+                                          const QString &txt, QColor fg) {
+                        lp.setPen(QColor(0, 0, 0, qMin(200, fg.alpha())));
+                        lp.drawText(rect.translated(1, 1), align, txt);
+                        lp.setPen(QColor(0, 0, 0, 14));
+                        for (QPoint o : {QPoint(-1,-1),QPoint(1,-1),
+                                         QPoint(-1,1),QPoint(1,1)})
+                            lp.drawText(rect.translated(o), align, txt);
+                        lp.setPen(fg);
+                        lp.drawText(rect, align, txt);
+                    };
+                    shadowText(QRect(4, 0, r.width() - metaW - 6, 15),
+                        Qt::AlignLeft | Qt::AlignVCenter,
+                        lp.fontMetrics().elidedText(displayName(e),
+                            Qt::ElideMiddle, r.width() - metaW - 6), nameFg);
+                    if (!meta.isEmpty())
+                        shadowText(QRect(r.width() - metaW, 0, metaW - 4, 15),
+                            Qt::AlignRight | Qt::AlignVCenter, meta, metaFg);
+                    e.labelCache = strip;
+                    e.labelCacheKey = lkey;
                 }
+                p.drawPixmap(r.x(), r.bottom() - 15, e.labelCache);
                 if (m_selection.contains(i) || i == m_selected) {
                     bool multi = m_selection.size() > 1;
                     // Glow (multi only): screen/add image with itself,
@@ -7819,7 +7947,7 @@ protected:
     }
     void saveFolderIdx() {
         if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty())
-            QSettings().setValue("folderPreviewIdx/" + folderKey(m_folderPreviewDir),
+            appSettings().setValue("folderPreviewIdx/" + folderKey(m_folderPreviewDir),
                                  m_folderIdx);
     }
     void scanFolderFiles(const QString &dir) {
@@ -7934,7 +8062,7 @@ protected:
                 m_folderPreviewDir = e.path;
                 m_folderFiles.clear(); m_folderThumbs.clear();
                 m_folderPack = PreviewPack();
-                m_folderIdx = QSettings().value(
+                m_folderIdx = appSettings().value(
                     "folderPreviewIdx/" + folderKey(e.path), 0).toInt();
                 // Bounded, name-only scan (see scanFolderFiles).
                 scanFolderFiles(e.path);
@@ -8177,7 +8305,7 @@ protected:
         if (barHeight() > 0 && ev->pos().y() < barHeight() &&
             ev->button() == Qt::LeftButton) {
             for (int i = 0; i < 5; ++i) m_cats[i] = true;
-            QSettings().remove("folderCats/" + folderKey(m_dir));
+            appSettings().remove("folderCats/" + folderKey(m_dir));
             if (m_hiddenDotFiles > 0) m_showHiddenFiles = true;
             if (m_hiddenDotFolders > 0) m_showHiddenFolders = true;
             loadDir(m_dir, false);
@@ -10872,7 +11000,7 @@ public:
     explicit MainWindow(const QString &startDir) {
         setWindowTitle("Photon");
         resize(1280, 820);
-        QSettings settings("photon", "photon");
+        QSettings &settings = appSettings();
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
@@ -10895,6 +11023,7 @@ public:
         m_showSize = settings.value("showSize", true).toBool();
         m_hideExt = settings.value("hideExt", false).toBool();
 
+        dbgBoot("ctor settings");
         m_searchEdit = new QLineEdit(this);
         m_searchEdit->setPlaceholderText("Search names… (Ctrl+F)");
         m_searchEdit->setMinimumWidth(180);
@@ -11003,6 +11132,10 @@ public:
         auto *memTimer = new QTimer(this);
         connect(memTimer, &QTimer::timeout, this, [this] { refreshMemory(); });
         memTimer->start(3000);
+        auto *settingsTimer = new QTimer(this);
+        connect(settingsTimer, &QTimer::timeout, this,
+                [] { appSettings().sync(); });
+        settingsTimer->start(10000);
         auto *modelTimer = new QTimer(this);
         connect(modelTimer, &QTimer::timeout, this, [this] { maybeUnloadModels(); });
         modelTimer->start(30000); // unload models: indexing off / 5min idle
@@ -11011,7 +11144,9 @@ public:
         m_embLabel->setToolTip("Embedding indexing progress");
         m_embLabel->installEventFilter(this);
         m_embLabel->hide();
+        dbgBoot("ctor widgets");
         buildMenus();
+        dbgBoot("ctor menus");
         applyTheme(settings.value("theme", "System").toString());
         qApp->installEventFilter(this);
         auto *previewGuard = new QTimer(this);
@@ -11042,6 +11177,7 @@ public:
         // A folder argument must open that folder: previously a
         // non-home startDir added no tab at all, leaving a totally
         // empty window (no tab at all).
+        dbgBoot("ctor pre-tab");
         if (startDir != QDir::homePath())
             addTab(startDir);
         else if (!restoreSession())
@@ -11054,11 +11190,12 @@ public:
             if (view()) view()->queueEmbeddings();
         });
         if (qEnvironmentVariableIsSet("PHOTON_SPLIT")) toggleSplit();
+        dbgBoot("ctor tab");
         for (QPushButton *b : findChildren<QPushButton *>())
             b->setFocusPolicy(Qt::NoFocus);
     }
     bool restoreSession() {
-        QSettings settings("photon", "photon");
+        QSettings &settings = appSettings();
         QStringList left = settings.value("session/left").toStringList();
         QStringList right = settings.value("session/right").toStringList();
         if (left.isEmpty()) return false;
@@ -11084,7 +11221,7 @@ public:
         return true;
     }
     void saveSession() {
-        QSettings settings("photon", "photon");
+        QSettings &settings = appSettings();
         settings.setAtomicSyncRequired(false); // close path: no fsync dance
         auto dirsOf = [](QTabWidget *tw) {
             QStringList out;
@@ -11596,6 +11733,11 @@ public:
         return t;
     }
     void syncChrome() {
+        // setStyleSheet repolishes the whole tab subtree; syncChrome
+        // runs on every navigate, so only restyle on active-pane flip.
+        static QTabWidget *styledActive = nullptr;
+        const bool restyle = styledActive != m_activeTabs;
+        if (restyle) styledActive = m_activeTabs;
         if (m_splitBtn && m_tabs2) {
             QSignalBlocker b(m_splitBtn);
             m_splitBtn->setChecked(!m_tabs2->isHidden());
@@ -11603,7 +11745,7 @@ public:
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw) continue;
             bool active = (tw == m_activeTabs);
-            tw->setStyleSheet(
+            if (restyle) tw->setStyleSheet(
                 "QTabBar::tab{height:20px;padding:1px 8px;}"
                 "QTabBar::close-button{width:14px;height:14px;}" +
                 QString(active
@@ -11619,7 +11761,8 @@ public:
             if (auto *v = static_cast<FileView *>(tw->currentWidget()))
                 dirs << v->dir();
         }
-        setWindowTitle(composeTitle(dirs, m_ramText));
+        QString title = composeTitle(dirs, m_ramText);
+        if (title != windowTitle()) setWindowTitle(title);
         if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
     }
 protected:
@@ -11746,7 +11889,7 @@ protected:
 private:
     void setIconsEnabled(bool on) {
         g_iconsEnabled = on;
-        QSettings("photon", "photon").setValue("iconsEnabled", on);
+        appSettings().setValue("iconsEnabled", on);
         if (m_iconsBtn) {
             QSignalBlocker b(m_iconsBtn);
             m_iconsBtn->setChecked(on);
@@ -11761,7 +11904,7 @@ private:
     }
     void setHwDecode(bool on) {
         // mpv reads this on each new file (playFile); default off (R9 VAAPI).
-        QSettings("photon", "photon").setValue("hwdec", on);
+        appSettings().setValue("hwdec", on);
         if (m_hwBtn) {
             QSignalBlocker b(m_hwBtn);
             m_hwBtn->setChecked(on);
@@ -11816,7 +11959,7 @@ private:
             QDialog dlg(this);
             dlg.setWindowTitle("Preview Image Settings");
             auto *form = new QFormLayout(&dlg);
-            QSettings st("photon", "photon");
+            QSettings &st = appSettings();
             auto *size = new QSpinBox(&dlg);
             size->setRange(64, 512); size->setSuffix(" px");
             size->setValue(st.value("thumbSize", 168).toInt());
@@ -11865,7 +12008,7 @@ private:
             form->addRow("Pause between files (cooldown):", pause);
             auto *threads = new QSpinBox(&dlg);
             threads->setRange(0, 16);
-            threads->setValue(QSettings("photon", "photon").value("indexThreads", 3).toInt());
+            threads->setValue(appSettings().value("indexThreads", 3).toInt());
             threads->setToolTip("0 = all cores. Applies after restart or model re-download.");
             form->addRow("Indexing threads (0 = all):", threads);
             auto *decode = new QComboBox(&dlg);
@@ -11895,7 +12038,7 @@ private:
             g_indexDecodeSize = decode->currentText().toInt();
             setVariants(QStringList{"s0", "s2", "b"}[clip->currentIndex()],
                         dino->currentIndex() == 0 ? "s" : "b");
-            QSettings settings("photon", "photon");
+            QSettings &settings = appSettings();
             settings.setValue("indexPauseMs", g_indexPauseMs.load());
             settings.setValue("indexThreads", threads->value());
             settings.setValue("indexDecodeSize", g_indexDecodeSize.load());
@@ -12231,7 +12374,7 @@ private:
         QMenu *viewMenu = menuBar()->addMenu("&View");
         auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
             m_grid = !m_grid;
-            QSettings("photon", "photon").setValue("grid", m_grid);
+            appSettings().setValue("grid", m_grid);
             forEachView([this](FileView *fv) { fv->setGridMode(m_grid); });
         });
         gridAct->setCheckable(true); gridAct->setChecked(m_grid);
@@ -12244,32 +12387,32 @@ private:
         connect(hiddenAct, &QAction::triggered, this, [this, hiddenAct, hiddenDirAct] {
             bool on = !(m_showHiddenFiles && m_showHiddenFolders);
             m_showHiddenFiles = m_showHiddenFolders = on;
-            QSettings("photon", "photon").setValue("showHiddenFiles", on);
-            QSettings("photon", "photon").setValue("showHiddenFolders", on);
+            appSettings().setValue("showHiddenFiles", on);
+            appSettings().setValue("showHiddenFolders", on);
             hiddenAct->setChecked(on); hiddenDirAct->setChecked(on);
             forEachView([on](FileView *fv) { fv->setShowHidden(on); });
         });
         connect(hiddenDirAct, &QAction::triggered, this, [this, hiddenDirAct] {
             m_showHiddenFolders = !m_showHiddenFolders;
-            QSettings("photon", "photon").setValue("showHiddenFolders", m_showHiddenFolders);
+            appSettings().setValue("showHiddenFolders", m_showHiddenFolders);
             hiddenDirAct->setChecked(m_showHiddenFolders);
             forEachView([this](FileView *fv) { fv->setShowHiddenFolders(m_showHiddenFolders); });
         });
         auto *sizeAct = viewMenu->addAction("Show File Size", this, [this] {
             m_showSize = !m_showSize;
-            QSettings("photon", "photon").setValue("showSize", m_showSize);
+            appSettings().setValue("showSize", m_showSize);
             forEachView([this](FileView *fv) { fv->setShowSize(m_showSize); });
         });
         sizeAct->setCheckable(true); sizeAct->setChecked(m_showSize);
         auto *extAct = viewMenu->addAction("Hide File Extensions", this, [this] {
             m_hideExt = !m_hideExt;
-            QSettings("photon", "photon").setValue("hideExt", m_hideExt);
+            appSettings().setValue("hideExt", m_hideExt);
             forEachView([this](FileView *fv) { fv->setHideExt(m_hideExt); });
         });
         extAct->setCheckable(true); extAct->setChecked(m_hideExt);
         auto *sidecarAct = viewMenu->addAction("Sidecar Preview Pack", this, [this] {
             g_sidecarEnabled = !g_sidecarEnabled;
-            QSettings("photon", "photon").setValue("sidecar", g_sidecarEnabled);
+            appSettings().setValue("sidecar", g_sidecarEnabled);
         });
         sidecarAct->setCheckable(true); sidecarAct->setChecked(g_sidecarEnabled);
         QAction *blurAct = viewMenu->addAction("Blur Adult (CLIP guess)");
@@ -12277,7 +12420,7 @@ private:
         blurAct->setChecked(g_blurAdult);
         connect(blurAct, &QAction::toggled, this, [this](bool on) {
             g_blurAdult = on;
-            QSettings("photon", "photon").setValue("blurAdult", on);
+            appSettings().setValue("blurAdult", on);
             forEachView([](FileView *fv) { fv->update(); });
         });
         m_iconsAct = viewMenu->addAction("Icons", QKeySequence("F3"));
@@ -12288,7 +12431,7 @@ private:
         });
         m_hwAct = viewMenu->addAction("Hardware Video Decode");
         m_hwAct->setCheckable(true);
-        m_hwAct->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
+        m_hwAct->setChecked(appSettings().value("hwdec", false).toBool());
         connect(m_hwAct, &QAction::toggled, this, [this](bool on) {
             setHwDecode(on);
         });
@@ -12298,7 +12441,7 @@ private:
         fillAct->setChecked(g_previewFill);
         connect(fillAct, &QAction::toggled, this, [this](bool on) {
             g_previewFill = on;
-            QSettings().setValue("previewFill", on);
+            appSettings().setValue("previewFill", on);
             forEachView([](FileView *fv) { fv->resetPreviewState(); });
         });
         QAction *boundsAct = viewMenu->addAction("Bound Preview to Window");
@@ -12306,7 +12449,7 @@ private:
         boundsAct->setChecked(g_previewWindowBounds);
         connect(boundsAct, &QAction::toggled, this, [this](bool on) {
             g_previewWindowBounds = on;
-            QSettings().setValue("previewWindowBounds", on);
+            appSettings().setValue("previewWindowBounds", on);
             // Hard reset; next hover uses new bounds, clean state.
             forEachView([](FileView *fv) { fv->resetPreviewState(); });
         });
@@ -12315,14 +12458,14 @@ private:
         infoAct->setChecked(g_previewInfo);
         connect(infoAct, &QAction::toggled, this, [](bool on) {
             g_previewInfo = on;
-            QSettings().setValue("previewInfo", on);
+            appSettings().setValue("previewInfo", on);
         });
         QAction *scrollAct = viewMenu->addAction("Scroll Bars");
         scrollAct->setCheckable(true);
         scrollAct->setChecked(g_scrollBars);
         connect(scrollAct, &QAction::toggled, this, [this](bool on) {
             g_scrollBars = on;
-            QSettings("photon", "photon").setValue("scrollBars", on);
+            appSettings().setValue("scrollBars", on);
             forEachView([on](FileView *fv) { fv->setScrollBarsVisible(on); });
         });
         viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
@@ -12334,10 +12477,10 @@ private:
             auto *act = themeMenu->addAction(name);
             act->setCheckable(true);
             themeGroup->addAction(act);
-            if (QSettings("photon", "photon").value("theme", "System").toString() == name)
+            if (appSettings().value("theme", "System").toString() == name)
                 act->setChecked(true);
             connect(act, &QAction::triggered, this, [this, name] {
-                QSettings("photon", "photon").setValue("theme", name);
+                appSettings().setValue("theme", name);
                 applyTheme(name);
             });
         }
@@ -12364,7 +12507,7 @@ private:
             soundBtn->setText(on ? "🔊" : "🔇");
             soundBtn->setToolTip(on ? "Sound — preview audio on"
                                     : "Muted — preview audio off");
-            QSettings("photon", "photon").setValue("sound", on);
+            appSettings().setValue("sound", on);
         });
         auto *indexBtn = new QPushButton("🧠", this);
         indexBtn->setObjectName("indexBtn");
@@ -12377,7 +12520,7 @@ private:
         connect(indexBtn, &QPushButton::toggled, this, [this, indexBtn](bool on) {
             g_indexingEnabled = on;
             indexBtn->setToolTip(on ? "Indexing" : "Indexing off");
-            QSettings("photon", "photon").setValue("indexingEnabled", on);
+            appSettings().setValue("indexingEnabled", on);
             forEachView([on](FileView *fv) {
                 if (on) fv->queueEmbeddings(); else fv->stopIndexing();
             });
@@ -12396,7 +12539,7 @@ private:
         m_hwBtn = new QPushButton("⚡️", this);
         m_hwBtn->setObjectName("hwBtn");
         m_hwBtn->setCheckable(true);
-        m_hwBtn->setChecked(QSettings("photon", "photon").value("hwdec", false).toBool());
+        m_hwBtn->setChecked(appSettings().value("hwdec", false).toBool());
         m_hwBtn->setFlat(true);
         m_hwBtn->setFocusPolicy(Qt::NoFocus);
         m_hwBtn->setToolTip(m_hwBtn->isChecked() ? "Hardware Video Decode"
@@ -12539,6 +12682,7 @@ int main(int argc, char **argv) {
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
             return runPackLockChild(argc, argv, i);
     QApplication app(argc, argv);
+    dbgBoot("app created");
     QCoreApplication::setOrganizationName("photon");
     QCoreApplication::setApplicationName("photon");
     // libmpv requires C numeric locale; QApplication resets locale from the
@@ -13218,7 +13362,7 @@ int main(int argc, char **argv) {
             bool autoSkipped = false;
             QElapsedTimer t; t.start();
             while (t.elapsed() < 3000) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 int infoReady = 0;
                 for (QLabel *l : dlg.findChildren<QLabel *>())
                     if (l->text().contains("incoming:")) ++infoReady;
@@ -13255,7 +13399,7 @@ int main(int argc, char **argv) {
             auto pumpUntil = [](auto pred, int ms) {
                 QElapsedTimer t; t.start();
                 while (t.elapsed() < ms) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     if (pred()) return true;
                     QThread::msleep(5);
                 }
@@ -13422,7 +13566,7 @@ int main(int argc, char **argv) {
             pv.setAnchor(winRect);
             pv.showImage(img, QPixmap(), winRect.center());
             for (int i = 0; i < 200 && !pv.hasContent(); ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 QThread::msleep(5);
             }
             bool rebound = pv.parentWidget() == &host && pv.isVisible() &&
@@ -13463,7 +13607,7 @@ int main(int argc, char **argv) {
                 apv.setAnchor(pwin);
                 apv.showImage(small, QPixmap(), pwin.topLeft() + QPoint(40, 40));
                 for (int i = 0; i < 200 && !apv.hasContent(); ++i) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     QThread::msleep(5);
                 }
                 auto sample = [&] {
@@ -13508,7 +13652,7 @@ int main(int argc, char **argv) {
             QDir().mkpath(d1); QDir().mkpath(d2);
             QImage im(64, 64, QImage::Format_RGB32); im.fill(Qt::red);
             im.save(d1 + "/a.png"); im.save(d2 + "/b.png");
-            QSettings st("photon", "photon");
+            QSettings &st = appSettings();
             auto oldL = st.value("session/left"), oldR = st.value("session/right");
             auto oldSizes = st.value("session/splitSizes");
             st.setValue("session/left", QStringList{d1});
@@ -13533,7 +13677,7 @@ int main(int argc, char **argv) {
                 // split must be judged by isHidden(), not isVisible().
                 win.hide();
                 win.saveSession();
-                QSettings st2("photon", "photon");
+                QSettings &st2 = appSettings();
                 splitRestored = splitRestored &&
                     st2.value("session/right").toStringList().contains(d2);
             }
@@ -13561,7 +13705,7 @@ int main(int argc, char **argv) {
             va.show(); vb.show();
             va.navigate(d1); vb.navigate(d2);
             for (int i = 0; i < 200 && (va.entryCount() < 1 || vb.entryCount() < 1); ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 QThread::msleep(5);
             }
             bool crossed = false;
@@ -13644,7 +13788,7 @@ int main(int argc, char **argv) {
             FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
             v.navigate(fd);
             for (int i = 0; i < 200 && v.entryCount() < 1; ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 QThread::msleep(5);
             }
             bool savedFill = g_previewFill; g_previewFill = false;
@@ -13697,7 +13841,7 @@ int main(int argc, char **argv) {
             bool badgeShrink = false;
             if (v.previewPtr()->isVisible()) {
                 for (int i = 0; i < 200; ++i) { // decode landed?
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     QImage c = v.previewPtr()->grab().toImage();
                     if (c.pixelColor(c.width() / 2, c.height() / 2).blue() > 200)
                         break;
@@ -13735,7 +13879,7 @@ int main(int argc, char **argv) {
             FileView v(&host); v.setGeometry(0, 0, 1200, 600); v.show();
             v.navigate(ed);
             for (int i = 0; i < 200 && v.entryCount() < 2; ++i) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 QThread::msleep(5);
             }
             bool stepped = false;
@@ -13756,7 +13900,7 @@ int main(int argc, char **argv) {
             auto pumpUntil = [](auto pred, int ms) {
                 QElapsedTimer t; t.start();
                 while (t.elapsed() < ms) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     if (pred()) return true;
                     QThread::msleep(5);
                 }
@@ -13861,7 +14005,7 @@ int main(int argc, char **argv) {
             auto pumpUntil = [](auto pred, int ms) {
                 QElapsedTimer t; t.start();
                 while (t.elapsed() < ms) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     if (pred()) return true;
                     QThread::msleep(5);
                 }
@@ -13872,7 +14016,7 @@ int main(int argc, char **argv) {
             QDir().mkpath(ui + "/right/inner");
             write(ui + "/left/inner/a.txt", "a");
             write(ui + "/right/inner/b.txt", "b");
-            QSettings("photon", "photon").remove("scrollBars");
+            appSettings().remove("scrollBars");
             g_scrollBars = false;
             MainWindow win(ui + "/left/inner");
             win.resize(1280, 820);
@@ -13970,7 +14114,7 @@ int main(int argc, char **argv) {
                 QCoreApplication::processEvents();
                 scrollOn = left->scrollBarsVisible() &&
                            left->scrollBarWidth() == 8 &&
-                           QSettings("photon", "photon").value("scrollBars").toBool();
+                           appSettings().value("scrollBars").toBool();
                 scrollAct->setChecked(false);
                 QCoreApplication::processEvents();
             }
@@ -14191,7 +14335,7 @@ int main(int argc, char **argv) {
             auto pumpUntil = [](auto pred, int ms) {
                 QElapsedTimer t; t.start();
                 while (t.elapsed() < ms) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     if (pred()) return true;
                     QThread::msleep(5);
                 }
@@ -14586,7 +14730,7 @@ int main(int argc, char **argv) {
             auto pumpUntil = [](auto pred, int ms) {
                 QElapsedTimer t; t.start();
                 while (t.elapsed() < ms) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                     if (pred()) return true;
                     QThread::msleep(5);
                 }
@@ -14936,19 +15080,20 @@ int main(int argc, char **argv) {
         // visible thumbs settled. Prints internal ms since main().
         int i = args.indexOf("--bench-start");
         QString dir = QFileInfo(args.value(i + 1)).absoluteFilePath();
-        QSettings("photon", "photon").setValue("indexingEnabled", false);
-        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        appSettings().setValue("indexingEnabled", false);
+        appSettings().setValue("iconsEnabled", true);
         MainWindow win(dir);
         win.resize(1280, 820);
         win.show();
         // maxtime>0: processEvents(...,0) drains until empty and can
         // starve forever under a watcher/repaint event flood.
         auto pump = [](auto pred, int ms) {
+            // Pred first, tiny maxtime: listing row must measure
+            // entries landing, not the paint/thumb flood after it.
             QElapsedTimer t; t.start();
             while (t.elapsed() < ms) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                 if (pred()) return true;
-                QThread::msleep(1);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
             }
             return pred();
         };
@@ -14980,8 +15125,8 @@ int main(int argc, char **argv) {
         int i = args.indexOf("--bench-all");
         QString root = QFileInfo(args.value(i + 1)).absoluteFilePath();
         int runs = qBound(1, args.value(i + 2, "5").toInt(), 21);
-        QSettings("photon", "photon").setValue("indexingEnabled", false);
-        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        appSettings().setValue("indexingEnabled", false);
+        appSettings().setValue("iconsEnabled", true);
         auto median = [](QVector<double> v) {
             if (v.isEmpty()) return -1.0;
             std::sort(v.begin(), v.end());
@@ -15001,12 +15146,11 @@ int main(int argc, char **argv) {
             fflush(stdout);
             return m;
         };
-        auto pump = [](auto pred, int ms) { // maxtime>0, see bench-start
+        auto pump = [](auto pred, int ms) { // pred first, see bench-start
             QElapsedTimer t; t.start();
             while (t.elapsed() < ms) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
                 if (pred()) return double(t.elapsed());
-                QThread::msleep(1);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
             }
             return pred() ? double(t.elapsed()) : -1.0;
         };
@@ -15019,6 +15163,13 @@ int main(int argc, char **argv) {
             }
             return v;
         };
+        printf("photon ffmpeg: %s\n", qPrintable(ffmpegHelper("ffmpeg")));
+        {
+            QStringList fmts;
+            for (const QByteArray &f : QImageReader::supportedImageFormats())
+                fmts << QString::fromLatin1(f);
+            printf("qt image formats: %s\n", qPrintable(fmts.join(" ")));
+        }
         printf("== decode / thumbs (OS cache warm, no pack) ==\n");
         QString media = root + "/media";
         for (const char *f : {"photo.jpg", "photo.png", "photo.webp",
@@ -15199,7 +15350,10 @@ int main(int argc, char **argv) {
             QVector<double> v;
             for (int k = 0; k < runs; ++k) {
                 view->navigate(root + "/subfolders/sub00");
-                pump([&] { return view->entryCount() >= 30; }, 30000);
+                pump([&] {
+                    return view->dir() == root + "/subfolders/sub00" &&
+                           view->entryCount() >= 30;
+                }, 30000);
                 settle();
                 QElapsedTimer t; t.start();
                 view->goUp();
@@ -15507,12 +15661,12 @@ int main(int argc, char **argv) {
         // Two tabs, same folder: tab2 should reuse tab1's icons.
         int i = args.indexOf("--bench-tabs");
         QString dir = QFileInfo(args.value(i + 1)).absoluteFilePath();
-        QSettings("photon", "photon").setValue("indexingEnabled", false);
-        QSettings("photon", "photon").setValue("iconsEnabled", true);
+        appSettings().setValue("indexingEnabled", false);
+        appSettings().setValue("iconsEnabled", true);
         auto pump = [](auto pred, int ms) {
             QElapsedTimer t; t.start();
             while (t.elapsed() < ms) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 if (pred()) return t.elapsed();
                 QThread::msleep(2);
             }
