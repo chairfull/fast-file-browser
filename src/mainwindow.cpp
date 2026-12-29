@@ -881,7 +881,29 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         connect(v, &FileView::focusMultiRequested, this,
                 [this, v](const QVector<Entry> &entries) {
             v->closePreviewIfAny();
-            ensureFocusOverlay()->openMulti(entries);
+            // Split union: both panes' selections, left pane
+            // first, deduped by path. Compare similar folders.
+            QVector<Entry> all;
+            QSet<QString> seen;
+            auto addAll = [&](const QVector<Entry> &es) {
+                for (const Entry &e : es)
+                    if (!seen.contains(e.path)) {
+                        seen.insert(e.path);
+                        all.push_back(e);
+                    }
+            };
+            FileView *left = qobject_cast<FileView *>(
+                m_tabs->currentWidget());
+            FileView *right = m_tabs2->isHidden() ? nullptr
+                : qobject_cast<FileView *>(m_tabs2->currentWidget());
+            if (v == left || v == right) {
+                if (left) addAll(left->selectedEntries());
+                if (right) addAll(right->selectedEntries());
+            }
+            if (all.isEmpty()) addAll(entries);
+            if (all.size() > 1) ensureFocusOverlay()->openMulti(all);
+            else if (!all.isEmpty())
+                ensureFocusOverlay()->openFocus(all.first());
         });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
             // Idle: active folder done -> index other open folders.
@@ -1286,8 +1308,12 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         }
     }
     void MainWindow::buildMenus() {
-        QMenu *file = menuBar()->addMenu("&File");
-        QMenu *edit = menuBar()->addMenu("&Edit");
+        QMenu *file = menuBar()->addMenu("File");
+        QMenu *edit = menuBar()->addMenu("Edit");
+        // No & mnemonics: plain letters type-select in grid;
+        // menus open with Alt+letter only (Ctrl+F is Search).
+        file->menuAction()->setShortcut(QKeySequence("Alt+F"));
+        edit->menuAction()->setShortcut(QKeySequence("Alt+E"));
         QAction *undoAct = edit->addAction("Undo", QKeySequence("Ctrl+Z"),
                                            this, [this] {
             undoLastTransfer();
@@ -1710,6 +1736,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             dlg.exec();
         });
         QMenu *pinView = menuBar()->addMenu("📌 Pinboard");
+        pinView->menuAction()->setShortcut(QKeySequence("Alt+P"));
         connect(pinView, &QMenu::aboutToShow, this, [this, pinView] {
             pinView->clear();
             for (const QString &board : pinboardNames())
@@ -1806,7 +1833,16 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             });
             proc->start("sh", {"-c", script});
         });
-        QMenu *viewMenu = menuBar()->addMenu("&View");
+        QAction *hiddenAct = new QAction(this);
+        hiddenAct->setShortcut(QKeySequence("Ctrl+H"));
+        connect(hiddenAct, &QAction::triggered, this, [this] {
+            if (FileView *v = view())
+                v->setShowHidden(!(v->showHiddenFiles() &&
+                                   v->showHiddenFolders()));
+        });
+        addAction(hiddenAct);
+        QMenu *viewMenu = menuBar()->addMenu("View");
+        viewMenu->menuAction()->setShortcut(QKeySequence("Alt+V"));
         auto *gridAct = viewMenu->addAction("Grid View", this, [this] {
             m_grid = !m_grid;
             appSettings().setValue("grid", m_grid);
@@ -2006,7 +2042,8 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         cornerLay->addWidget(m_hwBtn);
         cornerLay->addWidget(soundBtn);
         menuBar()->setCornerWidget(corner, Qt::TopRightCorner);
-        QMenu *help = menuBar()->addMenu("&Help");
+        QMenu *help = menuBar()->addMenu("Help");
+        help->menuAction()->setShortcut(QKeySequence("Alt+H"));
         help->addAction("About", this, [this] {
             QMessageBox::about(this, "Photon",
                 "Photon\nMade with Muse.");

@@ -616,6 +616,7 @@ class HoverPreview : public QWidget {
             m_moveDimTimer.setSingleShot(true);
             connect(&m_moveDimTimer, &QTimer::timeout, this, [this] {
                 m_moveDim = false;
+                m_moveAnchor = QPoint(-1, -1);
                 applyDim();
             });
             m_videoStartTimer.setSingleShot(true);
@@ -648,7 +649,7 @@ public:
     bool scrollingRecently() const;
     bool videoDeferred() const;
     void noteScrolling();
-    void noteCursorMoving();
+    void noteCursorMoving(const QPoint &pos);
     void noteDimActivity();
     void noteUserStep();
     void cancelVideoDefer();
@@ -734,6 +735,7 @@ private:
     bool m_dimmed = false, m_scrollDim = false, m_menuDim = false, m_moveDim = false;
     QTimer m_dimTimer;
     QTimer m_moveDimTimer;
+    QPoint m_moveAnchor{-1, -1};
     bool m_videoDeferred = false, m_scrollPausedVideo = false;
     qint64 m_lastScrollMs = 0;
     QTimer m_videoStartTimer;
@@ -1383,6 +1385,7 @@ public:
     qint64 entryMtime(const QString &path) const;
     int selectPathsForTest(const QStringList &paths);
     QStringList selectedPathsForTest() const;
+    QVector<Entry> selectedEntries() const; // explicit selection only
     void trashSel();
     void restoreSel();
     void deleteSel();

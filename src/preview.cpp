@@ -199,8 +199,16 @@ bool HoverPreview::dimmed() const { return m_dimmed; }
         }
         noteDimActivity();
     }
-    void HoverPreview::noteCursorMoving() {
+    void HoverPreview::noteCursorMoving(const QPoint &pos) {
         if (!g_previewDim || !isActive()) return;
+        // Few px of jitter/nudge must not trigger: fade only
+        // once cursor travelled >8px from where it settled.
+        if (m_moveAnchor.x() < 0) m_moveAnchor = pos;
+        if (!m_moveDim &&
+            (pos - m_moveAnchor).manhattanLength() <= 8) {
+            m_moveDimTimer.start(60); // settle resets anchor
+            return;
+        }
         m_moveDim = true;
         applyDim();
         m_moveDimTimer.start(60); // stopped = fade off, no linger
@@ -974,6 +982,7 @@ void HoverPreview::showIcon(const QString &path, const QPoint &cursor) {
         m_videoAwaiting = false; m_videoPlaceholder = false;
         m_dimTimer.stop(); m_moveDimTimer.stop();
         m_scrollDim = false; m_menuDim = false; m_moveDim = false;
+        m_moveAnchor = QPoint(-1, -1);
         applyDim();
         // Previous frame absolutely cleared now, not next paint:
         // child overlay + WA_NoSystemBackground can leave the old

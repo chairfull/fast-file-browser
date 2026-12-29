@@ -292,7 +292,7 @@
     // across visits and Settings-default changes.
     void FileView::setShowHidden(bool s) { // both, one reload (not two)
         m_showHiddenFiles = m_showHiddenFolders = s;
-        if (!m_dir.isEmpty()) {
+        if (!m_dir.isEmpty() && m_pinboardName.isEmpty()) {
             appSettings().setValue("folderHiddenFiles/" + folderKey(m_dir), s);
             appSettings().setValue("folderHiddenFolders/" + folderKey(m_dir), s);
         }
@@ -300,13 +300,13 @@
     }
     void FileView::setShowHiddenFiles(bool s) {
         m_showHiddenFiles = s;
-        if (!m_dir.isEmpty())
+        if (!m_dir.isEmpty() && m_pinboardName.isEmpty())
             appSettings().setValue("folderHiddenFiles/" + folderKey(m_dir), s);
         reloadForHidden();
     }
     void FileView::setShowHiddenFolders(bool s) {
         m_showHiddenFolders = s;
-        if (!m_dir.isEmpty())
+        if (!m_dir.isEmpty() && m_pinboardName.isEmpty())
             appSettings().setValue("folderHiddenFolders/" + folderKey(m_dir), s);
         reloadForHidden();
     }
@@ -327,7 +327,7 @@
 bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
     void FileView::setCategory(int cat, bool on) {
         m_cats[cat] = on;
-        if (!m_dir.isEmpty()) {
+        if (!m_dir.isEmpty() && m_pinboardName.isEmpty()) {
             int mask = 0;
             for (int i = 0; i < 5; ++i) if (m_cats[i]) mask |= (1 << i);
             appSettings().setValue("folderCats/" + folderKey(m_dir), mask);
@@ -396,7 +396,9 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
     void FileView::refresh() {
         invalidateIndex();
         invalidateListingCache(m_dir);
-        if (m_searchMode) {
+        if (!m_pinboardName.isEmpty()) {
+            openPinboard(m_pinboardName);
+        } else if (m_searchMode) {
             if (!m_searchQuery.isEmpty()) search(m_searchQuery);
         } else {
             loadDir(m_dir, false, 2); // explicit: validate + recount
@@ -2031,7 +2033,7 @@ double FileView::cellScale() const {
     void FileView::setSortMode(SortMode mode, bool dirsFirst) {
         m_sortMode = mode;
         m_dirsFirst = dirsFirst;
-        if (!m_dir.isEmpty())
+        if (!m_dir.isEmpty() && m_pinboardName.isEmpty())
             appSettings().setValue("folderSort/" + folderKey(m_dir),
                                  int(mode) * 2 + (dirsFirst ? 1 : 0));
         if (!m_searchMode) loadDir(m_dir, false);
@@ -2298,12 +2300,11 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                         meta = e.dirCountCache;
                     } else meta = entrySizeText(e);
                 }
+                // Label alpha same F3 on/off.
                 QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
-                    : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, i == m_hover ? 255
                              : e.isDir ? 128 : 80); // half alpha, hover full
                 QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
-                    : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 230 : 180);
                 quint64 lkey = qHash(displayName(e)) * 1099511628211ULL ^
                     qHash(meta) ^ (quint64(nameFg.rgba()) << 32) ^
@@ -3321,7 +3322,7 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // Subtle fade while cursor moving, instant off on stop
         // (same toggle/alpha as scroll fade).
         if (m_preview->isActive() && previewOwner() == this)
-            m_preview->noteCursorMoving();
+            m_preview->noteCursorMoving(ev->globalPosition().toPoint());
         if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
             (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging &&
             m_selection.contains(indexAt(m_pressPos))) {
@@ -3356,8 +3357,16 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
             ev->button() == Qt::LeftButton) {
             for (int i = 0; i < 5; ++i) m_cats[i] = true;
             appSettings().remove("folderCats/" + folderKey(m_dir));
-            if (m_hiddenDotFiles > 0) m_showHiddenFiles = true;
-            if (m_hiddenDotFolders > 0) m_showHiddenFolders = true;
+            if (m_hiddenDotFiles > 0) {
+                m_showHiddenFiles = true;
+                appSettings().setValue(
+                    "folderHiddenFiles/" + folderKey(m_dir), true);
+            }
+            if (m_hiddenDotFolders > 0) {
+                m_showHiddenFolders = true;
+                appSettings().setValue(
+                    "folderHiddenFolders/" + folderKey(m_dir), true);
+            }
             loadDir(m_dir, false);
             return;
         }
@@ -4506,6 +4515,17 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
             p->setMaxThreadCount(1);
             return p;
         }();
+        static QMutex inFlightMutex;
+        static QSet<QString> inFlight;
+        {
+            QMutexLocker lock(&inFlightMutex);
+            if (inFlight.contains(name)) return; // walk already queued/running
+            inFlight.insert(name);
+        }
+        auto inFlightGuard = std::shared_ptr<void>(nullptr, [name](void *) {
+            QMutexLocker lock(&inFlightMutex);
+            inFlight.remove(name);
+        });
         auto *watcher = new QFutureWatcher<int>(this);
         connect(watcher, &QFutureWatcher<int>::finished, this,
                 [this, watcher, name] {
@@ -4517,15 +4537,17 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
                 openPinboard(name, false); // no relink loop
             }
         });
-        watcher->setFuture(QtConcurrent::run(pool, [name] {
+        watcher->setFuture(QtConcurrent::run(pool, [name, inFlightGuard] {
             QJsonArray items = loadPinboard(name);
             QHash<qint64, QVector<QPair<QString, QString>>> want; // size -> (old,hash)
             for (const QJsonValue &v : items) {
                 QJsonObject o = v.toObject();
                 QString oldPath = o["path"].toString();
                 if (QFile::exists(oldPath)) continue;
-                want[o["size"].toVariant().toLongLong()]
-                    .push_back({oldPath, o["sha256"].toString()});
+                qint64 size = o["size"].toVariant().toLongLong();
+                QString sha = o["sha256"].toString();
+                if (size <= 0 || sha.isEmpty()) continue;
+                want[size].push_back({oldPath, sha});
             }
             if (want.isEmpty()) return 0;
             QVector<QPair<QString, QString>> fixes;
@@ -4659,6 +4681,12 @@ void FileView::deepFaceScanVideos() {
         // listing from overwriting the board when it lands.
         m_pinboardName = name;
         int token = ++m_loadToken;
+        m_entries.clear();
+        m_baseEntries.clear();
+        m_selected = -1;
+        m_selection.clear();
+        m_offset = 0;
+        updateScroll(); update();
         emit status("Pinboard: loading " + name + " …");
         struct Loaded { QVector<Entry> entries; int missing = 0; };
         auto *watcher = new QFutureWatcher<Loaded>(this);
@@ -4898,15 +4926,13 @@ bool FileView::selectPath(const QString &path) {
         int idx = m_hover >= 0 ? m_hover : m_selected;
         // Multi-select Space: selection wins when hovered/selected
         // item is part of it; hover outside it stays single.
-        if (m_selection.size() > 1 &&
+        // Even a 1-item selection goes this route: MainWindow
+        // unions the other split pane's selection (compare
+        // similar folders), falling back to single focus.
+        if (!m_selection.isEmpty() &&
             (m_hover < 0 || m_selection.contains(idx))) {
-            QVector<int> idxs(m_selection.begin(), m_selection.end());
-            std::sort(idxs.begin(), idxs.end());
-            QVector<Entry> entries;
-            for (int i : idxs)
-                if (i >= 0 && i < m_entries.size())
-                    entries.push_back(m_entries[i]);
-            if (entries.size() > 1) {
+            QVector<Entry> entries = selectedEntries();
+            if (!entries.isEmpty()) {
                 emit focusMultiRequested(entries);
                 return;
             }
@@ -4958,6 +4984,14 @@ bool FileView::selectPath(const QString &path) {
         while (v > 0 && !c.compare_exchange_weak(v, v - 1)) {}
     }
     bool &FileView::anyDragging() { static bool d = false; return d; }
+    QVector<Entry> FileView::selectedEntries() const {
+        QVector<Entry> out;
+        QVector<int> idx(m_selection.begin(), m_selection.end());
+        std::sort(idx.begin(), idx.end());
+        for (int i : idx)
+            if (i >= 0 && i < m_entries.size()) out.push_back(m_entries[i]);
+        return out;
+    }
     QStringList FileView::selectedPaths() const {
         QStringList out;
         QVector<int> idx(m_selection.begin(), m_selection.end());

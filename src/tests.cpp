@@ -783,6 +783,15 @@ int runTransferTests() {
             }, 5000);
             check(announced && v.entryCount() == 0,
                   "dotfile-only folder announces hidden files");
+            // Safety-bar click reveals them (loadDir re-resolves
+            // hidden from override/default; click must persist).
+            QMouseEvent barPress(QEvent::MouseButtonPress,
+                                 QPointF(200, 5), QPointF(200, 5),
+                                 Qt::LeftButton, Qt::LeftButton,
+                                 Qt::NoModifier);
+            QCoreApplication::sendEvent(&v, &barPress);
+            check(pumpUntil([&] { return v.entryCount() == 1; }, 5000),
+                  "safety bar click reveals hidden files");
         }
     }
     // mpv hover crash 2026-12-24: 2064x1088 + 720x1280 hwdec
@@ -1942,12 +1951,18 @@ int runTransferTests() {
             check(scrollPaused && resumed,
                   "playing video pauses while scrolling, resumes on settle");
             // Cursor moving: fade instant on, instant off on stop
-            // (no 0.5s linger; linger is scroll-only).
-            hp.noteCursorMoving();
-            bool moveDim = hp.dimmed();
+            // (no 0.5s linger; linger is scroll-only). Drain the
+            // scroll linger above first or it overlaps this check.
+            pumpUntil([&] { return !hp.dimmed(); }, 5000);
+            hp.noteCursorMoving(QPoint(100, 100));
+            hp.noteCursorMoving(QPoint(103, 102)); // jitter: no fade
+            bool jitter = !hp.dimmed();
+            hp.noteCursorMoving(QPoint(140, 100));
+            bool moveDim = hp.dimmed() && jitter;
             pumpUntil([] { return false; }, 200);
             bool moveUndim = !hp.dimmed(); // already off, no linger
-            hp.noteCursorMoving();
+            hp.noteCursorMoving(QPoint(100, 100));
+            hp.noteCursorMoving(QPoint(140, 100));
             moveDim = moveDim && hp.dimmed();
             moveUndim = moveUndim && pumpUntil(
                 [&] { return !hp.dimmed(); }, 5000);
@@ -2008,6 +2023,86 @@ int runTransferTests() {
                 else appSettings().remove("altScrubPercent");
             }
             g_altScrubPercent = savedScrubSpeed;
+            // Menus: no plain-letter mnemonics (letters type-
+            // select in grid), Alt+letter opens, Ctrl+H toggles
+            // hidden per folder.
+            {
+                QDir().mkpath(tmp.path() + "/keys");
+                write(tmp.path() + "/keys/apple.txt", "a");
+                write(tmp.path() + "/keys/fruit.txt", "f");
+                write(tmp.path() + "/keys/.secret", "s");
+                MainWindow kwin(tmp.path() + "/keys");
+                kwin.show();
+                pumpUntil([&] {
+                    return kwin.view() &&
+                           kwin.view()->entryCount() == 2;
+                }, 5000);
+                bool noAmp = true, altOk = false, ctrlH = false;
+                for (QAction *a : kwin.menuBar()->actions()) {
+                    if (a->text().contains('&')) noAmp = false;
+                    if (a->text() == "File")
+                        altOk = a->shortcut() ==
+                                QKeySequence("Alt+F");
+                }
+                for (QAction *a : kwin.actions())
+                    if (a->shortcut() == QKeySequence("Ctrl+H"))
+                        ctrlH = true;
+                QKeyEvent fKey(QEvent::KeyPress, Qt::Key_F,
+                               Qt::NoModifier, "f");
+                QCoreApplication::sendEvent(kwin.view(), &fKey);
+                bool typed = kwin.view()->selectedPathsForTest()
+                                 .join(" ").contains("fruit.txt") &&
+                             !kwin.menuBar()->activeAction();
+                for (QAction *a : kwin.actions())
+                    if (a->shortcut() == QKeySequence("Ctrl+H"))
+                        a->trigger();
+                bool shown = pumpUntil([&] {
+                    return kwin.view()->entryCount() == 3;
+                }, 5000);
+                printf("[keys] noAmp=%d alt=%d ctrlH=%d typed=%d "
+                       "shown=%d\n", int(noAmp), int(altOk),
+                       int(ctrlH), int(typed), int(shown));
+                check(noAmp && altOk && ctrlH && typed && shown,
+                      "plain letter type-selects, Alt menu, Ctrl+H");
+            }
+            // Split Space: union both panes' selections.
+            {
+                QDir().mkpath(tmp.path() + "/cmpA");
+                QDir().mkpath(tmp.path() + "/cmpB");
+                write(tmp.path() + "/cmpA/a1.txt", "a");
+                write(tmp.path() + "/cmpA/a2.txt", "a");
+                write(tmp.path() + "/cmpB/b1.txt", "b");
+                MainWindow cwin(tmp.path() + "/cmpA");
+                cwin.show();
+                cwin.toggleSplit();
+                QList<FileView *> views;
+                for (FileView *fv : cwin.findChildren<FileView *>())
+                    if (fv->isVisible()) views << fv;
+                bool ok = views.size() >= 2;
+                int count = -1;
+                if (ok) {
+                    FileView *left = views[0], *right = views[1];
+                    left->navigate(tmp.path() + "/cmpA");
+                    right->navigate(tmp.path() + "/cmpB");
+                    ok = pumpUntil([&] {
+                        return left->entryCount() == 2 &&
+                               right->entryCount() == 1;
+                    }, 5000);
+                    left->selectPathsForTest(
+                        {tmp.path() + "/cmpA/a1.txt",
+                         tmp.path() + "/cmpA/a2.txt"});
+                    right->selectPathsForTest(
+                        {tmp.path() + "/cmpB/b1.txt"});
+                    left->focusHovered();
+                    auto *canvas =
+                        cwin.findChild<MultiFocusCanvas *>();
+                    count = canvas ? canvas->count() : -1;
+                    ok = ok && count == 3;
+                }
+                printf("[split-multi] views=%d count=%d\n",
+                       int(views.size()), count);
+                check(ok, "split Space unions both selections");
+            }
             // Disabled Undo paint: dim translucent in both
             // themes, never extra dark. Grab + pixel-check.
             for (int dark = 0; dark <= 1; ++dark) {
@@ -2840,6 +2935,15 @@ int runTransferTests() {
             printf("[pinboard] opened=%d entries=%d\n",
                    int(pbOk), v.entryCount());
             check(pbOk, "pinboard opens with missing item, no hang");
+            // refresh() reloads the board (was a no-op: searchMode
+            // with empty query).
+            QJsonObject extra; extra["path"] = xhf + "/b.zzq";
+            extra["size"] = QFileInfo(xhf + "/b.zzq").size();
+            extra["sha256"] = fileSha256(xhf + "/b.zzq");
+            items.append(extra); savePinboard(items, "default");
+            v.refresh();
+            check(pumpUntil([&] { return v.entryCount() == 2; }, 5000),
+                  "pinboard refresh reloads board");
             qunsetenv("PHOTON_PINBOARD_DIR");
             v.navigate(xdir);
             pumpUntil([&] { return v.dir() == xdir; }, 5000);
