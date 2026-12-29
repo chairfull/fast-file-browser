@@ -3294,7 +3294,7 @@ signals:
 protected:
 
     void wheelEvent(QWheelEvent *e) override {
-        if (!(e->modifiers() & (Qt::AltModifier | Qt::ControlModifier)))
+        if (!(e->modifiers() & Qt::AltModifier))
             return;
         int dy = wheelScrubDelta(e);
         altWheel(dy, e->modifiers() & Qt::ShiftModifier);
@@ -8408,8 +8408,7 @@ protected:
         if (g_colorPopupOpen) { closePreviewNow(); return; }
         if ((QApplication::keyboardModifiers() &
              (Qt::ShiftModifier | Qt::ControlModifier)) &&
-            !(QApplication::keyboardModifiers() & Qt::AltModifier) &&
-            !m_preview->isVisible()) {
+            !(QApplication::keyboardModifiers() & Qt::AltModifier)) {
             m_hoverTimer.stop();
             closeAnyPreview();
             return;
@@ -8528,10 +8527,7 @@ protected:
         }
         unsetCursor();
         if ((ev->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) &&
-            !(ev->modifiers() & Qt::AltModifier) &&
-            !m_preview->scrubbingRecently()) {
-            if (m_preview->isVisible() && indexAt(ev->pos()) == m_hover)
-                return; // same cell: keep preview for Ctrl+wheel scrub
+            !(ev->modifiers() & Qt::AltModifier)) {
             m_hoverTimer.stop();
             closeAnyPreview();
             return; // selecting: no previews
@@ -8659,7 +8655,7 @@ protected:
     void wheelEvent(QWheelEvent *ev) override {
         // Alt+wheel acts on preview (scrub/page/text); plain wheel
         // always scrolls grid, even over a video preview.
-        if ((ev->modifiers() & (Qt::AltModifier | Qt::ControlModifier)) &&
+        if ((ev->modifiers() & Qt::AltModifier) &&
             m_preview->isVisible()) {
             int dy = wheelScrubDelta(ev);
             m_preview->altWheel(dy,
@@ -12210,17 +12206,15 @@ protected:
                     int(QApplication::activePopupWidget() != nullptr));
             // Scrub from ANY widget in the window (grid, scrollbar,
             // filter bar, places, toolbar): wheel delivery to the
-            // grid alone silently missed cursor-over-chrome cases,
-            // and KWin may eat Alt+wheel entirely (opacity), so
-            // Ctrl+wheel is an equal fallback. Plain wheel untouched.
+            // grid alone silently missed cursor-over-chrome cases.
+            // Alt+wheel only; plain/Ctrl wheel untouched.
             QWidget *tw = qobject_cast<QWidget *>(obj);
             bool inWindow = tw && (tw == this || isAncestorOf(tw) ||
                                    tw->window() == this);
             if (previewUp && inWindow &&
                 !(m_focus && m_focus->isVisible()) &&
                 !QApplication::activePopupWidget() &&
-                (we->modifiers() &
-                 (Qt::AltModifier | Qt::ControlModifier))) {
+                (we->modifiers() & Qt::AltModifier)) {
                 int dy = wheelScrubDelta(we);
                 if (dy != 0) {
                     owner->previewPtr()->altWheel(
@@ -12279,13 +12273,11 @@ protected:
                 // fall through to the line edit
             } else
             if (k->key() == Qt::Key_Shift || k->key() == Qt::Key_Control) {
-                // Alt+Shift = bigger scrub step, Ctrl after a scrub
-                // wheel: pressing the modifier must not kill the
-                // preview being scrubbed.
-                bool scrubExempt = (k->modifiers() & Qt::AltModifier) ||
-                    (FileView::previewOwnerView() &&
-                     FileView::previewOwnerView()->previewPtr()
-                         ->isVisible());
+                // Alt+Shift = bigger scrub step: Shift press with
+                // Alt held must not kill the preview being scrubbed.
+                // Ctrl is for selection/other things: it closes.
+                bool scrubExempt = k->key() == Qt::Key_Shift &&
+                    (k->modifiers() & Qt::AltModifier);
                 if (ev->type() == QEvent::KeyPress && !scrubExempt)
                     view()->closePreviewIfAny();
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
@@ -14945,14 +14937,22 @@ int main(int argc, char **argv) {
                        mid, back, hp.mpv()->position());
                 check(wentBack && wentFwd, "alt-wheel up back, down advance");
                 // Synthetic wheel events (not direct altWheel calls):
-                // Ctrl+wheel fallback down advances, Alt+wheel up backs.
+                // Ctrl+wheel must NOT scrub; Alt+wheel down advances,
+                // Alt+wheel up backs.
                 double before = hp.mpv()->position();
                 QWheelEvent cw(QPointF(10, 10), QPointF(10, 10),
                                QPoint(0, 0), QPoint(0, -120),
                                Qt::NoButton, Qt::ControlModifier,
                                Qt::NoScrollPhase, false);
                 QCoreApplication::sendEvent(&hp, &cw);
-                bool ctrlFwd = pumpUntil(
+                pumpUntil([] { return false; }, 300); // playback alone ~+0.3
+                bool ctrlIdle = hp.mpv()->position() < before + 0.8;
+                QWheelEvent dw(QPointF(10, 10), QPointF(10, 10),
+                               QPoint(0, 0), QPoint(0, -120),
+                               Qt::NoButton, Qt::AltModifier,
+                               Qt::NoScrollPhase, false);
+                QCoreApplication::sendEvent(&hp, &dw);
+                bool altFwd = pumpUntil(
                     [&] { return hp.mpv()->position() > before + 0.5; },
                     5000);
                 double afterCtrl = hp.mpv()->position();
@@ -14966,23 +14966,23 @@ int main(int argc, char **argv) {
                 bool altBack = pumpUntil(
                     [&] { return hp.mpv()->position() < afterCtrl - 3.0; },
                     5000);
-                printf("[wheel-event] before=%.2f ctrl=%.2f alt=%.2f\n",
+                printf("[wheel-event] before=%.2f alt-fwd=%.2f alt=%.2f\n",
                        before, afterCtrl, hp.mpv()->position());
-                check(ctrlFwd && altBack,
-                      "synthetic Ctrl+wheel fwd, Alt+wheel back");
+                check(ctrlIdle && altFwd && altBack,
+                      "synthetic Ctrl+wheel idle, Alt+wheel fwd/back");
                 // Vertical is primary even if horizontal also arrives;
                 // horizontal alone: right advances, left backs.
                 QWheelEvent both(QPointF(10, 10), QPointF(10, 10),
                                  QPoint(0, 0), QPoint(120, -120),
-                                 Qt::NoButton, Qt::ControlModifier,
+                                 Qt::NoButton, Qt::AltModifier,
                                  Qt::NoScrollPhase, false);
                 QWheelEvent right(QPointF(10, 10), QPointF(10, 10),
                                   QPoint(0, 0), QPoint(120, 0),
-                                  Qt::NoButton, Qt::ControlModifier,
+                                  Qt::NoButton, Qt::AltModifier,
                                   Qt::NoScrollPhase, false);
                 QWheelEvent left(QPointF(10, 10), QPointF(10, 10),
                                  QPoint(0, 0), QPoint(-120, 0),
-                                 Qt::NoButton, Qt::ControlModifier,
+                                 Qt::NoButton, Qt::AltModifier,
                                  Qt::NoScrollPhase, false);
                 check(wheelScrubDelta(&both) == -120 &&
                       wheelScrubDelta(&right) == -120 &&
