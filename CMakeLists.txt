@@ -7,15 +7,18 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent DBus)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPV REQUIRED mpv)
 
-# main.cpp is one ~18k-line TU; -O3+LTO re-optimised it at link for
-# no measured win. -O2, no LTO default. PCH measured: 270MB, no win.
+# Split into per-area TUs (was one 18k-line main.cpp): parallel clean
+# build, one-area edit recompiles one TU. -O2, no LTO (no win).
 option(PHOTON_LTO "Link-time optimisation (slow link)" OFF)
 find_program(CCACHE_PROGRAM ccache)
 if(CCACHE_PROGRAM)
     set(CMAKE_CXX_COMPILER_LAUNCHER "${CCACHE_PROGRAM}")
 endif()
 
-add_executable(photon src/main.cpp src/mpvwidget.cpp src/embed.cpp)
+add_executable(photon
+    src/main.cpp src/core.cpp src/preview.cpp src/transfer.cpp
+    src/fileview.cpp src/focus.cpp src/mainwindow.cpp src/tests.cpp src/bench.cpp
+    src/photon_internal.h src/mpvwidget.cpp src/embed.cpp)
 target_include_directories(photon PRIVATE ${MPV_INCLUDE_DIRS})
 target_link_libraries(photon PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::DBus ${CMAKE_DL_LIBS})
 target_compile_options(photon PRIVATE -Wall -Wextra -Wno-unused-parameter -pipe
