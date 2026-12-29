@@ -455,6 +455,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
 }
 void MpvWidget::stop() {
     m_currentPath.clear(); m_mediaInfo.clear();
+    m_pos = 0; m_dur = 0; m_paused = false;
     m_frame = QImage(); m_frameReady = false;
     m_vw = 0; m_vh = 0;
     if (!m_mpv) return;

@@ -14,6 +14,8 @@
 #include <QLabel>
 #include <QStatusBar>
 #include <QMenuBar>
+#include <QProxyStyle>
+#include <QStyleOption>
 #include <QWidget>
 #include <QScrollBar>
 #include <QPainter>
@@ -212,6 +214,48 @@ static bool g_scrollBars = false;
 static bool g_fillWidth = true;
 static bool g_focusOpen = false;
 static bool g_previewDim = true; // fade preview while scrolling/menu // Space focus up: no hover previews // scale cells to fill leftover width // View toggle: scroll bars (off = wheel/keys only)
+static double g_altScrubSpeed = 0.5; // Settings > Video; 1.0 = old step
+// Disabled menu/button text: stylesheet color + palette Disabled
+// roles still drew extra dark on KDE/Breeze (System palette can
+// disagree with the menu bg). Paint-time fix: derive a translucent
+// foreground from the actual background lightness, every draw.
+class PhotonStyle : public QProxyStyle {
+public:
+    using QProxyStyle::QProxyStyle;
+    void drawControl(ControlElement element, const QStyleOption *option,
+                     QPainter *painter, const QWidget *widget) const override {
+        if ((element == CE_MenuItem || element == CE_PushButtonLabel) &&
+            !(option->state & State_Enabled)) {
+            // Copy the real subclass: a sliced QStyleOption loses
+            // menu text/icon and draws a blank row.
+            QStyleOptionMenuItem menuOpt;
+            QStyleOptionButton buttonOpt;
+            QStyleOption *opt = &menuOpt;
+            if (element == CE_MenuItem)
+                menuOpt = *static_cast<const QStyleOptionMenuItem *>(option);
+            else {
+                buttonOpt = *static_cast<const QStyleOptionButton *>(option);
+                opt = &buttonOpt;
+            }
+            QColor bg = opt->palette.color(element == CE_MenuItem
+                                               ? QPalette::Window
+                                               : QPalette::Button);
+            QColor fg = bg.lightness() < 128
+                            ? QColor(255, 255, 255, 90)
+                            : QColor(0, 0, 0, 90);
+            for (auto group : {QPalette::Active, QPalette::Inactive,
+                               QPalette::Disabled})
+                for (auto role : {QPalette::WindowText, QPalette::Text,
+                                  QPalette::ButtonText,
+                                  QPalette::Light, QPalette::Midlight,
+                                  QPalette::Dark, QPalette::Shadow})
+                    opt->palette.setColor(group, role, fg);
+            QProxyStyle::drawControl(element, opt, painter, widget);
+            return;
+        }
+        QProxyStyle::drawControl(element, option, painter, widget);
+    }
+};
 // Scrub delta: vertical wheel is primary. Direction reversed at
 // user request Dec 29: up = advance, down = back (Qt angleDelta y
 // positive = up, hence the negation). Horizontal (tilt wheel /
@@ -2519,6 +2563,20 @@ public:
             m_scrollDim = false;
             applyDim();
         });
+        m_videoStartTimer.setSingleShot(true);
+        connect(&m_videoStartTimer, &QTimer::timeout, this, [this] {
+            // Scroll settled: start the deferred video, or resume
+            // the one paused for the scroll. Stale path/closed
+            // preview: flags were cleared by show*/closePreview.
+            if (!m_isVideo || !isActive()) return;
+            if (m_videoDeferred) {
+                m_videoDeferred = false;
+                startVideoPlayback(m_path);
+            } else if (m_scrollPausedVideo) {
+                m_scrollPausedVideo = false;
+                if (m_mpv) m_mpv->setPaused(false);
+            }
+        });
         hide();
     }
     // mpv handle + render context are created on first video/audio
@@ -2650,14 +2708,62 @@ public:
     void followCursor(const QPoint &c) {
         if (isVisible() || m_videoAwaiting) placeAt(c);
     }
-    // Alpha ~0.85 while scrolling (lingers 0.5s, anti-flicker) and
-    // while a file context popup is open. Toggle: tab Show menu.
+    // Alpha ~0.85 while scrolling / cursor moving (lingers 0.5s,
+    // anti-flicker) and while a file context popup is open.
+    // Toggle: tab Show menu.
     bool dimmed() const { return m_dimmed; }
+    // Scrolling: poster/placeholder only. Starting mpv for every
+    // video passing under the cursor (load+decode+SW render on
+    // the GUI thread) hitches the scroll itself; defer the start
+    // until 300ms after the last scroll step, and pause an
+    // already-playing video for the duration.
+    static constexpr int kScrollSettleMs = 300;
+    bool scrollingRecently() const {
+        return m_lastScrollMs &&
+               QDateTime::currentMSecsSinceEpoch() - m_lastScrollMs <
+                   kScrollSettleMs;
+    }
+    bool videoDeferred() const { return m_videoDeferred; }
     void noteScrolling() {
+        m_lastScrollMs = QDateTime::currentMSecsSinceEpoch();
+        if (m_isVideo && isActive()) {
+            if (m_videoDeferred || m_scrollPausedVideo) {
+                m_videoStartTimer.start(kScrollSettleMs); // push out
+            } else if (!m_isAudio && m_mpv && !m_mpv->paused()) {
+                // Playing or still loading: pause, resume on settle.
+                // Audio shares m_isVideo machinery; leave it alone.
+                m_scrollPausedVideo = true;
+                m_mpv->setPaused(true);
+                m_videoStartTimer.start(kScrollSettleMs);
+            }
+        }
+        noteDimActivity();
+    }
+    void noteCursorMoving() { noteDimActivity(); }
+    void noteDimActivity() {
         if (!g_previewDim || !isActive()) return;
         m_scrollDim = true;
         applyDim();
-        m_dimTimer.start(500);
+        m_dimTimer.start(500); // linger after last move/scroll
+    }
+    // Explicit intent (arrow step, Alt+wheel scrub) beats the
+    // scroll deferral: start/resume now.
+    void noteUserStep() {
+        m_lastScrollMs = 0;
+        if (!m_isVideo || !isActive()) return;
+        m_videoStartTimer.stop();
+        if (m_videoDeferred) {
+            m_videoDeferred = false;
+            startVideoPlayback(m_path);
+        } else if (m_scrollPausedVideo) {
+            m_scrollPausedVideo = false;
+            if (m_mpv) m_mpv->setPaused(false);
+        }
+    }
+    void cancelVideoDefer() {
+        m_videoStartTimer.stop();
+        m_videoDeferred = false;
+        m_scrollPausedVideo = false;
     }
     void setMenuDim(bool on) {
         m_menuDim = on;
@@ -2912,6 +3018,7 @@ public:
         // Same animated file already playing: just follow cursor,
         // never restart animation on resize/place/re-hover.
         if (m_movie && m_path == path && isVisible()) { placeAt(cursor); return; }
+        cancelVideoDefer();
         stopMovie();
         // Every show invalidates in-flight decodes, cached or not:
         // a stale watcher for this same path (close/re-hover, bounds
@@ -2927,7 +3034,7 @@ public:
             if (parentWidget()) parentWidget()->update(oldGeo);
         }
         setUpdatesEnabled(false);
-        m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_genMode = -1; m_isVideo = false; m_isAudio = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
@@ -3110,11 +3217,12 @@ public:
     void showIcon(const QString &path, const QPoint &cursor) {
         QPixmap pm = formatIconFor(path, false, Kind::Other).pixmap(256, 256);
         if (pm.isNull()) { closePreview(); return; }
+        cancelVideoDefer();
         stopMovie();
         ++m_previewGen; // drop any in-flight render for previous file
         beginSwap();
         m_genMode = 4;
-        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_isVideo = false; m_isAudio = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
@@ -3150,9 +3258,10 @@ public:
         bool sameFile = path == m_path;
         if (!keepPage || !sameFile) { m_pdfPage = 1; m_textLine = 0; }
         m_genMode = mode;
+        cancelVideoDefer();
         stopMovie();
         beginSwap();
-        m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_isVideo = false; m_isAudio = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
@@ -3243,8 +3352,9 @@ public:
         }));
     }
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
+        cancelVideoDefer();
         setUpdatesEnabled(false);
-        stopMovie(); m_genMode = -1; m_isVideo = true; // scrub/pause/progress machinery applies
+        stopMovie(); m_genMode = -1; m_isVideo = true; m_isAudio = true; // scrub/pause/progress machinery applies
         m_videoAwaiting = false; m_videoPlaceholder = false;
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); ensureMpv()->hide();
@@ -3269,9 +3379,11 @@ public:
         if (m_isVideo && m_path == path && isActive()) {
             placeAt(cursor); return;
         }
+        cancelVideoDefer();
+        ++m_previewGen; // stale hw probe/decode for previous file dies
         QRect oldGeo = geometry();
         beginSwap();
-        stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
+        stopMovie(); m_genMode = -1; m_isVideo = true; m_isAudio = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoThumb = thumb;
         m_vw = m_vh = 0; // never carry previous video's dims (cycle)
         resetTransform();
@@ -3319,6 +3431,19 @@ public:
             show(); raise();
             endSwap();
         }
+        if (scrollingRecently()) {
+            // Poster/placeholder only until scroll settles; stop
+            // the previous file too, or it keeps decoding hidden.
+            m_videoDeferred = true;
+            m_mpv->stop();
+            qint64 wait = kScrollSettleMs -
+                (QDateTime::currentMSecsSinceEpoch() - m_lastScrollMs);
+            m_videoStartTimer.start(int(qMax<qint64>(wait, 1)));
+            return;
+        }
+        startVideoPlayback(path);
+    }
+    void startVideoPlayback(const QString &path) {
         ensureMpv()->setMuted(!g_soundEnabled);
         QSize known = MpvWidget::knownDims(path);
         bool hwOn = appSettings().value("hwdec", false).toBool();
@@ -3369,6 +3494,7 @@ public:
         return !m_image->pixmap().isNull() || !m_image->text().isEmpty();
     }
     void closePreview() {
+        cancelVideoDefer();
         stopMovie(); ++m_previewGen;
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); }
         setUpdatesEnabled(true);
@@ -3441,6 +3567,7 @@ public:
         // deltaY is wheelScrubDelta() output (already reversed):
         // negative advances, positive goes back (video/PDF/text).
         if (m_isVideo) {
+            noteUserStep(); // scrub intent: start/resume now
             double step = scrubStep(shift);
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr, "[alt-wheel] deltaY=%d step=%.2f pos=%.2f\n",
@@ -3458,11 +3585,11 @@ public:
     MpvWidget *mpv() { return ensureMpv(); }
     double scrubStep(bool shift) const {
         double dur = m_mpv ? m_mpv->duration() : 0;
-        if (dur <= 0) return shift ? 30.0 : 5.0;
-        // Floor 1s: 0.5s back under continuing playback read as
-        // "both directions advance" on short clips.
-        return shift ? qBound(5.0, dur * 0.1, 60.0)
-                     : qBound(1.0, dur * 0.02, 15.0);
+        double speed = qBound(0.1, g_altScrubSpeed, 3.0);
+        if (dur <= 0) return (shift ? 30.0 : 5.0) * speed;
+        // 1s floor at 100% (Settings > Video, default 50% slower).
+        return (shift ? qBound(5.0, dur * 0.1, 60.0)
+                      : qBound(1.0, dur * 0.02, 15.0)) * speed;
     }
 signals:
     void stepFile(int delta);
@@ -3573,10 +3700,14 @@ private:
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
     bool m_isVideo = false;
+    bool m_isAudio = false;
     bool m_videoAwaiting = false;
     bool m_videoPlaceholder = false;
     bool m_dimmed = false, m_scrollDim = false, m_menuDim = false;
     QTimer m_dimTimer;
+    bool m_videoDeferred = false, m_scrollPausedVideo = false;
+    qint64 m_lastScrollMs = 0;
+    QTimer m_videoStartTimer;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0, m_vw = 0, m_vh = 0;
     QPixmap m_basePixmap;
@@ -5522,9 +5653,13 @@ public:
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
-            if (previewOwner() == this) m_preview->noteScrolling();
+            // Any pane scrolling defers video start (shared preview);
+            // arrow-step ensureVisible is not user scrolling.
+            if (m_preview && !m_suppressScrollNote)
+                m_preview->noteScrolling();
             m_scrollDebounce.start(); // reprioritise thumbs around new viewport
-            refreshHoverAtCursor(); // scrolling moves items under a still cursor
+            if (m_preview)
+                refreshHoverAtCursor(); // items move under a still cursor
         });
         connect(&m_scrollAnim, &QTimer::timeout, this, [this] {
             double diff = m_scrollTarget - m_offset;
@@ -6137,6 +6272,14 @@ public:
                     m_offset = appSettings()
                         .value("folderScroll/" + folderKey(path), 0).toInt();
                 else if (resetScroll) m_offset = 0;
+                if (m_hasPendingAnchor) {
+                    m_hasPendingAnchor = false;
+                    ScrollAnchor pending = m_pendingAnchor;
+                    // Entries landed: anchor by index, not pixels.
+                    QTimer::singleShot(0, this, [this, pending] {
+                        restoreScrollAnchor(pending);
+                    });
+                }
                 if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
                 m_watcher->addPath(path);
                 QString parentDir = QFileInfo(path).absolutePath();
@@ -7427,6 +7570,7 @@ signals:
     void pathChanged(const QString &path);
     void status(const QString &text);
     void focusRequested(const Entry &e);
+    void focusMultiRequested(const QVector<Entry> &entries);
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
     void embedProgress(int done, int total);
@@ -8689,6 +8833,7 @@ protected:
         // Left/Right while previewing: cycle previews (wrapping), never
         // move the grid selection/focus.
         m_stepClock.restart();
+        if (m_preview) m_preview->noteUserStep();
         // Folder state alone decides: on fresh open m_hover/entries
         // can be reset by the async listing landing after hover,
         // and gating on them silently dropped Left/Right until
@@ -8724,8 +8869,10 @@ protected:
     }
     void ensureVisible(int i) {
         QRect r = cellRect(i);
+        m_suppressScrollNote = true; // arrow step, not user scroll
         if (r.top() < 0) m_scroll->setValue(m_offset + r.top() - 8);
         else if (r.bottom() > height()) m_scroll->setValue(m_offset + r.bottom() - height() + 8);
+        m_suppressScrollNote = false;
     }
 
     QPixmap dragPixmap() {
@@ -8815,6 +8962,10 @@ protected:
                 else m_hoverTimer.start();
             }
         }
+        // Subtle fade while cursor moving, linger after it stops
+        // (same toggle/alpha as scroll fade).
+        if (m_preview->isActive() && previewOwner() == this)
+            m_preview->noteCursorMoving();
         if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
             (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging &&
             m_selection.contains(indexAt(m_pressPos))) {
@@ -9071,28 +9222,7 @@ private:
             if (m_selected >= 0) openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
             break;
         case Qt::Key_Backspace: goUp(); break;
-        case Qt::Key_Space: {
-            // Folder-inner preview: focus the inner file being previewed,
-            // not the folder entry (which has no image to show).
-            if (previewOwner() == this && m_preview->isActive() && !m_folderPreviewDir.isEmpty() &&
-                !m_folderFiles.isEmpty()) {
-                int fi2 = (m_folderIdx % m_folderFiles.size() +
-                           m_folderFiles.size()) % m_folderFiles.size();
-                QString p = m_folderFiles[fi2];
-                QFileInfo qfi(p);
-                Entry inner;
-                inner.name = qfi.fileName(); inner.path = p;
-                inner.isDir = false; inner.size = qfi.size();
-                inner.mtime = qfi.lastModified().toSecsSinceEpoch();
-                inner.kind = kindOf(inner.name, false);
-                emit focusRequested(inner);
-                break;
-            }
-            int idx = m_hover >= 0 ? m_hover : m_selected;
-            if (idx >= 0) { m_selected = idx; m_selection = {idx}; update();
-                            emit focusRequested(m_entries[idx]); }
-        }
-            break;
+        case Qt::Key_Space: focusHovered(); break;
         case Qt::Key_F2: if (!isInTrash(m_dir)) renameSelected(); break;
         case Qt::Key_Delete:
             // In Trash (incl. inside a trashed folder) Del is
@@ -10331,6 +10461,34 @@ public:
             if (m_entries[i].path == path) { setSingleSelection(i); return true; }
         return false;
     }
+    // Scroll anchor = top visible entry + intra-row offset, so
+    // split on/off (pane width halves/doubles, cols change)
+    // keeps the same place instead of the same pixel offset.
+    struct ScrollAnchor { int index = 0; int intra = 0; int offset = 0; };
+    ScrollAnchor scrollAnchor() const {
+        ScrollAnchor a;
+        a.offset = m_offset;
+        int colsN = m_grid ? cols() : 1;
+        int row = qMax(0, (m_offset - barHeight() - 2) / cellH());
+        a.index = row * colsN;
+        a.intra = m_offset - (barHeight() + 2 + row * cellH());
+        return a;
+    }
+    int scrollOffset() const { return m_offset; }
+    void restoreScrollAnchor(const ScrollAnchor &a) {
+        if (m_entries.isEmpty()) { // listing not landed yet
+            m_pendingAnchor = a;
+            m_hasPendingAnchor = true;
+            m_offset = a.offset;
+            return;
+        }
+        int colsN = m_grid ? cols() : 1;
+        int row = qBound(0, a.index, int(m_entries.size()) - 1) / colsN;
+        updateScroll();
+        m_scroll->setValue(qBound(0, barHeight() + 2 + row * cellH() +
+                                         a.intra,
+                                  m_scroll->maximum()));
+    }
     qint64 entryDirCount(const QString &path) const {
         for (const Entry &e : m_entries)
             if (e.path == path) return e.dirCount;
@@ -10386,6 +10544,21 @@ public:
             return;
         }
         int idx = m_hover >= 0 ? m_hover : m_selected;
+        // Multi-select Space: selection wins when hovered/selected
+        // item is part of it; hover outside it stays single.
+        if (m_selection.size() > 1 &&
+            (m_hover < 0 || m_selection.contains(idx))) {
+            QVector<int> idxs(m_selection.begin(), m_selection.end());
+            std::sort(idxs.begin(), idxs.end());
+            QVector<Entry> entries;
+            for (int i : idxs)
+                if (i >= 0 && i < m_entries.size())
+                    entries.push_back(m_entries[i]);
+            if (entries.size() > 1) {
+                emit focusMultiRequested(entries);
+                return;
+            }
+        }
         if (idx >= 0 && idx < m_entries.size()) {
             m_selected = idx; m_selection = {idx}; update();
             emit focusRequested(m_entries[idx]);
@@ -10461,6 +10634,8 @@ private:
     int m_lastDeselected = -1;
     int m_offset = 0, m_selected = -1, m_hover = -1, m_anchor = -1;
     int m_savedScroll = -1; // scroll before filter/search, restored on clear
+    ScrollAnchor m_pendingAnchor;
+    bool m_hasPendingAnchor = false;
     bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
@@ -10499,7 +10674,8 @@ private:
     QElapsedTimer m_stepClock;
     QString m_typeBuffer;
     QFileSystemWatcher *m_watcher;
-    HoverPreview *m_preview;
+    HoverPreview *m_preview = nullptr;
+    bool m_suppressScrollNote = false;
     QVector<IndexEntry> m_index;
     QElapsedTimer m_indexStreamClock;
     QString m_indexRoot, m_pendingQuery, m_searchQuery;
@@ -10879,6 +11055,312 @@ protected:
             setFormat(0, text.size(), fmt(com));
     }
 };
+// Multi-select Space focus: infini pan/zoom canvas. Grid mode is
+// justified rect-packed rows (selection order, no gaps beyond a
+// hairline); Overlap mode stacks every item in one box and a
+// bottom slider crossfades between neighbours. Videos play
+// (muted, capped) in grid; in overlap the current pair plays and
+// frames are painted with opacity for the fade. Rest: poster.
+class MultiFocusCanvas : public QWidget {
+    Q_OBJECT
+public:
+    explicit MultiFocusCanvas(QWidget *p = nullptr) : QWidget(p) {
+        setMouseTracking(true);
+        m_timer.setInterval(33);
+        connect(&m_timer, &QTimer::timeout, this, [this] {
+            if (m_overlap && isVisible()) update();
+        });
+    }
+    void setItems(const QVector<Entry> &entries) {
+        clearItems();
+        const quint64 gen = ++m_gen;
+        int n = qMin(int(entries.size()), 256);
+        int maxDim = n <= 12 ? 1600 : n <= 48 ? 768 : 384;
+        for (int i = 0; i < n; ++i) {
+            Item it;
+            it.e = entries[i];
+            if (!it.e.thumb.isNull()) it.img = it.e.thumb.toImage();
+            m_items.push_back(it);
+            const QString path = it.e.path;
+            const Kind kind = it.e.kind;
+            auto *w = new QFutureWatcher<QImage>(this);
+            connect(w, &QFutureWatcher<QImage>::finished, this,
+                    [this, w, gen, i] {
+                QImage img = w->result(); w->deleteLater();
+                if (gen != m_gen || i >= m_items.size()) return;
+                if (!img.isNull()) {
+                    m_items[i].img = img;
+                    layout();
+                    if (!m_userMoved) fit();
+                    layoutMpv();
+                    update();
+                }
+            });
+            w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim] {
+                if (kind == Kind::Image) return decodeImage(path, maxDim);
+                if (kind == Kind::Video || kind == Kind::Audio)
+                    return makeVideoPoster(path);
+                if (kind == Kind::Pdf) return makePdfThumb(path, 768);
+                QImage img = decodeImage(path, maxDim);
+                if (img.isNull()) img = makeArchiveThumb(path, QSize(768, 576));
+                return img;
+            }));
+        }
+        m_overlap = false;
+        m_fade = 0;
+        m_userMoved = false;
+        layout();
+        fit();
+        layoutMpv();
+        update();
+    }
+    void clearItems() {
+        ++m_gen;
+        m_timer.stop();
+        for (auto &it : m_items)
+            if (it.mpv) { it.mpv->stop(); delete it.mpv; it.mpv = nullptr; }
+        m_items.clear();
+    }
+    int count() const { return m_items.size(); }
+    bool overlap() const { return m_overlap; }
+    double fadePos() const { return m_fade; }
+    double zoom() const { return m_zoom; }
+    QRectF itemRect(int i) const {
+        return i >= 0 && i < m_items.size() ? m_items[i].rect : QRectF();
+    }
+    void setOverlap(bool on) {
+        if (m_overlap == on) return;
+        m_overlap = on;
+        m_userMoved = false;
+        fit();
+        layoutMpv();
+        if (on) m_timer.start(); else m_timer.stop();
+        update();
+    }
+    void setFade(double pos) {
+        m_fade = qBound(0.0, pos, double(qMax(0, int(m_items.size()) - 1)));
+        layoutMpv();
+        update();
+    }
+    void fit() {
+        if (width() <= 0 || height() <= 0) return;
+        QRectF b = m_overlap ? QRectF(0, 0, 1600, 1000) : m_bounds;
+        if (b.isEmpty()) return;
+        m_zoom = qMin(width() / b.width(), height() / b.height()) * 0.98;
+        m_pan = QPointF(width() / 2.0, height() / 2.0) -
+                b.center() * m_zoom;
+    }
+protected:
+    void resizeEvent(QResizeEvent *) override {
+        if (!m_userMoved) fit();
+        layoutMpv();
+    }
+    void wheelEvent(QWheelEvent *e) override {
+        double old = m_zoom;
+        m_zoom = qBound(0.01, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87),
+                        20.0);
+        QPointF cur = e->position();
+        m_pan = cur - (cur - m_pan) * (m_zoom / old); // cursor anchored
+        m_userMoved = true;
+        layoutMpv();
+        update();
+        e->accept();
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton) {
+            m_dragging = true;
+            m_dragStart = e->pos();
+            m_panStart = m_pan;
+        }
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!m_dragging) return;
+        m_pan = m_panStart + (e->pos() - m_dragStart);
+        m_userMoved = true;
+        layoutMpv();
+        update();
+    }
+    void mouseReleaseEvent(QMouseEvent *) override { m_dragging = false; }
+    void mouseDoubleClickEvent(QMouseEvent *) override {
+        m_userMoved = false;
+        fit();
+        layoutMpv();
+        update();
+    }
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (m_overlap) {
+            int i = qBound(0, int(m_fade), qMax(0, int(m_items.size()) - 1));
+            double frac = m_fade - i;
+            paintItem(p, i, 1.0);
+            if (frac > 0.001 && i + 1 < m_items.size())
+                paintItem(p, i + 1, frac);
+            return;
+        }
+        for (int i = 0; i < m_items.size(); ++i) {
+            // Playing videos paint themselves as child widgets.
+            if (m_items[i].mpv && m_items[i].mpv->isVisible()) continue;
+            paintItem(p, i, 1.0);
+        }
+    }
+private:
+    struct Item {
+        Entry e;
+        QImage img;
+        QRectF rect;
+        MpvWidget *mpv = nullptr;
+    };
+    static QThreadPool *loadPool() {
+        static QThreadPool *pool = [] {
+            auto *pl = new QThreadPool;
+            pl->setMaxThreadCount(4);
+            return pl;
+        }();
+        return pool;
+    }
+    double aspect(const Item &it) const {
+        if (!it.img.isNull() && it.img.height() > 0)
+            return double(it.img.width()) / it.img.height();
+        return 4.0 / 3.0;
+    }
+    // Justified rows: pack at a target height, scale each full
+    // row to exactly the layout width (rect-packed, no gaps).
+    void layout() {
+        const double W = 1600.0, gap = 8.0;
+        double totalArea = 0;
+        for (const auto &it : m_items) totalArea += aspect(it);
+        // Row height so packed bounds aspect ~= canvas aspect:
+        // a tall narrow stack wastes both sides of the window.
+        double viewAspect = height() > 0 ? double(width()) / height() : 1.6;
+        double targetH = m_items.isEmpty() ? 400
+            : qBound(80.0,
+                     std::sqrt(W * (W / qMax(0.5, viewAspect)) /
+                               qMax(1.0, totalArea)),
+                     700.0);
+        double x = 0, y = 0;
+        int rowStart = 0;
+        double rowAspect = 0;
+        auto flushRow = [&](int end, bool last) {
+            if (end <= rowStart) return;
+            double avail = W - gap * (end - rowStart - 1);
+            double h = last ? qMin(targetH, avail / rowAspect)
+                            : avail / rowAspect;
+            double cx = 0;
+            for (int i = rowStart; i < end; ++i) {
+                double w = aspect(m_items[i]) * h;
+                m_items[i].rect = QRectF(cx, y, w, h);
+                cx += w + gap;
+            }
+            y += h + gap;
+            rowStart = end;
+            rowAspect = 0;
+            x = 0;
+        };
+        for (int i = 0; i < m_items.size(); ++i) {
+            double w = aspect(m_items[i]) * targetH;
+            if (x > 0 && x + w > W) flushRow(i, false);
+            x += w + gap;
+            rowAspect += aspect(m_items[i]);
+        }
+        flushRow(int(m_items.size()), true);
+        m_bounds = QRectF(0, 0, W, qMax(0.0, y - gap));
+    }
+    QRectF screenRect(const Item &it) const {
+        QRectF world = m_overlap ? QRectF(0, 0, 1600, 1000) : it.rect;
+        if (m_overlap) { // contain in the shared box
+            double a = aspect(it);
+            QSizeF s = a > 1.6 ? QSizeF(1600, 1600 / a)
+                               : QSizeF(1000 * a, 1000);
+            world = QRectF((1600 - s.width()) / 2,
+                           (1000 - s.height()) / 2, s.width(), s.height());
+        }
+        return QRectF(world.topLeft() * m_zoom + m_pan,
+                      world.size() * m_zoom);
+    }
+    QImage itemImage(Item &it) {
+        if (it.e.kind == Kind::Video && it.mpv && it.mpv->hasFrame())
+            return it.mpv->currentFrame();
+        return it.img;
+    }
+    void paintItem(QPainter &p, int i, double opacity) {
+        if (i < 0 || i >= m_items.size()) return;
+        Item &it = m_items[i];
+        QRectF r = screenRect(it);
+        if (!r.intersects(rect())) return;
+        p.setOpacity(opacity);
+        QImage img = itemImage(it);
+        if (!img.isNull()) {
+            // Visible crop only, sampled from source (zoom-safe).
+            QRectF vis = r.intersected(rect());
+            double sx = img.width() / r.width();
+            double sy = img.height() / r.height();
+            QRectF src((vis.x() - r.x()) * sx, (vis.y() - r.y()) * sy,
+                       vis.width() * sx, vis.height() * sy);
+            p.drawImage(vis, img, src);
+        } else {
+            p.fillRect(r, QColor(40, 40, 46));
+            p.setPen(Qt::white);
+            p.drawText(r, Qt::AlignCenter, it.e.name);
+        }
+        if (it.e.kind == Kind::Video &&
+            !(it.mpv && it.mpv->isVisible())) {
+            p.setPen(Qt::white);
+            QFont f = p.font();
+            f.setPixelSize(qBound(14, int(r.height() / 6), 64));
+            p.setFont(f);
+            p.drawText(r, Qt::AlignCenter, "▶");
+        }
+        p.setOpacity(1.0);
+    }
+    MpvWidget *ensureVideo(Item &it) {
+        if (!it.mpv) {
+            it.mpv = new MpvWidget(this);
+            it.mpv->setAttribute(Qt::WA_TransparentForMouseEvents);
+            it.mpv->setMuted(true); // multi: never a chorus
+            it.mpv->playFile(it.e.path);
+        }
+        return it.mpv;
+    }
+    void layoutMpv() {
+        int playing = 0;
+        int cur = qBound(0, int(m_fade), qMax(0, int(m_items.size()) - 1));
+        for (int i = 0; i < m_items.size(); ++i) {
+            Item &it = m_items[i];
+            if (it.e.kind != Kind::Video) continue;
+            QRectF r = screenRect(it);
+            bool want = false;
+            if (m_overlap)
+                want = (i == cur || i == cur + 1);
+            else
+                want = r.intersects(rect()) && playing < 6;
+            if (want) {
+                ++playing;
+                MpvWidget *m = ensureVideo(it);
+                m->setPaused(false);
+                if (m_overlap) {
+                    m->hide(); // frames painted with fade opacity
+                } else {
+                    m->setGeometry(r.toRect());
+                    m->show();
+                    m->raise();
+                }
+            } else if (it.mpv) {
+                it.mpv->setPaused(true);
+                it.mpv->hide();
+            }
+        }
+    }
+    QVector<Item> m_items;
+    QRectF m_bounds;
+    double m_zoom = 1.0, m_fade = 0;
+    QPointF m_pan, m_panStart;
+    QPoint m_dragStart;
+    bool m_overlap = false, m_dragging = false, m_userMoved = false;
+    quint64 m_gen = 0;
+    QTimer m_timer;
+};
+
 class FocusOverlay : public QWidget {
     Q_OBJECT
 public:
@@ -10889,9 +11371,29 @@ public:
         setStyleSheet("FocusOverlay{background: transparent;}");
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(12, 8, 12, 8);
+        auto *titleRow = new QHBoxLayout();
         m_title = new QLabel(this);
         m_title->setStyleSheet("color: white; font-size: 15px;");
-        lay->addWidget(m_title);
+        titleRow->addWidget(m_title);
+        titleRow->addStretch(1);
+        m_gridBtn = new QPushButton("Grid", this);
+        m_overlapBtn = new QPushButton("Overlap", this);
+        for (QPushButton *b : {m_gridBtn, m_overlapBtn}) {
+            b->setCheckable(true);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setStyleSheet(
+                "color:white;background:#333;border-radius:4px;"
+                "padding:4px 12px;"
+                ":checked{background:#2a6db0;color:white;}");
+            b->hide();
+            titleRow->addWidget(b);
+        }
+        m_gridBtn->setChecked(true);
+        connect(m_gridBtn, &QPushButton::clicked, this,
+                [this] { setMultiOverlap(false); });
+        connect(m_overlapBtn, &QPushButton::clicked, this,
+                [this] { setMultiOverlap(true); });
+        lay->addLayout(titleRow);
         m_stack = new QStackedWidget(this);
         m_stack->setStyleSheet("QStackedWidget{background: transparent;}");
         lay->addWidget(m_stack, 1);
@@ -10991,10 +11493,25 @@ public:
             if (dur > 0 && !m_seek->isSliderDown())
                 m_seek->setValue(int(pos / dur * 1000));
         });
+        // multi-select page (index 4) + overlap fade slider
+        m_multi = new MultiFocusCanvas(this);
+        m_stack->addWidget(m_multi);
+        m_fadeSlider = new QSlider(Qt::Horizontal, this);
+        m_fadeSlider->setObjectName("multiFade");
+        m_fadeSlider->setFocusPolicy(Qt::NoFocus);
+        m_fadeSlider->hide();
+        connect(m_fadeSlider, &QSlider::valueChanged, this, [this](int v) {
+            m_multi->setFade(v / 100.0);
+        });
+        lay->addWidget(m_fadeSlider);
         hide();
     }
     void openFocus(const Entry &e) {
         ++m_loadGen;
+        if (m_multi) m_multi->clearItems();
+        if (m_gridBtn) m_gridBtn->hide();
+        if (m_overlapBtn) m_overlapBtn->hide();
+        if (m_fadeSlider) m_fadeSlider->hide();
         const quint64 gen = m_loadGen;
         m_rot = 0; m_flipH = m_flipV = m_invert = false;
         m_zoom = 1.0; m_pan = QPoint();
@@ -11114,6 +11631,58 @@ public:
         // (parent is the main window: full coverage incl. toolbar)
         show();
         raise();
+        setFocus();
+    }
+    void setMultiOverlap(bool on) {
+        m_gridBtn->setChecked(!on);
+        m_overlapBtn->setChecked(on);
+        // :checked stylesheet does not paint under Fusion/Breeze
+        // here; set the active button's colours explicitly.
+        auto styleBtn = [](QPushButton *btn, bool active) {
+            btn->setStyleSheet(active
+                ? "color:white;background:#2a6db0;border-radius:4px;"
+                  "padding:4px 12px;"
+                : "color:white;background:#333;border-radius:4px;"
+                  "padding:4px 12px;");
+        };
+        styleBtn(m_gridBtn, !on);
+        styleBtn(m_overlapBtn, on);
+        m_fadeSlider->setVisible(on && m_stack->currentIndex() == 4);
+        m_multi->setOverlap(on);
+    }
+    bool multiOpen() const {
+        return isVisible() && m_stack->currentIndex() == 4;
+    }
+    MultiFocusCanvas *multiCanvas() const { return m_multi; }
+    void openMulti(const QVector<Entry> &entries) {
+        if (entries.size() == 1) { openFocus(entries[0]); return; }
+        ++m_loadGen;
+        m_mpv->stop();
+        if (parentWidget()) {
+            QPixmap shot = parentWidget()->grab();
+            m_backdrop = shot.scaled(qMax(1, shot.width() / 24),
+                                     qMax(1, shot.height() / 24),
+                                     Qt::IgnoreAspectRatio,
+                                     Qt::FastTransformation);
+        }
+        m_path.clear();
+        m_hasSel = false;
+        if (m_selBox) m_selBox->hide();
+        m_title->setText(QString("%1 files").arg(entries.size()));
+        m_hint->setText("Wheel zoom · drag pan · Space/Esc close");
+        m_gridBtn->show();
+        m_overlapBtn->show();
+        m_fadeSlider->setRange(0, qMax(0, int(entries.size()) - 1) * 100);
+        m_fadeSlider->setValue(0);
+        m_stack->setCurrentIndex(4);
+        if (parentWidget()) setGeometry(parentWidget()->rect());
+        show();
+        raise();
+        // Canvas sized by layout now: set items after show so
+        // fit() sees real geometry.
+        m_multi->setItems(entries);
+        setMultiOverlap(false); // Grid default
+        g_focusOpen = true;
         setFocus();
     }
     void applyTransform() {
@@ -11243,6 +11812,7 @@ public:
         g_focusOpen = false;
         ++m_loadGen;
         hide(); // vanish first; mpv stop after, off the close path
+        if (m_multi) m_multi->clearItems();
         QTimer::singleShot(0, this, [this] { m_mpv->stop(); });
         emit closed();
     }
@@ -11256,6 +11826,7 @@ protected:
         if (e->key() == Qt::Key_Space || e->key() == Qt::Key_Escape) closeFocus();
         else if (m_stack->currentIndex() == 2 && e->key() == Qt::Key_PageDown) pdfGo(m_pdfPage + 1);
         else if (m_stack->currentIndex() == 2 && e->key() == Qt::Key_PageUp) pdfGo(m_pdfPage - 1);
+        else if (m_stack->currentIndex() == 4) QWidget::keyPressEvent(e);
         else if (e->key() == Qt::Key_Q) { m_flipH = !m_flipH; applyTransform(); }
         else if (e->key() == Qt::Key_W) { m_flipV = !m_flipV; applyTransform(); }
         else if (e->key() == Qt::Key_E) { m_rot = (m_rot + 90) % 360; applyTransform(); }
@@ -11741,6 +12312,9 @@ private:
         updateSelBox();
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
+    QPushButton *m_gridBtn = nullptr, *m_overlapBtn = nullptr;
+    MultiFocusCanvas *m_multi = nullptr;
+    QSlider *m_fadeSlider = nullptr;
     QWidget *m_selBox = nullptr;
     QLabel *m_zoomLabel = nullptr;
     int m_rot = 0; bool m_flipH = false, m_flipV = false, m_invert = false;
@@ -11791,11 +12365,27 @@ protected:
     }
 public:
     void hoverFile(const QString &path) { view()->hoverPath(path); }
+    FocusOverlay *ensureFocusOverlay() {
+        if (!m_focus) {
+            m_focus = new FocusOverlay(this); // covers whole window
+            connect(m_focus, &FocusOverlay::regionSearch, this,
+                    [this](const QImage &region, const QString &path) {
+                        view()->setSimilarityImage(region, path);
+                    });
+            connect(m_focus, &FocusOverlay::cropSearchRequested, this,
+                    [this](const QString &path) {
+                        view()->searchByCrop(path);
+                    });
+            connect(m_focus, &FocusOverlay::closed, this, [this] {
+                if (view()) view()->setFocus();
+            });
+        }
+        return m_focus;
+    }
     void focusFile(const QString &path) {
         Entry e; e.path = path; e.name = QFileInfo(path).fileName();
         e.kind = kindOf(e.name, false);
-        if (!m_focus) m_focus = new FocusOverlay(this);
-        m_focus->openFocus(e);
+        ensureFocusOverlay()->openFocus(e);
     }
     FocusOverlay *focusOverlay() const { return m_focus; }
     // Palette above its button, clamped inside the app window
@@ -11994,6 +12584,7 @@ public:
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
         g_fillWidth = settings.value("fillWidth", true).toBool();
         g_previewDim = settings.value("previewDim", true).toBool();
+        g_altScrubSpeed = qBound(0.1, settings.value("altScrubSpeed", 0.5).toDouble(), 3.0);
         g_previewFill = settings.value("previewFill", true).toBool();
         g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
         g_scrollBars = settings.value("scrollBars", false).toBool();
@@ -12388,7 +12979,7 @@ public:
                 appSettings().setValue("fillWidth", on);
                 forEachView([](FileView *fv) { fv->updateScroll(); fv->update(); });
             });
-            QAction *dim = showMenu->addAction("Fade preview scrolling");
+            QAction *dim = showMenu->addAction("Fade preview");
             dim->setCheckable(true); dim->setChecked(g_previewDim);
             connect(dim, &QAction::toggled, this, [](bool on) {
                 g_previewDim = on;
@@ -12497,10 +13088,25 @@ public:
             }
     }
     void toggleSplit() {
+        // Preserve scrollbar place (top entry) across the width
+        // change, both ways; a fresh right pane inherits it too.
+        QHash<FileView *, FileView::ScrollAnchor> anchors;
+        forEachView([&](FileView *fv) {
+            anchors[fv] = fv->scrollAnchor();
+        });
+        auto restore = [this, anchors] {
+            for (auto it = anchors.begin(); it != anchors.end(); ++it)
+                it.key()->restoreScrollAnchor(it.value());
+        };
         if (m_tabs2->isHidden()) {
+            FileView *src = view();
+            auto srcAnchor = src ? src->scrollAnchor()
+                                 : FileView::ScrollAnchor();
             m_tabs2->show();
-            
-            if (m_tabs2->count() == 0 && view()) addTab(view()->dir(), m_tabs2);
+            if (m_tabs2->count() == 0 && src) {
+                FileView *nv = addTab(src->dir(), m_tabs2);
+                if (nv) nv->restoreScrollAnchor(srcAnchor);
+            }
             m_paneSplit->setSizes({width() / 2, width() / 2});
             syncChrome(); // split button checked (Ctrl+\ path too)
         } else {
@@ -12515,6 +13121,8 @@ public:
             m_activeTabs = m_tabs;
             syncChrome();
         }
+        restore();
+        QTimer::singleShot(0, this, restore); // after splitter layout
     }
     bool handlePaneEvent(QObject *obj, QEvent *ev) {
         // Dragging a tab down into the viewer splits: tab moves to other pane.
@@ -12630,19 +13238,12 @@ public:
         });
         connect(v, &FileView::focusRequested, this, [this, v](const Entry &e) {
             v->closePreviewIfAny();
-            if (!m_focus) {
-                m_focus = new FocusOverlay(this); // covers the whole window
-                connect(m_focus, &FocusOverlay::regionSearch, this,
-                        [this](const QImage &region, const QString &path) {
-                            view()->setSimilarityImage(region, path);
-                        });
-                connect(m_focus, &FocusOverlay::cropSearchRequested, this,
-                        [this](const QString &path) { view()->searchByCrop(path); });
-                connect(m_focus, &FocusOverlay::closed, this, [this] {
-                    if (view()) view()->setFocus();
-                });
-            }
-            m_focus->openFocus(e);
+            ensureFocusOverlay()->openFocus(e);
+        });
+        connect(v, &FileView::focusMultiRequested, this,
+                [this, v](const QVector<Entry> &entries) {
+            v->closePreviewIfAny();
+            ensureFocusOverlay()->openMulti(entries);
         });
         connect(v, &FileView::embedProgress, this, [this, v](int done, int total) {
             // Idle: active folder done -> index other open folders.
@@ -12792,14 +13393,9 @@ private:
             // text instead, matching the theme's foreground.
             bool dark = qApp->palette().color(QPalette::Window)
                             .lightness() < 128;
+            (void)dark; // disabled text: PhotonStyle paint, not CSS
             qApp->setStyleSheet(
-                "QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}"
-                "QMenu::item:disabled{color:" +
-                QString(dark ? "rgba(230,230,230,90)"
-                             : "rgba(0,0,0,90)") +
-                ";}QPushButton:disabled{color:" +
-                QString(dark ? "rgba(230,230,230,90)"
-                             : "rgba(0,0,0,90)") + ";}");
+                "QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
         });
         update();
     }
@@ -13067,6 +13663,43 @@ private:
         connect(edit, &QMenu::aboutToShow, this, [undoAct] {
             undoAct->setText(undoLabel());
             undoAct->setEnabled(!undoStack().isEmpty());
+        });
+        edit->addSeparator();
+        edit->addAction("Settings…", this, [this] {
+            QDialog dlg(this);
+            dlg.setObjectName("settingsDialog");
+            dlg.setWindowTitle("Settings");
+            auto *lay = new QVBoxLayout(&dlg);
+            auto *tabs = new QTabWidget(&dlg);
+            auto *video = new QWidget(tabs);
+            auto *form = new QFormLayout(video);
+            auto *speed = new QSpinBox(video);
+            speed->setObjectName("altScrubSpeed");
+            speed->setRange(10, 300);
+            speed->setSuffix(" %");
+            speed->setValue(int(qRound(g_altScrubSpeed * 100)));
+            auto *slider = new QSlider(Qt::Horizontal, video);
+            slider->setRange(10, 300);
+            slider->setValue(speed->value());
+            connect(slider, &QSlider::valueChanged, speed,
+                    &QSpinBox::setValue);
+            connect(speed, &QSpinBox::valueChanged, slider,
+                    &QSlider::setValue);
+            form->addRow("Alt+scroll scrub speed:", speed);
+            form->addRow(slider);
+            tabs->addTab(video, "Video");
+            lay->addWidget(tabs);
+            auto *buttons = new QDialogButtonBox(
+                QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+            lay->addWidget(buttons);
+            connect(buttons, &QDialogButtonBox::accepted, &dlg,
+                    &QDialog::accept);
+            connect(buttons, &QDialogButtonBox::rejected, &dlg,
+                    &QDialog::reject);
+            if (dlg.exec() == QDialog::Accepted) {
+                g_altScrubSpeed = speed->value() / 100.0;
+                appSettings().setValue("altScrubSpeed", g_altScrubSpeed);
+            }
         });
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] {
             QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -13823,6 +14456,11 @@ int main(int argc, char **argv) {
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
             return runPackLockChild(argc, argv, i);
     PhotonApp app(argc, argv);
+    {
+        QString base = QApplication::style()->objectName();
+        QApplication::setStyle(base.isEmpty() ? new PhotonStyle
+                                              : new PhotonStyle(base));
+    }
     dbgBoot("app created");
     QCoreApplication::setOrganizationName("photon");
     QCoreApplication::setApplicationName("photon");
@@ -15665,6 +16303,8 @@ int main(int argc, char **argv) {
             QString vid = QCoreApplication::applicationDirPath() +
                           "/../testdata/films/apple.mp4";
             if (QFile::exists(vid)) {
+                double savedScrubSpeed = g_altScrubSpeed;
+                g_altScrubSpeed = 1.0; // old-step expectations below
                 HoverPreview hp(&host);
                 hp.showVideo(vid, QPoint(100, 100));
                 pumpUntil([&] { return hp.mpv()->duration() > 0; }, 10000);
@@ -15710,8 +16350,10 @@ int main(int argc, char **argv) {
                                    Qt::NoScrollPhase, false);
                     QCoreApplication::sendEvent(&hp, &aw);
                 }
+                // 5 notches from ~3s clamps at 0 then replays:
+                // -3 threshold is unreachable at the clamp.
                 bool altBack = pumpUntil(
-                    [&] { return hp.mpv()->position() < afterCtrl - 3.0; },
+                    [&] { return hp.mpv()->position() < afterCtrl - 2.0; },
                     5000);
                 printf("[wheel-event] before=%.2f alt-fwd=%.2f alt=%.2f\n",
                        before, afterCtrl, hp.mpv()->position());
@@ -15753,6 +16395,270 @@ int main(int argc, char **argv) {
                 check(horizFwd && horizBack,
                       "synthetic horizontal wheel left fwd, right back");
                 hp.closePreview();
+                // Scrolling: poster only, mpv start deferred until
+                // settle; more scrolling pushes the start out.
+                hp.noteScrolling();
+                hp.showVideo(vid, QPoint(100, 100));
+                bool deferred = hp.videoDeferred() &&
+                                hp.mpv()->duration() == 0;
+                pumpUntil([] { return false; }, 150);
+                hp.noteScrolling(); // still scrolling
+                pumpUntil([] { return false; }, 150);
+                deferred = deferred && hp.videoDeferred() &&
+                           hp.mpv()->duration() == 0;
+                bool started = pumpUntil(
+                    [&] { return hp.mpv()->duration() > 0; }, 5000);
+                printf("[scroll-defer] deferred=%d started=%d\n",
+                       int(deferred), int(started));
+                check(deferred && started && !hp.videoDeferred(),
+                      "video start deferred while scrolling, starts on settle");
+                // Already playing: pause for scroll, resume on settle.
+                pumpUntil([&] { return !hp.mpv()->paused(); }, 5000);
+                hp.noteScrolling();
+                bool scrollPaused = pumpUntil(
+                    [&] { return hp.mpv()->paused(); }, 5000);
+                bool resumed = pumpUntil(
+                    [&] { return !hp.mpv()->paused(); }, 5000);
+                printf("[scroll-pause] paused=%d resumed=%d\n",
+                       int(scrollPaused), int(resumed));
+                check(scrollPaused && resumed,
+                      "playing video pauses while scrolling, resumes on settle");
+                // Cursor moving: same fade, lingers then clears.
+                hp.noteCursorMoving();
+                bool moveDim = hp.dimmed();
+                pumpUntil([] { return false; }, 150);
+                hp.noteCursorMoving(); // still moving: linger pushes out
+                pumpUntil([] { return false; }, 400);
+                moveDim = moveDim && hp.dimmed();
+                bool moveUndim = pumpUntil(
+                    [&] { return !hp.dimmed(); }, 5000);
+                printf("[move-fade] dim=%d undim=%d\n",
+                       int(moveDim), int(moveUndim));
+                check(moveDim && moveUndim,
+                      "preview fades while cursor moving, linger then clear");
+                // Scrub speed: default 50% is half the 100% step.
+                double step100 = hp.scrubStep(false);
+                g_altScrubSpeed = 0.5;
+                double step50 = hp.scrubStep(false);
+                check(step50 > 0 && qAbs(step50 * 2 - step100) < 0.01,
+                      "alt scrub default 50% slower than old step");
+                // Edit > Settings > Video tab persists speed.
+                {
+                    bool hadKey = appSettings().contains("altScrubSpeed");
+                    QVariant savedKey = appSettings().value("altScrubSpeed");
+                    MainWindow swin(tmp.path());
+                    QAction *settingsAct = nullptr;
+                    for (QAction *a : swin.findChildren<QAction *>())
+                        if (a->text() == "Settings…") settingsAct = a;
+                    bool dialogOk = false;
+                    QTimer::singleShot(0, [&] {
+                        auto *dlg = swin.findChild<QDialog *>(
+                            "settingsDialog");
+                        auto *tabs = dlg ? dlg->findChild<QTabWidget *>()
+                                         : nullptr;
+                        auto *spin = dlg ? dlg->findChild<QSpinBox *>(
+                                               "altScrubSpeed")
+                                         : nullptr;
+                        dialogOk = tabs && tabs->count() >= 1 &&
+                                   tabs->tabText(0) == "Video" && spin &&
+                                   spin->value() == 50;
+                        if (spin) spin->setValue(125);
+                        if (dlg) dlg->accept();
+                    });
+                    if (settingsAct) settingsAct->trigger();
+                    bool persisted = dialogOk &&
+                        qAbs(g_altScrubSpeed - 1.25) < 0.001 &&
+                        qAbs(appSettings().value("altScrubSpeed")
+                                 .toDouble() - 1.25) < 0.001;
+                    printf("[settings] dialog=%d speed=%.2f\n",
+                           int(dialogOk), g_altScrubSpeed);
+                    check(persisted,
+                          "Edit Settings Video tab scrub speed persists");
+                    if (hadKey) appSettings().setValue("altScrubSpeed",
+                                                       savedKey);
+                    else appSettings().remove("altScrubSpeed");
+                }
+                g_altScrubSpeed = savedScrubSpeed;
+                // Disabled Undo paint: dim translucent in both
+                // themes, never extra dark. Grab + pixel-check.
+                for (int dark = 0; dark <= 1; ++dark) {
+                    QPalette pal;
+                    pal.setColor(QPalette::Window,
+                                 dark ? QColor(32, 32, 36)
+                                      : QColor(245, 245, 245));
+                    pal.setColor(QPalette::WindowText,
+                                 dark ? QColor(230, 230, 230)
+                                      : Qt::black);
+                    pal.setColor(QPalette::Base, pal.color(QPalette::Window));
+                    pal.setColor(QPalette::Text,
+                                 pal.color(QPalette::WindowText));
+                    pal.setColor(QPalette::Button,
+                                 pal.color(QPalette::Window));
+                    pal.setColor(QPalette::ButtonText,
+                                 pal.color(QPalette::WindowText));
+                    QMenu menu;
+                    menu.setPalette(pal);
+                    QAction *undoA = menu.addAction("Undo");
+                    undoA->setEnabled(false);
+                    QAction *openA = menu.addAction("Open");
+                    menu.show();
+                    QCoreApplication::processEvents();
+                    QImage shot = menu.grab().toImage();
+                    shot.save(QDir::tempPath() +
+                              (dark ? "/photon-disabled-dark.png"
+                                    : "/photon-disabled-light.png"));
+                    auto rowDist = [&](QAction *a, int *dir) {
+                        QRect r = menu.actionGeometry(a);
+                        QColor bg = shot.pixelColor(2, r.center().y());
+                        int best = 0; *dir = 0;
+                        for (int y = r.top(); y <= r.bottom(); ++y)
+                            for (int x = 0; x < shot.width(); ++x) {
+                                QColor c = shot.pixelColor(x, y);
+                                int d = qAbs(c.red() - bg.red()) +
+                                        qAbs(c.green() - bg.green()) +
+                                        qAbs(c.blue() - bg.blue());
+                                if (d > best) {
+                                    best = d;
+                                    *dir = c.lightness() -
+                                           bg.lightness();
+                                }
+                            }
+                        return best;
+                    };
+                    int undoDir = 0, openDir = 0;
+                    int undoDist = rowDist(undoA, &undoDir);
+                    int openDist = rowDist(openA, &openDir);
+                    printf("[disabled-%s] undoDist=%d dir=%d "
+                           "openDist=%d dir=%d\n",
+                           dark ? "dark" : "light", undoDist, undoDir,
+                           openDist, openDir);
+                    check(undoDist > 40 && undoDist < openDist * 0.75 &&
+                          ((undoDir > 0) == (dark != 0)),
+                          dark ? "disabled Undo dim translucent dark"
+                               : "disabled Undo dim translucent light");
+                    menu.hide();
+                }
+                hp.closePreview();
+                // Multi-select Space focus: packed grid default,
+                // Overlap + bottom fade slider, pan/zoom, mixed
+                // image/video, Space closes.
+                {
+                    QString md = tmp.path() + "/multi";
+                    QDir().mkpath(md);
+                    QVector<Entry> mentries;
+                    const QSize dims[] = {{800, 400}, {400, 800},
+                                          {600, 600}, {900, 300}};
+                    const QColor cols[] = {Qt::red, Qt::green,
+                                           Qt::blue, Qt::yellow};
+                    for (int i = 0; i < 4; ++i) {
+                        QImage im(dims[i], QImage::Format_RGB32);
+                        im.fill(cols[i]);
+                        QString fp = md + QString("/m%1.png").arg(i);
+                        im.save(fp);
+                        Entry e; e.path = fp;
+                        e.name = QFileInfo(fp).fileName();
+                        e.kind = Kind::Image;
+                        mentries.push_back(e);
+                    }
+                    Entry ve; ve.path = vid;
+                    ve.name = QFileInfo(vid).fileName();
+                    ve.kind = Kind::Video;
+                    mentries.push_back(ve);
+                    FocusOverlay fo(&host);
+                    fo.openMulti(mentries);
+                    pumpUntil([&] {
+                        return fo.multiOpen() &&
+                               fo.multiCanvas()->count() == 5;
+                    }, 5000);
+                    pumpUntil([] { return false; }, 800); // decodes land
+                    auto *canvas = fo.multiCanvas();
+                    bool packed = true;
+                    for (int i = 0; i < canvas->count(); ++i)
+                        for (int j = i + 1; j < canvas->count(); ++j) {
+                            QRectF inter = canvas->itemRect(i)
+                                               .intersected(
+                                                   canvas->itemRect(j));
+                            if (inter.width() > 1 && inter.height() > 1)
+                                packed = false;
+                        }
+                    QPushButton *gridBtn = nullptr, *overBtn = nullptr;
+                    for (QPushButton *b : fo.findChildren<QPushButton *>()) {
+                        if (b->text() == "Grid") gridBtn = b;
+                        if (b->text() == "Overlap") overBtn = b;
+                    }
+                    auto *fade = fo.findChild<QSlider *>("multiFade");
+                    bool gridDefault = fo.multiOpen() && !canvas->overlap() &&
+                                       gridBtn && gridBtn->isChecked() &&
+                                       fade && !fade->isVisible();
+                    fo.grab().save(QDir::tempPath() +
+                                   "/photon-multi-grid.png");
+                    double zoom0 = canvas->zoom();
+                    QWheelEvent we(QPointF(300, 300), QPointF(300, 300),
+                                   QPoint(0, 0), QPoint(0, 120),
+                                   Qt::NoButton, Qt::NoModifier,
+                                   Qt::NoScrollPhase, false);
+                    QCoreApplication::sendEvent(canvas, &we);
+                    bool zoomed = canvas->zoom() > zoom0;
+                    if (overBtn) overBtn->click();
+                    QCoreApplication::processEvents();
+                    bool overlap = canvas->overlap() && fade &&
+                                   fade->isVisible() &&
+                                   fade->maximum() == 400;
+                    if (fade) fade->setValue(150);
+                    QCoreApplication::processEvents();
+                    bool faded = qAbs(canvas->fadePos() - 1.5) < 0.01;
+                    fo.grab().save(QDir::tempPath() +
+                                   "/photon-multi-overlap.png");
+                    if (gridBtn) gridBtn->click();
+                    QCoreApplication::processEvents();
+                    bool backGrid = !canvas->overlap() && fade &&
+                                    !fade->isVisible();
+                    QKeyEvent space(QEvent::KeyPress, Qt::Key_Space,
+                                    Qt::NoModifier);
+                    QCoreApplication::sendEvent(&fo, &space);
+                    printf("[multi] packed=%d grid=%d zoom=%d "
+                           "overlap=%d fade=%d back=%d closed=%d\n",
+                           int(packed), int(gridDefault), int(zoomed),
+                           int(overlap), int(faded), int(backGrid),
+                           int(!fo.isOpen()));
+                    check(packed && gridDefault && zoomed && overlap &&
+                          faded && backGrid && !fo.isOpen(),
+                          "multi focus packed grid, overlap fade, zoom");
+                }
+                // Split off->on preserves scrollbar place (top entry).
+                {
+                    QString sd = tmp.path() + "/splitmany";
+                    QDir().mkpath(sd);
+                    for (int i = 0; i < 200; ++i)
+                        write(sd + QString("/f%1.txt")
+                                       .arg(i, 3, 10, QChar('0')), "x");
+                    MainWindow swin(sd);
+                    swin.resize(1200, 700);
+                    swin.show();
+                    FileView *sv = swin.view();
+                    pumpUntil([&] {
+                        return sv && sv->entryCount() >= 200;
+                    }, 5000);
+                    QCoreApplication::processEvents();
+                    FileView::ScrollAnchor want;
+                    want.index = 80; want.intra = 0; want.offset = 0;
+                    if (sv) sv->restoreScrollAnchor(want);
+                    QCoreApplication::processEvents();
+                    int topBefore = sv ? sv->scrollAnchor().index : -1;
+                    auto *splitBtn2 =
+                        swin.findChild<QPushButton *>("splitBtn");
+                    if (splitBtn2) splitBtn2->click(); // split on
+                    pumpUntil([] { return false; }, 400);
+                    int topSplit = sv ? sv->scrollAnchor().index : -1;
+                    if (splitBtn2) splitBtn2->click(); // split off
+                    pumpUntil([] { return false; }, 400);
+                    int topBack = sv ? sv->scrollAnchor().index : -1;
+                    printf("[split-scroll] before=%d split=%d back=%d\n",
+                           topBefore, topSplit, topBack);
+                    check(topBefore >= 64 && qAbs(topSplit - topBefore) <= 16 &&
+                          qAbs(topBack - topBefore) <= 16,
+                          "split off/on preserves scrollbar place");
+                }
             }
             v.navigate(trashFiles);
             pumpUntil([&] { return v.dir() == trashFiles; }, 5000);
