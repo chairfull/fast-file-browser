@@ -206,7 +206,8 @@ static bool g_soundEnabled = false; // menu-bar toggle: load+play preview audio
 static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_previewWindowBounds = true; // View toggle: bound preview to window vs screen
-static bool g_scrollBars = false; // View toggle: scroll bars (off = wheel/keys only)
+static bool g_scrollBars = false;
+static bool g_fillWidth = true; // scale cells to fill leftover width // View toggle: scroll bars (off = wheel/keys only)
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
 static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
@@ -7232,15 +7233,23 @@ signals:
 protected:
     // ---- layout helpers
     int cols() const { return qMax(1, (width() - 4) / 152); }
+    // Leftover width right of last column, spread over cells.
+    double cellScale() const {
+        if (!g_fillWidth || !m_grid) return 1.0;
+        int c = cols();
+        return qBound(1.0, double(width() - 4) / (c * 152), 1.5);
+    }
+    int cellW() const { return int(152 * cellScale() + 0.5); }
+    int cellH() const { return m_grid ? int(120 * cellScale() + 0.5) : 25; }
     int contentHeight() const {
-        int rows = m_grid ? int((m_entries.size() + cols() - 1) / cols()) * 120
+        int rows = m_grid ? int((m_entries.size() + cols() - 1) / cols()) * cellH()
                           : int(m_entries.size()) * 25;
         return rows + barHeight() + 20 + 32; // filter bar reserve
     }
     void visibleRange(int margin, int *first, int *last) const {
         const int n = m_entries.size();
         const int colsN = m_grid ? cols() : 1;
-        const int cellH = m_grid ? 120 : 25;
+        const int cellH = this->cellH();
         const int totalRows = (n + colsN - 1) / colsN;
         if (n <= 0 || totalRows <= 0) { *first = *last = 0; return; }
         const int top0 = barHeight() + 2;
@@ -7256,7 +7265,7 @@ protected:
         m_scroll->setGeometry(width() - 8, 0, 8, qMax(0, height() - 32));
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
         m_scroll->setPageStep(qMax(1, height() - 32));
-        m_scroll->setSingleStep(m_grid ? 120 : 25);
+        m_scroll->setSingleStep(cellH());
         m_scroll->setValue(m_offset);
     }
     int barHeight() const {
@@ -7268,18 +7277,19 @@ protected:
         int top = barHeight();
         if (m_grid) {
             int c = cols();
-            return QRect(2 + (i % c) * 152, top + 2 + (i / c) * 120 - m_offset, 150, 118);
+            return QRect(2 + (i % c) * cellW(), top + 2 + (i / c) * cellH() - m_offset,
+                         cellW() - 2, cellH() - 2);
         }
         return QRect(2, top + 2 + i * 25 - m_offset, width() - 18, 24);
     }
     int indexAt(const QPoint &pos) const {
         if (m_entries.isEmpty()) return -1;
         const int colsN = m_grid ? cols() : 1;
-        const int cellH = m_grid ? 120 : 25;
+        const int cellH = this->cellH();
         const int yrel = pos.y() + m_offset - barHeight() - 2;
         if (yrel < 0) return -1;
         const int row = yrel / cellH;
-        const int col = m_grid ? (pos.x() - 2) / 152 : 0;
+        const int col = m_grid ? (pos.x() - 2) / cellW() : 0;
         if (col < 0 || col >= colsN) return -1;
         const int i = row * colsN + col;
         if (i < 0 || i >= m_entries.size()) return -1;
@@ -7523,10 +7533,12 @@ protected:
                         e.cellCacheKey = key;
                     }
                     // Selected shrinks inward a tinge to pop (few cells).
+                    p.setRenderHint(QPainter::SmoothPixmapTransform,
+                                    g_thumbSmooth);
                     if (m_selection.contains(i))
                         p.drawPixmap(box.adjusted(5, 5, -5, -5), e.cellCache);
                     else
-                        p.drawPixmap(box.topLeft(), e.cellCache);
+                        p.drawPixmap(box, e.cellCache);
                 }
                 if (e.faceChecked) { // cyan halo: face-checked (sanity)
                     p.setPen(Qt::NoPen);
@@ -8619,7 +8631,9 @@ protected:
         // Alt+wheel acts on preview (scrub/page/text); plain wheel
         // always scrolls grid, even over a video preview.
         if ((ev->modifiers() & Qt::AltModifier) && m_preview->isVisible()) {
-            m_preview->altWheel(ev->angleDelta().y(),
+            int dy = ev->angleDelta().y() ? ev->angleDelta().y()
+                                          : ev->pixelDelta().y() * 4;
+            m_preview->altWheel(dy,
                                 ev->modifiers() & Qt::ShiftModifier);
             ev->accept();
             return;
@@ -8857,7 +8871,7 @@ private:
             m_selected = found;
             setSingleSelection(found);
             int row = m_grid ? found / cols() : found;
-            m_offset = qMax(0, row * (m_grid ? 120 : 25));
+            m_offset = qMax(0, row * cellH());
             updateScroll(); update(); requestVisibleThumbs();
         }
     }
@@ -11356,6 +11370,7 @@ public:
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
+        g_fillWidth = settings.value("fillWidth", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
         g_scrollBars = settings.value("scrollBars", false).toBool();
@@ -11693,6 +11708,13 @@ public:
             QAction *hidD = showMenu->addAction("Hidden folders");
             hidD->setCheckable(true); hidD->setChecked(v->showHiddenFolders());
             connect(hidD, &QAction::toggled, this, [v](bool on) { v->setShowHiddenFolders(on); });
+            QAction *fill = showMenu->addAction("Fill width");
+            fill->setCheckable(true); fill->setChecked(g_fillWidth);
+            connect(fill, &QAction::toggled, this, [this](bool on) {
+                g_fillWidth = on;
+                appSettings().setValue("fillWidth", on);
+                forEachView([](FileView *fv) { fv->updateScroll(); fv->update(); });
+            });
             const char *catNames[5] = {"Folders", "Images", "Videos", "Audio", "Files"};
             for (int c = 0; c < 5; ++c) {
                 QAction *a = showMenu->addAction(catNames[c]);
@@ -14141,6 +14163,7 @@ int main(int argc, char **argv) {
                 QThread::msleep(5);
             }
             bool savedFill = g_previewFill; g_previewFill = false;
+            bool savedFillW = g_fillWidth; g_fillWidth = false;
             bool followed = false, badgeFixed = false;
             if (v.hoverPath(sub) && v.previewPtr()->isVisible()) {
                 QCoreApplication::processEvents();
@@ -14213,7 +14236,7 @@ int main(int argc, char **argv) {
             }
             check(badgeShrink, "index badge shrink leaves no ghost");
             v.previewPtr()->closePreview();
-            g_previewFill = savedFill;
+            g_previewFill = savedFill; g_fillWidth = savedFillW;
             check(followed && badgeFixed && cycled,
                   "folder preview follows cursor, badge fixed, cycle survives hover reset");
         }
@@ -14827,12 +14850,12 @@ int main(int argc, char **argv) {
                 pumpUntil([&] { return hp.mpv()->duration() > 0; }, 10000);
                 hp.mpv()->seekFraction(0.5);
                 pumpUntil([&] { return hp.mpv()->position() > 4; }, 5000);
-                hp.mpv()->togglePause();
+                // Playing (not paused): rapid notches must accumulate.
                 pumpUntil([] { return false; }, 400);
                 double mid = hp.mpv()->position();
-                hp.altWheel(120, false); // wheel up
+                for (int i = 0; i < 5; ++i) hp.altWheel(120, false);
                 bool wentBack = pumpUntil(
-                    [&] { return hp.mpv()->position() < mid - 0.5; }, 5000);
+                    [&] { return hp.mpv()->position() < mid - 3.0; }, 5000);
                 double back = hp.mpv()->position();
                 hp.altWheel(-120, false); // wheel down
                 bool wentFwd = pumpUntil(

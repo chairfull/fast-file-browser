@@ -421,19 +421,15 @@ void MpvWidget::stop() {
 }
 void MpvWidget::seekRelative(double s) {
     if (!m_mpv) return;
-    // Absolute target from tracked position: direction is explicit
-    // (backwards Alt+wheel read as advancing on the user's box).
-    if (m_dur > 0) {
-        double target = qBound(0.0, m_pos + s, m_dur);
-        QByteArray v = QByteArray::number(target);
-        const char *args[] = {"seek", v.constData(), "absolute+exact", nullptr};
-        api()->command_async(m_mpv, 0, args);
-        m_pos = target; // next notch steps from here, not stale pos
-        return;
-    }
+    // Relative: mpv accumulates queued seeks itself. Absolute from
+    // tracked m_pos broke on slow exact seeks: time-pos events
+    // overwrote the optimistic target before the seek landed, so
+    // every notch re-targeted the same spot (Alt+wheel dead).
     QByteArray v = QByteArray::number(s);
     const char *args[] = {"seek", v.constData(), "relative+exact", nullptr};
-    api()->command_async(m_mpv, 0, args);
+    int rc = api()->command_async(m_mpv, 0, args);
+    if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+        fprintf(stderr, "[mpv] seek %+.2f rc=%d pos=%.2f\n", s, rc, m_pos);
 }
 void MpvWidget::seekFraction(double frac) {
     if (!m_mpv || m_dur <= 0) return;
