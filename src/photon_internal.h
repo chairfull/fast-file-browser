@@ -1150,6 +1150,10 @@ public:
     static QString dirDisplayName(const QString &path);
     void loadFolderCats(const QString &path);
     int hiddenTotal() const;
+    QString hiddenLabel() const;
+    void showEverything();
+    void setChildPane(bool on);
+    bool childPane() const { return m_childPane; }
     bool kindVisible(Kind k) const;
     void setHideExt(bool s);
     QString displayName(const Entry &e) const;
@@ -1206,6 +1210,7 @@ public:
     void queueEmbeddings(bool background = false);
 signals:
     void pathChanged(const QString &path);
+    void hiddenChanged();
     void status(const QString &text);
     void focusRequested(const Entry &e);
     void focusMultiRequested(const QVector<Entry> &entries, bool unionSplit);
@@ -1438,6 +1443,7 @@ private:
     static bool &anyDragging();
     QStringList selectedPaths() const;
     void setSingleSelection(int i);
+    bool m_childPane = false;
     bool m_grid = true, m_showHiddenFiles = false, m_showHiddenFolders = false,
              m_searchMode = false, m_dragging = false;
     bool m_showSize = true, m_hideExt = false;
@@ -1993,14 +1999,15 @@ public:
         setAttribute(Qt::WA_NoSystemBackground);
         hide();
     }
+    // Exact final child-pane size: splitter half minus handle.
     QRect zoneRect(int z) const {
         int w = width(), h = height();
-        int tw = qMax(48, w / 5), th = qMax(48, h / 5);
+        int cw = qMax(0, (w - 3) / 2), ch = qMax(0, (h - 3) / 2);
         switch (z) {
-        case 0: return QRect(4, 4, tw, h - 8);
-        case 1: return QRect(w - tw - 4, 4, tw, h - 8);
-        case 2: return QRect(4, 4, w - 8, th);
-        default: return QRect(4, h - th - 4, w - 8, th);
+        case 0: return QRect(0, 0, cw, h);
+        case 1: return QRect(w - cw, 0, cw, h);
+        case 2: return QRect(0, 0, w, ch);
+        default: return QRect(0, h - ch, w, ch);
         }
     }
     int zoneAt(QPoint p) const {
@@ -2013,13 +2020,12 @@ public:
     }
 protected:
     void paintEvent(QPaintEvent *) override {
+        if (zone < 0) return; // only the cursor's zone
         QPainter p(this);
-        for (int z = 0; z < 4; ++z) {
-            bool hot = z == zone;
-            p.fillRect(zoneRect(z), QColor(60, 140, 255, hot ? 110 : 36));
-            p.setPen(QPen(QColor(60, 140, 255), hot ? 3 : 2));
-            p.drawRect(zoneRect(z));
-        }
+        QRect r = zoneRect(zone);
+        p.fillRect(r, QColor(60, 140, 255, 110));
+        p.setPen(QPen(QColor(60, 140, 255), 3));
+        p.drawRect(r.adjusted(1, 1, -2, -2));
     }
 };
 // ---------------------------------------------------------------- main window
@@ -2054,7 +2060,11 @@ public:
     template <typename F> void forEachView(F fn) {
             for (QTabWidget *tw : {m_tabs, m_tabs2})
                 for (int i = 0; i < tw->count(); ++i)
-                    fn(static_cast<FileView *>(tw->widget(i)));
+                    if (auto *fv = qobject_cast<FileView *>(tw->widget(i)))
+                        fn(fv);
+            for (auto &ws : m_workspaces)
+                for (QWidget *w : ws.children)
+                    if (auto *fv = qobject_cast<FileView *>(w)) fn(fv);
         }
     void maybeUnloadModels();
     static QColor tabColorFor(const QString &path);
@@ -2066,6 +2076,19 @@ public:
     void ensureCloseButtons(QTabWidget *tw);
     void setupTabWidget(QTabWidget *tw);
     void moveTabToOtherPane(QTabWidget *from, int idx, int zone = 1);
+    struct Workspace {
+        QList<QWidget *> children;
+        QStringList labels;
+        int childIdx = 0, zone = 1;
+        QList<int> sizes;
+        bool splitOpen = false;
+    };
+    void stashWorkspace();
+    void restoreWorkspace(QWidget *hero);
+    void switchHero(QWidget *hero);
+    void makeChild(QWidget *hero, QWidget *page, int zone = 1);
+    void promoteChild(int idx = -1);
+    void closeWorkspace(QWidget *hero);
     void setSplitLayout(int zone);
     void updateChildChip();
     int snapZoneAt(QPoint globalPos);
@@ -2108,6 +2131,15 @@ private:
     int m_splitZone = 1; // child pane edge: 0L 1R 2T 3B
     SnapOverlay *m_snap = nullptr;
     QLabel *m_childChip = nullptr;
+    QLabel *m_hiddenChip = nullptr;
+    QHash<QWidget *, Workspace> m_workspaces;
+    QWidget *m_currentHero = nullptr;
+    bool m_switchingHero = false;
+    QWidget *m_tabDragPage = nullptr;
+    QWidget *m_tabDragPrevHero = nullptr;
+    QWidget *m_tabDropHero = nullptr;
+    QWidget *m_tabDropCandidate = nullptr;
+    qint64 m_tabDropSince = 0;
     QPoint m_chipDragStart;
     bool m_chipDragging = false;
     QLineEdit *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;

@@ -974,6 +974,8 @@ int runTransferTests() {
         QSettings &st = appSettings();
         auto oldL = st.value("session/left"), oldR = st.value("session/right");
         auto oldSizes = st.value("session/splitSizes");
+        auto oldHeroes = st.value("session/heroes");
+        st.remove("session/heroes");
         st.setValue("session/left", QStringList{d1});
         st.setValue("session/right", QStringList{d2});
         st.remove("session/splitSizes");
@@ -1016,6 +1018,8 @@ int runTransferTests() {
         else st.remove("session/right");
         if (oldSizes.isValid()) st.setValue("session/splitSizes", oldSizes);
         else st.remove("session/splitSizes");
+        if (oldHeroes.isValid()) st.setValue("session/heroes", oldHeroes);
+        else st.remove("session/heroes");
         st.sync();
         // Crossing: preview owned by A, mouseMove on B swaps to B.
         QWidget host; host.resize(1200, 600); host.show();
@@ -2150,6 +2154,104 @@ int runTransferTests() {
                 }
                 check(ok, "Space pane-only, Shift+Space union, "
                           "child chip, F3 split, bottom snap");
+            }
+            // Per-hero workspaces: children belong to hero,
+            // switching swaps them, hidden bubble beside chip,
+            // snap box exact + only cursor zone painted.
+            {
+                QString hA = tmp.path() + "/heroA";
+                QString hB = tmp.path() + "/heroB";
+                QString hC = tmp.path() + "/heroC";
+                QDir().mkpath(hA); QDir().mkpath(hB);
+                QDir().mkpath(hC);
+                write(hA + "/a.txt", "a");
+                write(hB + "/b.txt", "b");
+                write(hC + "/c.txt", "c");
+                write(hC + "/.secret", "s");
+                MainWindow wwin(hA);
+                wwin.resize(1200, 700);
+                wwin.show();
+                wwin.addTab(hB);
+                wwin.addTab(hC);
+                auto tabs = wwin.findChildren<QTabWidget *>();
+                bool ok = tabs.size() >= 2 &&
+                          (tabs[0]->count() == 3 ||
+                           tabs[1]->count() == 3);
+                if (ok) {
+                    QTabWidget *hero = tabs[0]->count() == 3
+                                           ? tabs[0] : tabs[1];
+                    QTabWidget *child = hero == tabs[0]
+                                            ? tabs[1] : tabs[0];
+                    QWidget *pageA = hero->widget(0);
+                    QWidget *pageC = hero->widget(2);
+                    hero->setCurrentIndex(0);
+                    wwin.makeChild(pageA, pageC, 1);
+                    ok = hero->count() == 2 && child->count() == 1 &&
+                         child->isVisible();
+                    // Hero B gets its own child via split.
+                    hero->setCurrentIndex(1);
+                    QCoreApplication::processEvents();
+                    ok = ok && child->count() == 0 &&
+                         !child->isVisible();
+                    wwin.toggleSplit();
+                    ok = ok && child->count() == 1;
+                    auto *childB = qobject_cast<FileView *>(
+                        child->currentWidget());
+                    ok = ok && childB && pumpUntil(
+                        [&] { return childB->dir() == hB; }, 5000);
+                    // Back to A: C returns, hidden bubble shows.
+                    hero->setCurrentIndex(0);
+                    QCoreApplication::processEvents();
+                    auto *childA = qobject_cast<FileView *>(
+                        child->currentWidget());
+                    ok = ok && child->count() == 1 && childA &&
+                         childA->dir() == hC;
+                    bool bubble = pumpUntil([&] {
+                        auto *hc = wwin.findChild<QLabel *>(
+                            "hiddenChip");
+                        auto *cc = wwin.findChild<QLabel *>(
+                            "childChip");
+                        return hc && cc && hc->isVisible() &&
+                               hc->text().contains("hidden") &&
+                               hc->x() >= cc->x() + cc->width();
+                    }, 5000);
+                    // Persisted per hero.
+                    wwin.saveSession();
+                    bool persisted = false;
+                    for (const QVariant &hv :
+                         appSettings().value("session/heroes")
+                             .toList()) {
+                        QVariantMap h = hv.toMap();
+                        if (h.value("dir").toString() == hA &&
+                            h.value("children").toStringList()
+                                .contains(hC))
+                            persisted = true;
+                        if (h.value("dir").toString() == hB &&
+                            h.value("children").toStringList()
+                                .contains(hB))
+                            persisted = persisted && true;
+                    }
+                    // Snap: exact half, only hot zone painted.
+                    SnapOverlay snap(&wwin);
+                    snap.resize(1000, 600);
+                    snap.zone = 1;
+                    bool exact = snap.zoneRect(1) ==
+                                 QRect(502, 0, 498, 600);
+                    snap.show();
+                    QCoreApplication::processEvents();
+                    QImage img = snap.grab().toImage();
+                    QColor leftPx = img.pixelColor(100, 300);
+                    QColor rightPx = img.pixelColor(900, 300);
+                    bool onlyHot = rightPx.blue() > 150 &&
+                                   leftPx.blue() < 150;
+                    printf("[workspace] ok=%d bubble=%d persist=%d "
+                           "exact=%d onlyHot=%d\n",
+                           int(ok), int(bubble), int(persisted),
+                           int(exact), int(onlyHot));
+                    ok = ok && bubble && persisted && exact && onlyHot;
+                }
+                check(ok, "per-hero workspace children, hidden "
+                          "bubble, exact snap zone");
             }
             // Disabled Undo paint: dim translucent in both
             // themes, never extra dark. Grab + pixel-check.

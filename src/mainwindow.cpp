@@ -324,6 +324,11 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         m_childChip->setContextMenuPolicy(Qt::CustomContextMenu);
         m_childChip->installEventFilter(this);
         m_childChip->hide();
+        m_hiddenChip = new QLabel(this);
+        m_hiddenChip->setObjectName("hiddenChip");
+        m_hiddenChip->setFocusPolicy(Qt::NoFocus);
+        m_hiddenChip->installEventFilter(this);
+        m_hiddenChip->hide();
         connect(m_childChip, &QWidget::customContextMenuRequested,
                 this, [this](const QPoint &pos) {
             QMenu menu(this);
@@ -341,8 +346,8 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
                 int i = m_tabs2->currentIndex();
                 if (i >= 0) emit m_tabs2->tabCloseRequested(i);
             });
-            menu.addAction("Move to top bar (unsplit)", this,
-                           [this] { toggleSplit(); });
+            menu.addAction("Move to top bar", this,
+                           [this] { promoteChild(); });
             menu.exec(m_childChip->mapToGlobal(pos));
         });
 
@@ -438,6 +443,49 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
     }
     bool MainWindow::restoreSession() {
         QSettings &settings = appSettings();
+        // v2: each hero with its own children.
+        QVariantList heroes =
+            settings.value("session/heroes").toList();
+        if (!heroes.isEmpty()) {
+            int cur = qBound(0,
+                settings.value("session/heroIdx", 0).toInt(),
+                int(heroes.size()) - 1);
+            for (const QVariant &hv : heroes) {
+                QVariantMap h = hv.toMap();
+                QString dir = h.value("dir").toString();
+                if (!QFileInfo(dir).isDir()) continue;
+                addTab(dir, m_tabs);
+                for (const QString &d :
+                     h.value("children").toStringList())
+                    if (QFileInfo(d).isDir()) addTab(d, m_tabs2);
+                if (m_tabs2->count() > 0) {
+                    m_tabs2->setCurrentIndex(qBound(0,
+                        h.value("childIdx", 0).toInt(),
+                        m_tabs2->count() - 1));
+                    m_splitZone = h.value("zone", 1).toInt();
+                    if (h.value("splitOpen", true).toBool()) {
+                        m_tabs2->show();
+                        setSplitLayout(m_splitZone);
+                        QList<int> sizes;
+                        for (const QVariant &v :
+                             h.value("sizes").toList())
+                            sizes << v.toInt();
+                        if (sizes.size() == 2 && sizes[0] > 0 &&
+                            sizes[1] > 0)
+                            m_paneSplit->setSizes(sizes);
+                    } else {
+                        m_tabs2->hide();
+                    }
+                }
+            }
+            if (m_tabs->count() == 0) return false;
+            m_tabs->setCurrentIndex(
+                qBound(0, cur, m_tabs->count() - 1));
+            m_activeTabs = m_tabs;
+            syncChrome();
+            return true;
+        }
+        // Legacy: right pane children belong to current hero.
         QStringList left = settings.value("session/left").toStringList();
         QStringList right = settings.value("session/right").toStringList();
         if (left.isEmpty()) return false;
@@ -465,27 +513,72 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
     }
     void MainWindow::saveSession() {
         QSettings &settings = appSettings();
-        settings.setAtomicSyncRequired(false); // close path: no fsync dance
-        auto dirsOf = [](QTabWidget *tw) {
-            QStringList out;
-            for (int i = 0; i < tw->count(); ++i)
-                if (auto *v = qobject_cast<FileView *>(tw->widget(i));
-                    v && !v->dir().isEmpty())
-                    out << v->dir();
-            return out;
+        settings.setAtomicSyncRequired(false);
+        auto dirOf = [](QWidget *w) {
+            auto *v = qobject_cast<FileView *>(w);
+            return v ? v->dir() : QString();
         };
-        settings.setValue("session/left", dirsOf(m_tabs));
+        QVariantList heroes;
+        QStringList left;
+        for (int i = 0; i < m_tabs->count(); ++i) {
+            QWidget *page = m_tabs->widget(i);
+            QString dir = dirOf(page);
+            if (dir.isEmpty()) continue;
+            left << dir;
+            QVariantMap h;
+            h["dir"] = dir;
+            QStringList children;
+            int childIdx = 0, zone = 1;
+            QList<int> sizes;
+            bool splitOpen = false;
+            if (page == m_currentHero) {
+                for (int j = 0; j < m_tabs2->count(); ++j) {
+                    QString d = dirOf(m_tabs2->widget(j));
+                    if (!d.isEmpty()) children << d;
+                }
+                childIdx = m_tabs2->currentIndex();
+                zone = m_splitZone;
+                sizes = m_paneSplit->sizes();
+                // isHidden, not isVisible: close hides window first.
+                splitOpen = !m_tabs2->isHidden() &&
+                            m_tabs2->count() > 0;
+            } else if (m_workspaces.contains(page)) {
+                const Workspace &ws = m_workspaces[page];
+                for (QWidget *w : ws.children) {
+                    QString d = dirOf(w);
+                    if (!d.isEmpty()) children << d;
+                }
+                childIdx = ws.childIdx;
+                zone = ws.zone;
+                sizes = ws.sizes;
+                splitOpen = ws.splitOpen;
+            }
+            h["children"] = children;
+            h["childIdx"] = childIdx;
+            h["zone"] = zone;
+            QVariantList sz;
+            for (int v : sizes) sz << v;
+            h["sizes"] = sz;
+            h["splitOpen"] = splitOpen;
+            heroes << h;
+        }
+        settings.setValue("session/heroes", heroes);
+        settings.setValue("session/heroIdx", m_tabs->currentIndex());
+        // Legacy keys: current hero only.
+        settings.setValue("session/left", left);
         settings.setValue("session/leftIdx", m_tabs->currentIndex());
-        // isHidden, not isVisible: closeEvent hides the window first,
-        // making every child "invisible" and saving split as empty.
-        settings.setValue("session/right", m_tabs2->isHidden() ? QStringList() : dirsOf(m_tabs2));
+        QStringList right;
+        if (!m_tabs2->isHidden())
+            for (int j = 0; j < m_tabs2->count(); ++j) {
+                QString d = dirOf(m_tabs2->widget(j));
+                if (!d.isEmpty()) right << d;
+            }
+        settings.setValue("session/right", right);
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
         if (!m_tabs2->isHidden() && m_paneSplit->sizes().size() == 2) {
             settings.setValue("session/splitSizes", QVariant::fromValue(m_paneSplit->sizes()));
             settings.setValue("session/splitZone", m_splitZone);
         }
-        // _Exit bypasses QSettings destructor: without sync() the
-        // session (incl. split) never reached disk.
         settings.sync();
     }
     void MainWindow::closeEvent(QCloseEvent *ev) {
@@ -693,8 +786,8 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 });
                 menu.addAction("👤 Auto Face Sort", this, [v] { v->autoFaceSort(); });
             }
-            menu.addAction(tw == m_tabs ? "Split: move tab to right pane"
-                                         : "Move tab to left pane",
+            menu.addAction(tw == m_tabs ? "Make child of current tab"
+                                         : "Move to top bar",
                            this, [this, tw, idx] { moveTabToOtherPane(tw, idx); });
             menu.addAction("Close tab", this, [this, tw, idx] {
                 // Same as tabCloseRequested (X): last right tab hides
@@ -707,6 +800,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         connect(tw, &QTabWidget::tabCloseRequested, this, [this, tw](int i) {
             QWidget *w = tw->widget(i);
             tw->removeTab(i);
+            if (tw == m_tabs) closeWorkspace(w); // children belong to hero
             closeViewAsync(w);
             if (tw->count() == 0) {
                 if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
@@ -714,12 +808,151 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             }
         });
         connect(tw, &QTabWidget::currentChanged, this, [this, tw] {
+            if (m_switchingHero) return;
+            if (tw == m_tabs) switchHero(tw->currentWidget());
             if (tw->currentWidget()) {
                 m_activeTabs = tw; syncChrome();
-                if (auto *v = static_cast<FileView *>(tw->currentWidget()))
+                if (auto *v = qobject_cast<FileView *>(tw->currentWidget()))
                     v->queueEmbeddings();
             }
         });
+    }
+
+    // Each hero tab is a workspace: m_tabs2 shows only the
+    // current hero's children; other heroes' children are
+    // stashed detached and restored on switch.
+    void MainWindow::stashWorkspace() {
+        if (!m_currentHero) return;
+        Workspace ws;
+        ws.zone = m_splitZone;
+        ws.sizes = m_paneSplit->sizes();
+        ws.splitOpen = !m_tabs2->isHidden() && m_tabs2->count() > 0;
+        ws.childIdx = m_tabs2->currentIndex();
+        m_switchingHero = true;
+        while (m_tabs2->count() > 0) {
+            QWidget *w = m_tabs2->widget(0);
+            ws.children << w;
+            ws.labels << m_tabs2->tabText(0);
+            m_tabs2->removeTab(0);
+            w->setParent(this);
+            w->hide();
+        }
+        m_switchingHero = false;
+        m_tabs2->hide();
+        if (!ws.children.isEmpty() || ws.splitOpen)
+            m_workspaces[m_currentHero] = ws;
+        else
+            m_workspaces.remove(m_currentHero);
+    }
+    void MainWindow::restoreWorkspace(QWidget *hero) {
+        m_currentHero = hero;
+        Workspace ws = m_workspaces.take(hero);
+        m_switchingHero = true;
+        for (int i = 0; i < ws.children.size(); ++i) {
+            QWidget *w = ws.children[i];
+            if (auto *fv = qobject_cast<FileView *>(w))
+                fv->setChildPane(true);
+            int idx = m_tabs2->addTab(w, ws.labels.value(i));
+            if (auto *fv = qobject_cast<FileView *>(w))
+                m_tabs2->tabBar()->setTabTextColor(
+                    idx, tabColorFor(fv->dir()));
+        }
+        if (!ws.children.isEmpty())
+            m_tabs2->setCurrentIndex(
+                qBound(0, ws.childIdx, m_tabs2->count() - 1));
+        m_switchingHero = false;
+        m_splitZone = ws.zone;
+        if (ws.splitOpen && m_tabs2->count() > 0) {
+            m_tabs2->show();
+            setSplitLayout(ws.zone);
+            if (ws.sizes.size() == 2 && ws.sizes[0] > 0 &&
+                ws.sizes[1] > 0)
+                m_paneSplit->setSizes(ws.sizes);
+        } else {
+            m_tabs2->hide();
+        }
+        updateChildChip();
+    }
+    void MainWindow::switchHero(QWidget *hero) {
+        if (hero == m_currentHero) return;
+        stashWorkspace();
+        restoreWorkspace(hero);
+    }
+    void MainWindow::closeWorkspace(QWidget *hero) {
+        // Visible children were stashed by the hero switch that
+        // removeTab triggered; stashed ones are here directly.
+        Workspace ws = m_workspaces.take(hero);
+        for (QWidget *w : ws.children) closeViewAsync(w);
+        if (m_currentHero == hero) m_currentHero = nullptr;
+    }
+    void MainWindow::makeChild(QWidget *hero, QWidget *page, int zone) {
+        if (!hero || !page || hero == page) return;
+        // Page's own children merge in as siblings.
+        Workspace own;
+        bool hadOwn = false;
+        if (page == m_currentHero) {
+            stashWorkspace();
+            own = m_workspaces.take(page);
+            hadOwn = true;
+        } else if (m_workspaces.contains(page)) {
+            own = m_workspaces.take(page);
+            hadOwn = true;
+        }
+        QString label;
+        int hi = m_tabs->indexOf(page);
+        if (hi >= 0) {
+            label = m_tabs->tabText(hi);
+            m_switchingHero = true;
+            m_tabs->removeTab(hi);
+            m_switchingHero = false;
+        }
+        if (m_currentHero != hero) {
+            stashWorkspace();
+            m_switchingHero = true;
+            m_tabs->setCurrentWidget(hero);
+            m_switchingHero = false;
+            restoreWorkspace(hero);
+        }
+        auto addChild = [this](QWidget *w, const QString &lab) {
+            if (auto *fv = qobject_cast<FileView *>(w))
+                fv->setChildPane(true);
+            int i = m_tabs2->addTab(w, lab);
+            if (auto *fv = qobject_cast<FileView *>(w))
+                m_tabs2->tabBar()->setTabTextColor(
+                    i, tabColorFor(fv->dir()));
+            return i;
+        };
+        int idx = addChild(page, label);
+        if (hadOwn)
+            for (int i = 0; i < own.children.size(); ++i)
+                addChild(own.children[i], own.labels.value(i));
+        m_tabs2->setCurrentIndex(idx);
+        m_tabs2->show();
+        m_activeTabs = m_tabs2;
+        setSplitLayout(zone);
+        syncChrome();
+        if (auto *fv = qobject_cast<FileView *>(page)) fv->setFocus();
+    }
+    void MainWindow::promoteChild(int idx) {
+        if (idx < 0) idx = m_tabs2->currentIndex();
+        if (idx < 0 || idx >= m_tabs2->count()) return;
+        QWidget *w = m_tabs2->widget(idx);
+        QString label = m_tabs2->tabText(idx);
+        m_switchingHero = true;
+        m_tabs2->removeTab(idx);
+        m_switchingHero = false;
+        if (auto *fv = qobject_cast<FileView *>(w))
+            fv->setChildPane(false);
+        if (m_tabs2->count() == 0) m_tabs2->hide();
+        int i = m_tabs->addTab(w, label);
+        ensureCloseButtons(m_tabs);
+        if (auto *fv = qobject_cast<FileView *>(w))
+            m_tabs->tabBar()->setTabTextColor(i, tabColorFor(fv->dir()));
+        // Becoming current hero stashes the old workspace.
+        m_tabs->setCurrentIndex(i);
+        m_activeTabs = m_tabs;
+        syncChrome();
+        if (auto *fv = qobject_cast<FileView *>(w)) fv->setFocus();
     }
     // Hero tab stays in the top bar; the child pane snaps to
     // one edge. Left/top put the child first in the splitter.
@@ -740,28 +973,48 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         if (!m_childChip || !m_tabs2) return;
         bool split = !m_tabs2->isHidden() && m_tabs2->count() > 0;
         m_tabs2->tabBar()->setVisible(!split);
-        if (!split) { m_childChip->hide(); return; }
+        if (!split) {
+            m_childChip->hide();
+            if (m_hiddenChip) m_hiddenChip->hide();
+            return;
+        }
         int i = m_tabs2->currentIndex();
+        auto *fv = i >= 0 ? qobject_cast<FileView *>(
+                                m_tabs2->widget(i)) : nullptr;
         m_childChip->setText(i >= 0 ? m_tabs2->tabText(i) : QString());
-        m_childChip->setToolTip(i >= 0 && qobject_cast<FileView *>(
-            m_tabs2->widget(i)) ? qobject_cast<FileView *>(
-            m_tabs2->widget(i))->dir() : QString());
-        m_childChip->adjustSize();
-        m_childChip->resize(qMax(m_childChip->width(),
-            m_childChip->fontMetrics().horizontalAdvance(
-                m_childChip->text()) + 22),
-            qMax(m_childChip->height(), 22));
+        m_childChip->setToolTip(fv ? fv->dir() : QString());
+        auto fit = [](QLabel *l) {
+            l->adjustSize();
+            l->resize(qMax(l->width(),
+                l->fontMetrics().horizontalAdvance(l->text()) + 22),
+                qMax(l->height(), 22));
+        };
+        fit(m_childChip);
         QPoint p = m_tabs2->mapTo(this, QPoint(10, 8));
         m_childChip->move(p);
         bool hot = m_childChip->underMouse() || m_chipDragging;
-        m_childChip->setStyleSheet(QString(
+        QString style = QString(
             "QLabel{border:1px solid rgba(120,120,120,%1);"
             "border-radius:4px;padding:1px 8px;"
             "background:rgba(40,40,40,%2);color:rgba(255,255,255,%3);}")
             .arg(hot ? 220 : 140).arg(hot ? 225 : 175)
-            .arg(hot ? 255 : 235));
+            .arg(hot ? 255 : 235);
+        m_childChip->setStyleSheet(style);
         m_childChip->show();
         m_childChip->raise();
+        // Hidden count: own bubble beside the folder name,
+        // same style, click shows everything.
+        QString hidden = fv ? fv->hiddenLabel() : QString();
+        if (m_hiddenChip && !hidden.isEmpty()) {
+            m_hiddenChip->setText(hidden);
+            fit(m_hiddenChip);
+            m_hiddenChip->move(p.x() + m_childChip->width() + 6, p.y());
+            m_hiddenChip->setStyleSheet(style);
+            m_hiddenChip->show();
+            m_hiddenChip->raise();
+        } else if (m_hiddenChip) {
+            m_hiddenChip->hide();
+        }
     }
     int MainWindow::snapZoneAt(QPoint globalPos) {
         if (!m_snap || m_snap->isHidden()) return -1;
@@ -782,24 +1035,20 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
     }
     void MainWindow::moveTabToOtherPane(QTabWidget *from, int idx, int zone) {
         if (idx < 0 || idx >= from->count()) return;
-        QTabWidget *to = (from == m_tabs) ? m_tabs2 : m_tabs;
-        QWidget *w = from->widget(idx);
-        QString label = from->tabText(idx);
-        if (from->count() == 1 && to->count() == 0) {
-            // Only tab anywhere: duplicate it into the other pane instead.
-            addTab(static_cast<FileView *>(w)->dir(), to);
-        } else {
-            QColor tc = from->tabBar()->tabTextColor(idx);
-            from->removeTab(idx);
-            int i = to->addTab(w, label);
-            to->tabBar()->setTabTextColor(i, tc);
-            to->setCurrentIndex(i);
+        QWidget *page = from->widget(idx);
+        if (from == m_tabs2) { promoteChild(idx); return; }
+        QWidget *hero = m_tabs->currentWidget();
+        if (page == hero) {
+            // Current hero: split a copy of itself as its child.
+            if (auto *fv = qobject_cast<FileView *>(page)) {
+                addTab(fv->dir(), m_tabs2);
+                m_tabs2->show();
+                setSplitLayout(zone);
+                syncChrome();
+            }
+            return;
         }
-        to->show();
-        m_activeTabs = to;
-        if (from == m_tabs2 && from->count() == 0) from->hide();
-        setSplitLayout(zone);
-        syncChrome();
+        makeChild(hero, page, zone);
     }
     void MainWindow::refreshMemory() {
         qint64 rss = 0;
@@ -826,8 +1075,9 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             }
     }
     void MainWindow::toggleSplit() {
-        // Preserve scrollbar place (top entry) across the width
-        // change, both ways; a fresh right pane inherits it too.
+        // Current hero's workspace only. Off hides its children
+        // (kept, belonging to this hero); on restores them, or
+        // splits a copy of the hero if it has none yet.
         QHash<FileView *, FileView::ScrollAnchor> anchors;
         forEachView([&](FileView *fv) {
             anchors[fv] = fv->scrollAnchor();
@@ -837,7 +1087,8 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 it.key()->restoreScrollAnchor(it.value());
         };
         if (m_tabs2->isHidden()) {
-            FileView *src = view();
+            FileView *src = qobject_cast<FileView *>(
+                m_tabs->currentWidget());
             auto srcAnchor = src ? src->scrollAnchor()
                                  : FileView::ScrollAnchor();
             m_tabs2->show();
@@ -848,23 +1099,28 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             setSplitLayout(m_splitZone);
             syncChrome();
         } else {
-            while (m_tabs2->count() > 0) {
-                QWidget *w = m_tabs2->widget(0);
-                QString label = m_tabs2->tabText(0);
-                m_tabs2->removeTab(0);
-                m_tabs->addTab(w, label);
-            }
             m_tabs2->hide();
             if (m_filterEdit2) m_filterEdit2->hide();
             m_activeTabs = m_tabs;
-            setSplitLayout(m_splitZone);
+            updateChildChip();
             syncChrome();
         }
         restore();
         QTimer::singleShot(0, this, restore); // after splitter layout
     }
     bool MainWindow::handlePaneEvent(QObject *obj, QEvent *ev) {
-        // Child chip: hover solid, drag to re-snap / unsplit.
+        if (obj == m_hiddenChip) {
+            if (ev->type() == QEvent::MouseButtonRelease) {
+                auto *me = static_cast<QMouseEvent *>(ev);
+                if (me->button() == Qt::LeftButton)
+                    if (auto *v = qobject_cast<FileView *>(
+                            m_tabs2->currentWidget()))
+                        v->showEverything();
+                return true;
+            }
+            return false;
+        }
+        // Child chip: hover solid, drag to re-snap / promote.
         if (obj == m_childChip) {
             if (ev->type() == QEvent::Enter ||
                 ev->type() == QEvent::Leave) {
@@ -891,7 +1147,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     m_chipDragging = false;
                     hideSnap();
                     if (zone >= 0) setSplitLayout(zone);
-                    else toggleSplit(); // centre release: unsplit
+                    else promoteChild(); // centre: back to top bar
                     syncChrome();
                     return true;
                 }
@@ -955,35 +1211,104 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     m_tabDragStart = me->pos();
                     m_tabDragIndex = tw->tabBar()->tabAt(me->pos());
                     m_tabDragSource = tw;
+                    // Filter runs before the tab bar switches:
+                    // remember hero we were in + dragged page.
+                    m_tabDragPage = m_tabDragIndex >= 0
+                        ? tw->widget(m_tabDragIndex) : nullptr;
+                    m_tabDragPrevHero = m_tabs->currentWidget();
+                    m_tabDropHero = nullptr;
+                    m_tabDropCandidate = nullptr;
                 } else if (ev->type() == QEvent::MouseMove &&
                            m_tabDragSource == tw && m_tabDragIndex >= 0) {
                     auto *me = static_cast<QMouseEvent *>(ev);
-                    // Segments only once the drag leaves the tab
-                    // bar, so plain tab reordering never snaps.
-                    if ((me->buttons() & Qt::LeftButton) &&
-                        (me->pos().y() > tw->tabBar()->height() + 4 ||
+                    if (!(me->buttons() & Qt::LeftButton)) return false;
+                    bool outside = me->pos().y() > tw->tabBar()->height() + 4 ||
                          me->pos().x() < -4 ||
-                         me->pos().x() > tw->tabBar()->width() + 4))
+                         me->pos().x() > tw->tabBar()->width() + 4;
+                    if (outside) {
+                        m_tabDropHero = nullptr;
+                        m_tabDropCandidate = nullptr;
+                        clearDragTabGlow();
+                        // Snap box only once drag leaves tab bar,
+                        // so plain reordering never snaps.
                         showSnap(me->globalPosition().toPoint());
-                    else if (m_snap && !m_snap->isHidden())
-                        hideSnap();
+                    } else {
+                        if (m_snap && !m_snap->isHidden()) hideSnap();
+                        // Dwell on another hero tab = drop target
+                        // (quick pass = reorder). Glow marks it.
+                        int over = tw == m_tabs
+                            ? tw->tabBar()->tabAt(me->pos()) : -1;
+                        QWidget *overPage = over >= 0
+                            ? tw->widget(over) : nullptr;
+                        if (!overPage || overPage == m_tabDragPage) {
+                            m_tabDropCandidate = nullptr;
+                            m_tabDropHero = nullptr;
+                            clearDragTabGlow();
+                        } else if (overPage != m_tabDropCandidate) {
+                            m_tabDropCandidate = overPage;
+                            m_tabDropHero = nullptr;
+                            m_tabDropSince =
+                                QDateTime::currentMSecsSinceEpoch();
+                            clearDragTabGlow();
+                        } else if (QDateTime::currentMSecsSinceEpoch() -
+                                       m_tabDropSince >= 350) {
+                            m_tabDropHero = overPage;
+                            setDragTabGlow(tw, over);
+                        }
+                    }
                 } else if (ev->type() == QEvent::MouseButtonRelease && m_tabDragSource == tw) {
                     auto *me = static_cast<QMouseEvent *>(ev);
                     int zone = snapZoneAt(me->globalPosition().toPoint());
                     hideSnap();
-                    if (m_tabDragIndex >= 0 && zone >= 0) {
-                        int idx = m_tabDragIndex;
-                        m_tabDragIndex = -1; m_tabDragSource = nullptr;
-                        moveTabToOtherPane(tw, idx, zone);
-                        return true;
-                    }
-                    if (m_tabDragIndex >= 0 && me->pos().y() > tw->tabBar()->height() + 50) {
-                        int idx = m_tabDragIndex;
-                        m_tabDragIndex = -1; m_tabDragSource = nullptr;
-                        moveTabToOtherPane(tw, idx);
-                        return true;
-                    }
+                    QWidget *page = m_tabDragPage;
+                    QWidget *prevHero = m_tabDragPrevHero;
+                    QWidget *dropHero = m_tabDropHero;
                     m_tabDragIndex = -1; m_tabDragSource = nullptr;
+                    m_tabDragPage = nullptr;
+                    m_tabDragPrevHero = nullptr;
+                    m_tabDropHero = nullptr;
+                    m_tabDropCandidate = nullptr;
+                    clearDragTabGlow();
+                    if (tw == m_tabs && page && dropHero &&
+                        dropHero != page) {
+                        // Dropped onto a hero tab: its child.
+                        makeChild(dropHero, page, 1);
+                        return true;
+                    }
+                    bool intoPane = me->pos().y() >
+                        tw->tabBar()->height() + 50;
+                    if (tw == m_tabs && page &&
+                        (zone >= 0 || intoPane)) {
+                        // Into a pane / edge: child of the hero
+                        // we were in; dragging that hero itself
+                        // nests it under the next hero, or splits
+                        // a copy when it is the only hero.
+                        QWidget *hero = nullptr;
+                        if (prevHero && prevHero != page &&
+                            m_tabs->indexOf(prevHero) >= 0)
+                            hero = prevHero;
+                        else
+                            for (int i = 0; i < m_tabs->count(); ++i)
+                                if (m_tabs->widget(i) != page) {
+                                    hero = m_tabs->widget(i);
+                                    break;
+                                }
+                        if (hero)
+                            makeChild(hero, page,
+                                      zone >= 0 ? zone : 1);
+                        else if (auto *fv =
+                                     qobject_cast<FileView *>(page)) {
+                            addTab(fv->dir(), m_tabs2);
+                            m_tabs2->show();
+                            setSplitLayout(zone >= 0 ? zone : 1);
+                            syncChrome();
+                        }
+                        return true;
+                    }
+                    if (tw == m_tabs2 && page && zone >= 0) {
+                        setSplitLayout(zone);
+                        return true;
+                    }
                 }
             }
         }
@@ -1017,12 +1342,16 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         v->setShowSize(m_showSize);
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
+        v->setChildPane(tw == m_tabs2);
         int i = tw->addTab(v, FileView::dirDisplayName(dir));
         ensureCloseButtons(tw);
+        connect(v, &FileView::hiddenChanged, this,
+                [this] { updateChildChip(); });
         tw->tabBar()->setTabTextColor(i, tabColorFor(dir));
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
             QTabWidget *owner = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
             int idx = owner->indexOf(v);
+            if (idx < 0) return; // stashed child of another hero
             owner->setTabText(idx, FileView::dirDisplayName(p));
             // Full path lives here now (no breadcrumb bar);
             // refreshMemory appends tab-data stats below it.
@@ -1663,14 +1992,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         file->addAction("Close Tab", QKeySequence("Ctrl+W"), this, [this] {
             QTabWidget *tw = m_activeTabs;
             if (tw->count() == 0) return;
-            int i = tw->currentIndex();
-            QWidget *w = tw->widget(i);
-            tw->removeTab(i);
-            delete w;
-            if (tw->count() == 0) {
-                if (tw == m_tabs2) { m_tabs2->hide(); m_activeTabs = m_tabs; }
-                syncChrome();
-            }
+            emit tw->tabCloseRequested(tw->currentIndex());
         });
         file->addAction("Quit", QKeySequence("Ctrl+Q"), this, &QWidget::close);
         edit->addAction("Indexing Properties…", this, [this] {

@@ -354,6 +354,41 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
     int FileView::hiddenTotal() const {
         int t = 0; for (int c : m_hiddenCounts) t += c; return t;
     }
+    QString FileView::hiddenLabel() const {
+        if (m_searchMode) return QString();
+        const char *names[5] = {"folders", "images", "videos", "audio", "files"};
+        QStringList parts;
+        for (int i = 0; i < 5; ++i)
+            if (m_hiddenCounts[i] > 0)
+                parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
+        if (m_hiddenDotFiles > 0)
+            parts << QString("%1 hidden files").arg(m_hiddenDotFiles);
+        if (m_hiddenDotFolders > 0)
+            parts << QString("%1 hidden folders").arg(m_hiddenDotFolders);
+        return parts.isEmpty() ? QString()
+                               : "⚠ Hidden: " + parts.join(", ");
+    }
+    void FileView::showEverything() {
+        for (int i = 0; i < 5; ++i) m_cats[i] = true;
+        appSettings().remove("folderCats/" + folderKey(m_dir));
+        if (m_hiddenDotFiles > 0) {
+            m_showHiddenFiles = true;
+            appSettings().setValue(
+                "folderHiddenFiles/" + folderKey(m_dir), true);
+        }
+        if (m_hiddenDotFolders > 0) {
+            m_showHiddenFolders = true;
+            appSettings().setValue(
+                "folderHiddenFolders/" + folderKey(m_dir), true);
+        }
+        loadDir(m_dir, false);
+    }
+    void FileView::setChildPane(bool on) {
+        if (m_childPane == on) return;
+        m_childPane = on;
+        updateScroll();
+        update();
+    }
     bool FileView::kindVisible(Kind k) const {
         switch (k) {
         case Kind::Dir: return m_cats[0];
@@ -473,6 +508,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             for (int i = 0; i < 5; ++i) m_hiddenCounts[i] = lr.hiddenCounts[i];
             m_hiddenDotFiles = lr.hiddenDotFiles;
             m_hiddenDotFolders = lr.hiddenDotFolders;
+            emit hiddenChanged();
             const QString loadError = lr.error;
             const bool fromCache = lr.fromCache;
             const qint64 cacheAgeMs = lr.cacheAgeMs;
@@ -2004,8 +2040,10 @@ double FileView::cellScale() const {
         m_scroll->setValue(m_offset);
     }
     int FileView::barHeight() const {
-        return (!m_searchMode && (hiddenTotal() > 0 || m_hiddenDotFiles > 0 ||
-                                  m_hiddenDotFolders > 0))
+        // Child pane: hidden count is a bubble beside the chip.
+        return (!m_childPane && !m_searchMode &&
+                (hiddenTotal() > 0 || m_hiddenDotFiles > 0 ||
+                 m_hiddenDotFolders > 0))
                    ? 24 : 0;
     }
     QRect FileView::cellRect(int i) const {
@@ -2454,20 +2492,10 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             // Constant safety bar: never let hidden items be invisible knowledge.
             p.fillRect(0, 0, width(), barHeight(), Qt::white);
             p.setPen(QColor(30, 30, 30));
-            const char *names[5] = {"folders", "images", "videos", "audio", "files"};
-            QStringList parts;
-            for (int i = 0; i < 5; ++i)
-                if (m_hiddenCounts[i] > 0)
-                    parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
-            if (m_hiddenDotFiles > 0)
-                parts << QString("%1 hidden files").arg(m_hiddenDotFiles);
-            if (m_hiddenDotFolders > 0)
-                parts << QString("%1 hidden folders").arg(m_hiddenDotFolders);
             QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
             p.drawText(QRect(8, 0, width() - 16, barHeight()),
                        Qt::AlignLeft | Qt::AlignVCenter,
-                       "⚠ Hidden: " + parts.join(", ") +
-                       "   —   click to show everything");
+                       hiddenLabel() + "   —   click to show everything");
         }
     }
     QString FileView::elideMiddle(const QString &s, int max) {
@@ -3355,19 +3383,7 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         m_pressPos = ev->pos();
         if (barHeight() > 0 && ev->pos().y() < barHeight() &&
             ev->button() == Qt::LeftButton) {
-            for (int i = 0; i < 5; ++i) m_cats[i] = true;
-            appSettings().remove("folderCats/" + folderKey(m_dir));
-            if (m_hiddenDotFiles > 0) {
-                m_showHiddenFiles = true;
-                appSettings().setValue(
-                    "folderHiddenFiles/" + folderKey(m_dir), true);
-            }
-            if (m_hiddenDotFolders > 0) {
-                m_showHiddenFolders = true;
-                appSettings().setValue(
-                    "folderHiddenFolders/" + folderKey(m_dir), true);
-            }
-            loadDir(m_dir, false);
+            showEverything();
             return;
         }
         int i = indexAt(ev->pos());
