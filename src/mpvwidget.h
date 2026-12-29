@@ -41,12 +41,15 @@ public:
         return w >= 64 && w <= 2048 && h >= 64 && h <= 1152;
     }
     QSize videoSize() const { return QSize(m_vw, m_vh); }
+    bool hasFrame() const { return m_frameReady && !m_frame.isNull(); }
+    QImage currentFrame() const { return m_frame.copy(); }
     void stop();
     void clearFrame() { m_frame = QImage(); m_frameReady = false; update(); }
     void seekRelative(double seconds);
     void seekFraction(double frac); // 0..1
     void setSpeed(double speed);
     void togglePause();
+    void setPaused(bool paused);
     void setMuted(bool muted);
     bool muted() const { return m_muted; }
     double position() const { return m_pos; }

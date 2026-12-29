@@ -43,6 +43,7 @@
 #include <QFormLayout>
 #include <QRunnable>
 #include <QTimer>
+#include <QGraphicsOpacityEffect>
 #include <QElapsedTimer>
 #include <QDesktopServices>
 #include <QUrl>
@@ -207,16 +208,19 @@ static bool g_iconsEnabled = true;  // F3: thumbnails vs format icons only
 static bool g_previewFill = true;   // View toggle: preview as big as fits the window
 static bool g_previewWindowBounds = true; // View toggle: bound preview to window vs screen
 static bool g_scrollBars = false;
-static bool g_fillWidth = true; // scale cells to fill leftover width // View toggle: scroll bars (off = wheel/keys only)
-// Scrub delta: vertical wheel is primary (up = back, down = advance,
-// Qt angleDelta y positive = up). Horizontal (tilt wheel / axis-swapped
-// drivers) is only a fallback when no vertical delta arrives:
-// right = advance like wheel-down, left = back like wheel-up.
+static bool g_fillWidth = true;
+static bool g_focusOpen = false;
+static bool g_previewDim = true; // fade preview while scrolling/menu // Space focus up: no hover previews // scale cells to fill leftover width // View toggle: scroll bars (off = wheel/keys only)
+// Scrub delta: vertical wheel is primary. Direction reversed at
+// user request Dec 29: up = advance, down = back (Qt angleDelta y
+// positive = up, hence the negation). Horizontal (tilt wheel /
+// axis-swapped drivers) is only a fallback when no vertical delta
+// arrives: left = advance like wheel-up, right = back.
 static int wheelScrubDelta(QWheelEvent *e) {
-    if (e->angleDelta().y()) return e->angleDelta().y();
-    if (e->pixelDelta().y()) return e->pixelDelta().y() * 4;
-    if (e->angleDelta().x()) return -e->angleDelta().x();
-    return -e->pixelDelta().x() * 4;
+    if (e->angleDelta().y()) return -e->angleDelta().y();
+    if (e->pixelDelta().y()) return -e->pixelDelta().y() * 4;
+    if (e->angleDelta().x()) return e->angleDelta().x();
+    return e->pixelDelta().x() * 4;
 }
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
@@ -2509,6 +2513,11 @@ public:
         m_indexLabel->hide();
         for (QWidget *child : findChildren<QWidget *>())
             child->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_dimTimer.setSingleShot(true);
+        connect(&m_dimTimer, &QTimer::timeout, this, [this] {
+            m_scrollDim = false;
+            applyDim();
+        });
         hide();
     }
     // mpv handle + render context are created on first video/audio
@@ -2523,25 +2532,54 @@ public:
         });
         connect(m_mpv, &MpvWidget::playbackFailed, this, [this] {
             // Decode error must not hide the preview: fall back to poster.
-            if (!m_isVideo || !isVisible()) return;
+            if (!m_isVideo || (!isVisible() && !m_videoAwaiting)) return;
+            beginSwap();
+            m_videoAwaiting = false;
             m_mpv->hide(); m_bar->hide(); m_image->show();
             if (!m_videoThumb.isNull())
                 m_image->setPixmap(m_videoThumb.scaled(size(),
-                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                    Qt::KeepAspectRatioByExpanding,
+                    Qt::SmoothTransformation));
             else m_image->setText(m_name);
-            raise(); repaint();
+            placeAt(m_anchorCursor);
+            show(); raise();
+            endSwap();
         });
         connect(m_mpv, &MpvWidget::frameReady, this, [this] {
-            if (!m_isVideo || !isVisible()) return;
+            // Paint only when ready: a frame arriving before the real
+            // dims would show at the poster/guessed aspect, then snap
+            // when dims land. Hold the poster (or stay hidden while
+            // awaiting dims); videoSizeChanged does the atomic swap.
+            if (!m_isVideo || m_vw <= 0 || m_vh <= 0) return;
+            if (!isVisible() && !m_videoAwaiting) return;
+            beginSwap();
+            m_videoAwaiting = false;
             m_image->hide(); m_mpv->show(); m_bar->show(); m_bar->raise();
+            placeAt(m_anchorCursor);
+            show(); raise();
+            endSwap();
         });
         connect(m_mpv, &MpvWidget::videoSizeChanged, this, [this](int w, int h) {
             m_vw = w; m_vh = h;
-            if (w > 0 && h > 0 && m_isVideo) {
-                beginSwap();
-                resizeToFit(m_rot % 2 ? h : w, m_rot % 2 ? w : h);
-                endSwap();
+            if (w <= 0 || h <= 0 || !m_isVideo) return;
+            if (!isVisible() && !m_videoAwaiting) return;
+            // One atomic paint at the final aspect: resize, rescale
+            // poster or swap in the already-rendered frame, place,
+            // show -- no intermediate setup frame in between.
+            beginSwap();
+            resizeToFit(m_rot % 2 ? h : w, m_rot % 2 ? w : h);
+            if (m_mpv->hasFrame()) {
+                m_image->hide(); m_mpv->show();
+                m_bar->show(); m_bar->raise();
+            } else if (!m_videoThumb.isNull() && m_image->isVisible()) {
+                m_image->setPixmap(m_videoThumb.scaled(size(),
+                    Qt::KeepAspectRatioByExpanding,
+                    Qt::SmoothTransformation));
             }
+            m_videoAwaiting = false;
+            placeAt(m_anchorCursor);
+            show(); raise();
+            endSwap();
         });
         return m_mpv;
     }
@@ -2569,6 +2607,7 @@ public:
         } else if (win && (parentWidget() != win ||
                            testAttribute(Qt::WA_TranslucentBackground))) {
             hide();
+            setWindowOpacity(1.0);
             setParent(win, Qt::Widget); // drop Tool/StaysOnTop flags
             setAttribute(Qt::WA_TranslucentBackground, false);
             setAttribute(Qt::WA_NoSystemBackground, true);
@@ -2592,7 +2631,40 @@ protected:
         }
     }
 public:
-    void followCursor(const QPoint &c) { if (isVisible()) placeAt(c); }
+    void followCursor(const QPoint &c) {
+        if (isVisible() || m_videoAwaiting) placeAt(c);
+    }
+    // Alpha ~0.85 while scrolling (lingers 0.5s, anti-flicker) and
+    // while a file context popup is open. Toggle: tab Show menu.
+    bool dimmed() const { return m_dimmed; }
+    void noteScrolling() {
+        if (!g_previewDim || !isActive()) return;
+        m_scrollDim = true;
+        applyDim();
+        m_dimTimer.start(500);
+    }
+    void setMenuDim(bool on) {
+        m_menuDim = on;
+        applyDim();
+    }
+    void applyDim() {
+        bool want = g_previewDim && (m_scrollDim || m_menuDim);
+        if (want == m_dimmed) return;
+        m_dimmed = want;
+        if (!parentWidget()) { // unbound top-level
+            setWindowOpacity(want ? 0.85 : 1.0);
+            return;
+        }
+        if (want) {
+            auto *fx = new QGraphicsOpacityEffect(this);
+            fx->setOpacity(0.85);
+            setGraphicsEffect(fx);
+        } else {
+            setGraphicsEffect(nullptr); // no offscreen pass at full
+            if (parentWidget()) parentWidget()->update(geometry());
+            update();
+        }
+    }
     // Q flip horizontal, W flip vertical, E rotate 90, I invert.
     // Reset on every new preview; never preserved.
     static QString relativeTime(const QDateTime &dt) {
@@ -2615,13 +2687,15 @@ public:
         m_indexLabel->text = t;
         m_indexLabel->setGeometry(rect());
         m_indexLabel->show(); m_indexLabel->raise();
+        // No immediate repaint: callers set the index right before
+        // show*(), whose endSwap paints badge+content in one frame.
+        // Repainting here put the new index over the previous file
+        // for a frame while arrow-cycling. Dirty old+new so the
+        // wider badge's tail cannot ghost in that paint either.
         QRect dirty = oldRect.united(m_indexLabel->labelRect());
-        if (isVisible()) {
-            repaint(dirty); // image + badge, synchronous
-        } else {
-            if (m_image) m_image->update(dirty);
-            m_indexLabel->update(dirty);
-        }
+        update(dirty);
+        if (m_image) m_image->update(dirty);
+        m_indexLabel->update(dirty);
     }
     QString indexText() const { return m_indexLabel->text; }
     QRect indexRect() const { return m_indexLabel->labelRect(); }
@@ -2827,6 +2901,7 @@ public:
         const quint64 gen = ++m_previewGen;
         setUpdatesEnabled(false);
         m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_videoAwaiting = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3000,6 +3075,7 @@ public:
         beginSwap();
         m_genMode = 4;
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_videoAwaiting = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3037,6 +3113,7 @@ public:
         stopMovie();
         beginSwap();
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
+        m_videoAwaiting = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3128,6 +3205,7 @@ public:
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
         setUpdatesEnabled(false);
         stopMovie(); m_genMode = -1; m_isVideo = true; // scrub/pause/progress machinery applies
+        m_videoAwaiting = false;
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); ensureMpv()->hide();
         m_bar->frac = 0;
@@ -3145,6 +3223,12 @@ public:
     }
     void showVideo(const QString &path, const QPoint &cursor,
                    const QPixmap &thumb = QPixmap()) {
+        // Re-hover/dwell re-fire on the same video: never restart
+        // the load (awaiting-dims is hidden, so mouse wiggle would
+        // otherwise reload it every dwell tick).
+        if (m_isVideo && m_path == path && isActive()) {
+            placeAt(cursor); return;
+        }
         beginSwap();
         stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoThumb = thumb;
@@ -3166,12 +3250,25 @@ public:
         else if (!thumb.isNull()) resizeToFit(thumb.width(), thumb.height());
         else resizeToFit(854, 480);
         if (!thumb.isNull())
-            m_image->setPixmap(thumb.scaled(size(), Qt::IgnoreAspectRatio,
-                                            Qt::SmoothTransformation));
+            m_image->setPixmap(thumb.scaled(size(),
+                Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation));
         else { m_image->setPixmap(QPixmap()); m_image->setText(m_name); }
         placeAt(cursor);
-        show(); raise();
-        endSwap();
+        // Dims unknown: poster aspect is a guess (cell-cropped thumb
+        // or 854x480), and showing it then snapping to the real
+        // aspect is the arrow-cycle flicker. Stay hidden -- previous
+        // frame cleared right now -- until videoSizeChanged paints
+        // once at the final geometry. Known dims show immediately.
+        m_videoAwaiting = known0.isEmpty();
+        if (m_videoAwaiting) {
+            QRect oldGeo = geometry();
+            hide();
+            if (parentWidget()) parentWidget()->repaint(oldGeo);
+            setUpdatesEnabled(true);
+        } else {
+            show(); raise();
+            endSwap();
+        }
         ensureMpv()->setMuted(!g_soundEnabled);
         QSize known = MpvWidget::knownDims(path);
         bool hwOn = appSettings().value("hwdec", false).toBool();
@@ -3184,8 +3281,23 @@ public:
                     [this, w, path, gen] {
                 QSize d = w->result(); w->deleteLater();
                 if (m_previewGen.load() != gen || m_path != path ||
-                    !m_isVideo || !isVisible()) return;
-                if (!d.isEmpty()) MpvWidget::rememberDims(path, d);
+                    !m_isVideo || (!isVisible() && !m_videoAwaiting)) return;
+                if (!d.isEmpty()) {
+                    MpvWidget::rememberDims(path, d);
+                    if (m_videoAwaiting) { // exact geometry, one paint
+                        m_vw = d.width(); m_vh = d.height();
+                        beginSwap();
+                        resizeToFit(m_vw, m_vh);
+                        if (!m_videoThumb.isNull())
+                            m_image->setPixmap(m_videoThumb.scaled(size(),
+                                Qt::KeepAspectRatioByExpanding,
+                                Qt::SmoothTransformation));
+                        m_videoAwaiting = false;
+                        placeAt(m_anchorCursor);
+                        show(); raise();
+                        endSwap();
+                    }
+                }
                 m_mpv->playFile(path, d);
             });
             w->setFuture(QtConcurrent::run(previewPool(), [path] {
@@ -3209,7 +3321,16 @@ public:
         stopMovie(); ++m_previewGen;
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); }
         setUpdatesEnabled(true);
+        QRect oldGeo = geometry();
+        bool wasVisible = isVisible();
         hide(); m_path.clear(); m_isVideo = false; m_genMode = -1;
+        m_videoAwaiting = false;
+        m_dimTimer.stop(); m_scrollDim = false; m_menuDim = false;
+        applyDim();
+        // Previous frame absolutely cleared now, not next paint:
+        // child overlay + WA_NoSystemBackground can leave the old
+        // composite in the backing store until the grid repaints.
+        if (wasVisible && parentWidget()) parentWidget()->repaint(oldGeo);
         m_image->show();
         m_image->setPixmap(QPixmap()); m_image->setText(QString());
         m_basePixmap = QPixmap(); m_videoThumb = QPixmap();
@@ -3248,6 +3369,8 @@ protected:
     }
 public:
     bool isVideo() const { return m_isVideo; }
+    // Up or loading-hidden awaiting dims: input still targets it.
+    bool isActive() const { return isVisible() || m_videoAwaiting; }
     int m_genMode = -1, m_pdfPage = 1, m_textLine = 0;
     QMovie *m_movie = nullptr;
     void stopMovie() { if (m_movie) { m_movie->stop(); m_image->setMovie(nullptr); delete m_movie; m_movie = nullptr; } }
@@ -3262,8 +3385,8 @@ public:
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
             fprintf(stderr, "[scrub] deltaY=%d shift=%d video=%d gen=%d\n",
                     deltaY, int(shift), int(m_isVideo), m_genMode);
-        // Qt angleDelta: positive = wheel up, negative = wheel down.
-        // Down advances, up goes back (video/PDF/text alike).
+        // deltaY is wheelScrubDelta() output (already reversed):
+        // negative advances, positive goes back (video/PDF/text).
         if (m_isVideo) {
             double step = scrubStep(shift);
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -3397,6 +3520,9 @@ private:
     std::atomic<quint64> m_previewGen{0};
     ProgressBar *m_bar;
     bool m_isVideo = false;
+    bool m_videoAwaiting = false;
+    bool m_dimmed = false, m_scrollDim = false, m_menuDim = false;
+    QTimer m_dimTimer; // hidden until dims known: no setup frame
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0, m_vw = 0, m_vh = 0;
     QPixmap m_basePixmap;
@@ -5333,11 +5459,6 @@ public:
         connect(clearBtn, &QPushButton::clicked, this, [this] {
             m_paneFilter->clear(); clearSimilarity();
         });
-        m_simClearBtn = new QPushButton("✕ similar", m_filterBar);
-        m_simClearBtn->setFocusPolicy(Qt::NoFocus);
-        m_simClearBtn->hide();
-        connect(m_simClearBtn, &QPushButton::clicked, this, [this] { clearSimilarity(); });
-        barLay->addWidget(m_simClearBtn);
         barLay->addWidget(clearBtn);
         barLay->addWidget(m_paneColorBtn);
         barLay->addWidget(m_brainLabel);
@@ -5347,6 +5468,7 @@ public:
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v; update();
+            if (previewOwner() == this) m_preview->noteScrolling();
             m_scrollDebounce.start(); // reprioritise thumbs around new viewport
             refreshHoverAtCursor(); // scrolling moves items under a still cursor
         });
@@ -6392,7 +6514,10 @@ public:
             if (m_entries[i].path == path) {
                 m_hover = i; m_selected = i;
                 QCursor::setPos(mapToGlobal(cellRect(i).center()));
-                showHover(); return true;
+                m_forceHover = true; // explicit request, not mouse hover
+                showHover();
+                m_forceHover = false;
+                return true;
             }
         return false;
     }
@@ -6627,7 +6752,7 @@ public:
             // Colour/tag first-run over 2000 entries was one sequential
             // pack-decode+histogram pass (565ms FX-6300). Precompute in
             // parallel chunks; scoring below then hits colorKnown.
-            if ((colorBucket >= 0 || !tagTokens.isEmpty()) && !simActive) {
+            if (colorBucket >= 0 || !tagTokens.isEmpty() || simActive) {
                 base.detach(); // chunk threads write entries: no COW race
                 const bool needStats = !tagTokens.isEmpty();
                 const int nChunks = qBound(1, int(base.size()) / 128, 4);
@@ -6688,10 +6813,16 @@ public:
                 if (score < 0) continue;
                 if (simActive) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                    if (!simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
-                        float cos = Embed::cosine(simDino, e.dinoEmb);
-                        if (!simClip.isEmpty() && !e.clipEmb.isEmpty())
-                            cos = 0.65f * cos + 0.35f * Embed::cosine(simClip, e.clipEmb);
+                    if ((!simDino.isEmpty() && !e.dinoEmb.isEmpty()) ||
+                        (!simClip.isEmpty() && !e.clipEmb.isEmpty())) {
+                        float cos;
+                        if (!simDino.isEmpty() && !e.dinoEmb.isEmpty()) {
+                            cos = Embed::cosine(simDino, e.dinoEmb);
+                            if (!simClip.isEmpty() && !e.clipEmb.isEmpty())
+                                cos = 0.65f * cos +
+                                      0.35f * Embed::cosine(simClip, e.clipEmb);
+                        } else // Dino still computing: CLIP-only pass
+                            cos = Embed::cosine(simClip, e.clipEmb);
                         if (cos < 0.42f && e.path != simRefPath) continue;
                         score = cos * 1000.0f;
                     } else {
@@ -7662,14 +7793,18 @@ protected:
                                       int(8 + 14 * phase)));
                     p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 8, 8);
                     p.setBrush(Qt::NoBrush);
-                } else if (i == m_dropTarget) {
-                    p.setPen(QPen(QColor(80, 220, 120), 3));
-                    p.setBrush(Qt::NoBrush);
-                    p.drawRect(r.adjusted(1, 1, -1, -1));
                 } else if (i == m_hover) {
                     p.setPen(QPen(QColor(255, 255, 255, 160), 2));
                     p.setBrush(Qt::NoBrush);
                     p.drawRect(r.adjusted(1, 1, -1, -1));
+                }
+                if (i == m_dropTarget) { // folder drop target glows yellow
+                    p.setPen(QPen(QColor(255, 215, 0, 90), 7));
+                    p.setBrush(QColor(255, 215, 0, 55));
+                    p.drawRoundedRect(r.adjusted(3, 3, -3, -3), 8, 8);
+                    p.setPen(QPen(QColor(255, 215, 0), 3));
+                    p.setBrush(Qt::NoBrush);
+                    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 8, 8);
                 }
             } else {
                 QRect box(r.x() + 2, r.y() + 2, 36, 24);
@@ -7691,6 +7826,11 @@ protected:
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            entryDateText(e));
+                if (i == m_dropTarget) {
+                    p.setPen(QPen(QColor(255, 215, 0), 3));
+                    p.setBrush(QColor(255, 215, 0, 55));
+                    p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 6, 6);
+                }
             }
         }
         if (m_entries.isEmpty()) {
@@ -7721,6 +7861,13 @@ protected:
             p.drawRoundedRect(pill, 8, 8);
             p.setPen(palette().highlight().color());
             p.drawText(pill, Qt::AlignCenter, label);
+        }
+        if (m_dragOver) { // whole icon window glows yellow as drop target
+            p.setPen(QPen(QColor(255, 215, 0, 80), 10));
+            p.setBrush(Qt::NoBrush);
+            p.drawRect(rect().adjusted(5, 5, -5, -5));
+            p.setPen(QPen(QColor(255, 215, 0), 3));
+            p.drawRect(rect().adjusted(1, 1, -1, -1));
         }
         if (barHeight() > 0) {
             // Constant safety bar: never let hidden items be invisible knowledge.
@@ -8330,20 +8477,61 @@ protected:
         m_preview->prefetchImages(neighbours);
     }
     void showHover() {
+        // Shift/Ctrl held = selecting (or focus box drag): never pop
+        // a hover preview, incl. dwell timer / modifier-release paths
+        // and while Space focus is up. Alt exempt: Alt+Shift scrub.
+        auto mods = QGuiApplication::keyboardModifiers();
+        if (!m_forceHover && (g_focusOpen ||
+            ((mods & (Qt::ShiftModifier | Qt::ControlModifier)) &&
+             !(mods & Qt::AltModifier)))) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] mods=%x focus=%d\n",
+                        int(mods), int(g_focusOpen));
+            m_hoverTimer.stop();
+            return;
+        }
         if (!g_iconsEnabled) { closeOwnPreview(); return; }
-        if (m_menuOpen) return;
+        if (m_menuOpen) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] menuOpen\n");
+            return;
+        }
         // Unbound preview is a top-level Tool window: it can hold
         // activation itself. Blocking on main-window-active then
         // killed every hover after the first unbound preview.
         QWidget *aw = QApplication::activeWindow();
         if (aw && aw != window() && aw != m_preview &&
-            !qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT")) return;
+            !qEnvironmentVariableIsSet("PHOTON_HOVER_SHOT")) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] activeWindow=%s mine=%s\n",
+                        aw->metaObject()->className(),
+                        window()->metaObject()->className());
+            return;
+        }
         QPoint cp = QCursor::pos();
-        if (!QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) return;
-        if (m_filterBar && m_filterBar->geometry().contains(mapFromGlobal(cp))) return;
+        if (!QRect(mapToGlobal(QPoint(0,0)), size()).contains(cp)) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] cursor %d,%d outside %d,%d %dx%d\n",
+                        cp.x(), cp.y(), mapToGlobal(QPoint(0,0)).x(),
+                        mapToGlobal(QPoint(0,0)).y(), width(), height());
+            return;
+        }
+        if (m_filterBar && m_filterBar->geometry().contains(mapFromGlobal(cp))) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] filterBar %d,%d %dx%d vis=%d\n",
+                        m_filterBar->x(), m_filterBar->y(),
+                        m_filterBar->width(), m_filterBar->height(),
+                        int(m_filterBar->isVisible()));
+            return;
+        }
         if (previewOwner() && previewOwner() != this) previewOwner()->closePreviewNow();
         previewOwner() = this;
-        if (m_hover < 0 || m_hover >= m_entries.size()) return;
+        if (m_hover < 0 || m_hover >= m_entries.size()) {
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[showHover] hover=%d entries=%d\n",
+                        m_hover, int(m_entries.size()));
+            return;
+        }
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
         m_preview->attachTo(window());
@@ -8354,7 +8542,7 @@ protected:
             // Inner file's info, not the folder entry's.
             m_preview->setClipEmb({});
             m_preview->setFaceEmbs({});
-            if (!m_preview->isVisible() || m_folderPreviewDir != e.path) {
+            if (!m_preview->isActive() || m_folderPreviewDir != e.path) {
                 saveFolderIdx();
                 m_folderPreviewDir = e.path;
                 m_folderFiles.clear(); m_folderThumbs.clear();
@@ -8421,15 +8609,15 @@ protected:
         if (i == m_hover) {
             // Scroll under a stationary cursor: preview may belong
             // to the other pane (crossing fix only covered mouseMove).
-            if (m_preview->isVisible() && previewOwner() &&
+            if (m_preview->isActive() && previewOwner() &&
                 previewOwner() != this) {
                 if (i >= 0) showHover(); else closeAnyPreview();
-            } else if (!m_preview->isVisible() && i >= 0 &&
+            } else if (!m_preview->isActive() && i >= 0 &&
                        !m_hoverTimer.isActive())
                 m_hoverTimer.start();
             return;
         }
-        bool wasPreviewing = m_preview->isVisible();
+        bool wasPreviewing = m_preview->isActive();
         m_hover = i;
         if (m_relatedHeld) computeRelated();
         update();
@@ -8538,15 +8726,15 @@ protected:
         // closeOwnPreview() no-opped (not owner) and the visible
         // preview then blocked showHover/timer: no preview on this
         // side until the other pane happened to close it.
-        bool foreignPreview = m_preview->isVisible() &&
+        bool foreignPreview = m_preview->isActive() &&
                               previewOwner() && previewOwner() != this;
         // Follow keyed on the hovered cell, not preview path: a
         // folder preview shows an inner file, so entry path !=
         // preview path and folders never followed the cursor.
-        if (m_preview->isVisible() && !foreignPreview && i >= 0 &&
+        if (m_preview->isActive() && !foreignPreview && i >= 0 &&
             i == m_hover && previewOwner() == this)
             m_preview->followCursor(QCursor::pos()); // follow mouse
-        else if (!m_preview->isVisible() && i >= 0 && i == m_hover &&
+        else if (!m_preview->isActive() && i >= 0 && i == m_hover &&
                  !m_hoverTimer.isActive())
             m_hoverTimer.start(); // preview was closed under us (guard/
                                   // bounds toggle): re-show same cell
@@ -8559,12 +8747,12 @@ protected:
             if (m_relatedHeld) computeRelated();
             update();
             m_hoverTimer.stop();
-            bool wasPreviewing = m_preview->isVisible();
+            bool wasPreviewing = m_preview->isActive();
             if (wasPreviewing && !foreignPreview) {
                 bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
                 if (!sameItem) closeOwnPreview();
             }
-            if (i >= 0 && (foreignPreview || !m_preview->isVisible())) {
+            if (i >= 0 && (foreignPreview || !m_preview->isActive())) {
                 // Sweeping across items/panes while previewing swaps
                 // instantly; first hover still needs the dwell.
                 if (wasPreviewing) showHover();
@@ -8594,7 +8782,7 @@ protected:
             m_dragScroll.stop();
             m_dragging = false;
             anyDragging() = false;
-            m_dropTarget = -1;
+            m_dropTarget = -1; m_dragOver = false;
             update();
         }
     }
@@ -8656,7 +8844,7 @@ protected:
         // Alt+wheel acts on preview (scrub/page/text); plain wheel
         // always scrolls grid, even over a video preview.
         if ((ev->modifiers() & Qt::AltModifier) &&
-            m_preview->isVisible()) {
+            m_preview->isActive()) {
             int dy = wheelScrubDelta(ev);
             m_preview->altWheel(dy,
                                 ev->modifiers() & Qt::ShiftModifier);
@@ -8774,7 +8962,7 @@ private:
     void keyPressEvent(QKeyEvent *ev) override {
         if ((ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) &&
             !(ev->modifiers() & Qt::AltModifier) &&
-            !m_preview->isVisible()) {
+            !m_preview->isActive()) {
             m_hoverTimer.stop();
             closeOwnPreview();
         }
@@ -8791,12 +8979,12 @@ private:
             update();
             requestVisibleThumbs();
         };
-        if (!m_preview->isVisible() &&
+        if (!m_preview->isActive() &&
             (ev->key() == Qt::Key_Right || ev->key() == Qt::Key_Left ||
              ev->key() == Qt::Key_Up || ev->key() == Qt::Key_Down) &&
             previewKey(ev->key()))
             return;
-        if (m_preview->isVisible()) {
+        if (m_preview->isActive()) {
             if (ev->key() == Qt::Key_Escape) { closeOwnPreview(); return; }
             // Space always focuses (video controls live there), even mid-preview
             if (ev->key() == Qt::Key_M && m_preview->isVideo()) {
@@ -8830,7 +9018,7 @@ private:
         case Qt::Key_Space: {
             // Folder-inner preview: focus the inner file being previewed,
             // not the folder entry (which has no image to show).
-            if (previewOwner() == this && m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
+            if (previewOwner() == this && m_preview->isActive() && !m_folderPreviewDir.isEmpty() &&
                 !m_folderFiles.isEmpty()) {
                 int fi2 = (m_folderIdx % m_folderFiles.size() +
                            m_folderFiles.size()) % m_folderFiles.size();
@@ -9098,8 +9286,9 @@ private:
             showHover();
         });
         m_menuOpen = true;
-        closePreviewNow();
+        m_preview->setMenuDim(true); // preview stays, translucent
         menu.exec(globalPos);
+        m_preview->setMenuDim(false);
         m_menuOpen = false;
     }
     void renameSelected() {
@@ -9521,6 +9710,7 @@ private:
     }
     void dragEnterEvent(QDragEnterEvent *ev) override {
         if (ev->mimeData()->hasUrls()) {
+            m_dragOver = true; update();
             m_dragScroll.start(16);
             ev->setDropAction(ev->modifiers() & Qt::ControlModifier
                                   ? Qt::CopyAction : Qt::MoveAction);
@@ -9529,6 +9719,7 @@ private:
     }
     void dragMoveEvent(QDragMoveEvent *ev) override {
         if (!ev->mimeData()->hasUrls()) return;
+        if (!m_dragOver) { m_dragOver = true; update(); }
         ev->setDropAction(ev->modifiers() & Qt::ControlModifier
                               ? Qt::CopyAction : Qt::MoveAction);
         ev->accept();
@@ -9536,7 +9727,9 @@ private:
         int target = (i >= 0 && m_entries[i].isDir) ? i : -1;
         if (target != m_dropTarget) { m_dropTarget = target; update(); }
     }
-    void dragLeaveEvent(QDragLeaveEvent *) override { m_dragScroll.stop(); m_dropTarget = -1; update(); }
+    void dragLeaveEvent(QDragLeaveEvent *) override {
+        m_dragScroll.stop(); m_dropTarget = -1; m_dragOver = false; update();
+    }
     // Drop on Trash = trash it (moveToTrash writes .trashinfo);
     // pastePaths refuses Trash dests, which made this a silent no-op.
     QStringList m_lastTrashed;
@@ -9561,8 +9754,20 @@ private:
         emit status(skipped ? QString("Trashed %1, skipped %2 — Ctrl+Z undoes").arg(done).arg(skipped)
                             : QString("Trashed %1 — Ctrl+Z undoes").arg(done));
     }
+    // Shared by pane drop and drop-onto-tab: move (Ctrl copies)
+    // into dest; Trash dest trashes properly with .trashinfo.
+    void dropPathsTo(const QStringList &paths, bool copy,
+                     const QString &dest) {
+        if (paths.isEmpty() || dest.isEmpty()) return;
+        if (isInTrash(dest)) { trashPaths(paths); return; }
+        invalidateListingCache(dest);
+        for (const QString &p : paths)
+            invalidateListingCache(QFileInfo(p).absolutePath());
+        pastePaths(paths, !copy, dest);
+    }
     void dropEvent(QDropEvent *ev) override {
         m_dragScroll.stop();
+        m_dragOver = false;
         QStringList paths;
         for (const QUrl &u : ev->mimeData()->urls()) if (u.isLocalFile()) paths << u.toLocalFile();
         bool copy = ev->modifiers() & Qt::ControlModifier;
@@ -9571,17 +9776,8 @@ private:
         if (i >= 0 && m_entries[i].isDir && !paths.contains(m_entries[i].path))
             dest = m_entries[i].path;
         m_dropTarget = -1;
-        if (!paths.isEmpty() && isInTrash(dest)) {
-            trashPaths(paths);
-            ev->setDropAction(Qt::MoveAction);
-            ev->accept();
-            return;
-        }
-        if (!paths.isEmpty()) {
-            invalidateListingCache(dest);
-            for (const QString &p : paths) invalidateListingCache(QFileInfo(p).absolutePath());
-            pastePaths(paths, !copy, dest);
-        }
+        update();
+        dropPathsTo(paths, copy, dest);
         ev->setDropAction(copy ? Qt::CopyAction : Qt::MoveAction);
         ev->accept();
     }
@@ -9601,21 +9797,42 @@ private:
 public:
     // Decode + descriptor + ONNX setup off the UI thread; only the
     // finished reference lands back for applyFilters().
-    void setSimilarityImage(const QImage &img, const QString &path) {
+    quint64 m_simGen = 0;
+    void setSimilarityImage(const QImage &imgIn, const QString &path) {
         ensureEmbedWarmup();
         emit status("Preparing similarity reference…");
-        m_queryPool.start([this, img, path] {
+        const quint64 gen = ++m_simGen;
+        m_queryPool.start([this, imgIn, path, gen] {
+            // Region can be 1600px; models take 224/256 and the
+            // descriptor 32 -- full-size convert+scale in every
+            // preprocess was pure wait.
+            QImage img = imgIn;
+            if (qMax(img.width(), img.height()) > 512)
+                img = img.scaled(512, 512, Qt::KeepAspectRatio,
+                                 Qt::SmoothTransformation);
             SimDesc desc = simDescriptor(img, colorHistogram(img));
-            QVector<float> dino = Embed::image(img, Embed::Model::Dino);
+            // CLIP first, filter lands; Dino (ViT-B, the slow one)
+            // refines after. Sequential Dino+CLIP before any
+            // result was the select-drag -> filter lag, worst when
+            // models had unloaded and reload from HDD.
             QVector<float> clip = Embed::image(img, Embed::Model::Clip);
-            QMetaObject::invokeMethod(this, [this, path, img, desc, dino, clip] {
+            QMetaObject::invokeMethod(this,
+                [this, path, img, desc, clip, gen] {
+                if (gen != m_simGen) return;
                 m_simRefPath = path;
                 m_simDesc = desc;
-                m_simDino = dino;
+                m_simDino.clear();
                 m_simClip = clip;
-                m_simActive = true; if (m_simClearBtn) m_simClearBtn->show();
+                m_simActive = true;
                 emit similarityChanged(path, QPixmap::fromImage(img));
                 applyFilters();
+            }, Qt::QueuedConnection);
+            QVector<float> dino = Embed::image(img, Embed::Model::Dino);
+            if (dino.isEmpty()) return;
+            QMetaObject::invokeMethod(this, [this, dino, gen] {
+                if (gen != m_simGen || !m_simActive) return;
+                m_simDino = dino;
+                applyFilters(); // refined ranking
             }, Qt::QueuedConnection);
         });
     }
@@ -9640,6 +9857,7 @@ public:
         });
     }
     void setSimilarityRef(const QString &path) {
+        ++m_simGen; // supersede any in-flight region search
         ensureEmbedWarmup();
         emit status("Preparing similarity reference…");
         m_queryPool.start([this, path] {
@@ -9659,15 +9877,15 @@ public:
                 m_simDesc = desc;
                 m_simDino = dino;
                 m_simClip = clip;
-                m_simActive = true; if (m_simClearBtn) m_simClearBtn->show();
+                m_simActive = true;
                 emit similarityChanged(path, QPixmap::fromImage(img));
                 applyFilters();
             }, Qt::QueuedConnection);
         });
     }
     void clearSimilarity() {
+        ++m_simGen;
         m_simActive = false; m_simRefPath.clear();
-        if (m_simClearBtn) m_simClearBtn->hide();
         emit similarityChanged(QString(), QPixmap());
         applyFilters();
     }
@@ -10097,7 +10315,7 @@ public:
     }
     static QString trashOrig(const QString &p) { return trashOriginalPath(p); }
     void focusHovered() {
-        if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
+        if (m_preview->isActive() && !m_folderPreviewDir.isEmpty() &&
             !m_folderFiles.isEmpty()) {
             int fi2 = (m_folderIdx % m_folderFiles.size() +
                        m_folderFiles.size()) % m_folderFiles.size();
@@ -10120,7 +10338,7 @@ public:
     bool previewKey(int key) {
         bool arrow = key == Qt::Key_Right || key == Qt::Key_Left ||
                      key == Qt::Key_Up || key == Qt::Key_Down;
-        if (!m_preview->isVisible()) {
+        if (!m_preview->isActive()) {
             // Arrow during hover dwell/decode on a folder: show
             // now and apply the step, never drop the key.
             if (!arrow || m_hover < 0 || m_hover >= m_entries.size() ||
@@ -10128,7 +10346,7 @@ public:
                 return false;
             m_hoverTimer.stop();
             showHover();
-            if (!m_preview->isVisible()) return false;
+            if (!m_preview->isActive()) return false;
         }
         if (previewOwner() != this) return false;
         if (key == Qt::Key_Space) { focusHovered(); return true; }
@@ -10169,6 +10387,7 @@ private:
     int m_embDone = 0, m_embTotal = 0;
     bool m_embIndexing = false;
     bool m_menuOpen = false;
+    bool m_forceHover = false;
     QVector<float> m_personEmb;
     bool m_embScanComplete = false; // cache scan finished (total may be 0)
     std::atomic<quint64> m_embGen{0}; // separate from thumb generation: scrolling must not kill indexing
@@ -10181,7 +10400,6 @@ private:
     QScrollBar *m_scroll;
     QLineEdit *m_paneFilter = nullptr;
     QWidget *m_filterBar = nullptr;
-    QPushButton *m_simClearBtn = nullptr;
     QLabel *m_brainLabel = nullptr;
     QPushButton *m_paneColorBtn = nullptr;
     int m_lastDeselected = -1;
@@ -10190,6 +10408,7 @@ private:
     bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
+    bool m_dragOver = false; // yellow pane glow while dragging over
     static bool &anyDragging() { static bool d = false; return d; }
     QStringList selectedPaths() const {
         QStringList out;
@@ -10741,12 +10960,14 @@ public:
                                       Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         }
         m_path = e.path;
+        m_hasSel = false; m_selRegion = QImage(); m_selSrcImg = QImage();
+        if (m_selBox) m_selBox->hide();
         m_title->setText(e.name);
         m_zoom = 1.0;
         m_pan = QPoint();
         m_img = QImage();
         m_renderImgKey = -1;
-        m_renderPixmap = QPixmap();
+        m_xformImg = QImage(); m_renderImgKey = -1;
         auto startImageLoad = [this, gen](const QString &path, bool archiveFallback) {
             auto *watcher = new QFutureWatcher<QImage>(this);
             connect(watcher, &QFutureWatcher<QImage>::finished, this,
@@ -10766,7 +10987,7 @@ public:
                         renderImage();
                         m_hint->setText(archiveFallback
                             ? "Space/Esc close"
-                            : "Wheel zoom · drag pan · Shift+drag region = search similar · Space/Esc close");
+                            : "Wheel zoom · drag pan · Shift+drag box, right-click it · Space/Esc close");
                     });
             watcher->setFuture(QtConcurrent::run([path, archiveFallback] {
                 QImage img = decodeImage(path, 1600);
@@ -10776,6 +10997,7 @@ public:
             }));
         };
         if (e.kind == Kind::Image) {
+            ensureEmbedWarmup(); // load while user drags the box
             m_stack->setCurrentIndex(0);
             m_imageLabel->setPixmap(QPixmap());
             m_hint->setText("Loading image…");
@@ -10825,7 +11047,8 @@ public:
             cw->setFuture(QtConcurrent::run([path] { return pdfPageCount(path); }));
         } else if (e.kind == Kind::Video || e.kind == Kind::Audio) {
             m_stack->setCurrentIndex(3);
-            m_hint->setText("Space/Esc close");
+            ensureEmbedWarmup();
+            m_hint->setText("Shift+drag box, right-click it · Space/Esc close");
             m_mpv->setMuted(!g_soundEnabled);
             m_mpv->playFile(e.path);
         } else {
@@ -10835,6 +11058,7 @@ public:
             startImageLoad(e.path, true);
         }
         if (parentWidget()) setGeometry(parentWidget()->rect());
+        g_focusOpen = true;
         QTimer::singleShot(0, this, [this] { renderImage(); }); // layout settled
         // (parent is the main window: full coverage incl. toolbar)
         show();
@@ -10873,9 +11097,47 @@ public:
             }
             if (e->type() == QEvent::MouseButtonRelease) { m_pdfDragging = false; return true; }
         }
+        if (o == m_mpv && e->type() == QEvent::ContextMenu) {
+            auto *ce = static_cast<QContextMenuEvent *>(e);
+            QPoint at = m_mpv->mapTo(this, ce->pos());
+            if (m_hasSel && m_selRect.contains(at))
+                showSelMenu(ce->globalPos());
+            return true;
+        }
         if (o == m_mpv && e->type() == QEvent::MouseButtonPress) {
-            m_lastDrag = static_cast<QMouseEvent *>(e)->pos();
+            auto *me = static_cast<QMouseEvent *>(e);
+            QPoint at = m_mpv->mapTo(this, me->pos());
+            if (me->button() == Qt::RightButton) {
+                if (m_hasSel && m_selRect.contains(at))
+                    showSelMenu(me->globalPosition().toPoint());
+                return true;
+            }
+            if ((me->modifiers() & Qt::ShiftModifier) &&
+                m_stack->currentIndex() == 3) {
+                // Pause on the frame being boxed; snapshot it so
+                // Search/Copy use exactly what was selected.
+                m_mpv->setPaused(true);
+                ensureEmbedWarmup();
+                m_selecting = true;
+                m_hasSel = false; m_selRegion = QImage();
+                m_selStart = m_selCur = at;
+                QImage frame; QRect dest;
+                if (videoSelGeometry(frame, dest)) {
+                    m_selSrcImg = frame;
+                    m_shownSize = dest.size();
+                    m_shownOrigin = dest.topLeft();
+                }
+                return true;
+            }
+            m_lastDrag = me->pos();
             m_dragging = true;
+            return true;
+        }
+        if (o == m_mpv && e->type() == QEvent::MouseMove && m_selecting) {
+            m_selCur = m_mpv->mapTo(
+                this, static_cast<QMouseEvent *>(e)->pos());
+            m_selBox->setGeometry(QRect(m_selStart, m_selCur).normalized());
+            m_selBox->show(); m_selBox->raise();
             return true;
         }
         if (o == m_mpv && e->type() == QEvent::MouseMove && m_dragging) {
@@ -10883,9 +11145,18 @@ public:
             m_pan += pos - m_lastDrag;
             m_lastDrag = pos;
             m_mpv->setZoomPan(m_zoom, m_pan);
+            updateSelBox();
             return true;
         }
         if (o == m_mpv && e->type() == QEvent::MouseButtonRelease) {
+            auto *me = static_cast<QMouseEvent *>(e);
+            if (m_selecting) {
+                m_selecting = false;
+                finishSel(QRect(m_selStart,
+                                m_mpv->mapTo(this, me->pos())).normalized(),
+                          m_selSrcImg, m_shownSize, m_shownOrigin);
+                return true;
+            }
             m_dragging = false;
             return true;
         }
@@ -10897,6 +11168,14 @@ public:
             QPointF cur = we->position();
             m_pan = (cur - c - (cur - c - QPointF(m_pan)) * (m_zoom / old)).toPoint();
             m_mpv->setZoomPan(m_zoom, m_pan);
+            if (m_hasSel) {
+                QImage frame; QRect dest;
+                if (videoSelGeometry(frame, dest)) {
+                    m_shownSize = dest.size();
+                    m_shownOrigin = dest.topLeft();
+                    updateSelBox();
+                }
+            }
             m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
             m_zoomLabel->adjustSize();
             m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
@@ -10910,6 +11189,7 @@ public:
         return QWidget::eventFilter(o, e);
     }
     void closeFocus() {
+        g_focusOpen = false;
         ++m_loadGen;
         m_mpv->stop();
         hide();
@@ -10943,10 +11223,54 @@ protected:
         renderImage();
     }
     void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::RightButton) {
+            if (m_hasSel && m_selRect.contains(e->pos()))
+                showSelMenu(e->globalPosition().toPoint());
+            return;
+        }
         m_dragStart = e->pos();
         m_panStart = m_pan;
-        m_selecting = e->modifiers() & Qt::ShiftModifier;
+        m_selecting = (e->modifiers() & Qt::ShiftModifier) &&
+                      m_stack->currentIndex() == 0;
         m_selStart = e->pos();
+        m_selCur = e->pos();
+        if (m_selecting) { // models load while the box is drawn
+            ensureEmbedWarmup();
+            m_hasSel = false; m_selRegion = QImage();
+        }
+    }
+    void contextMenuEvent(QContextMenuEvent *e) override {
+        if (m_hasSel && m_selRect.contains(e->pos()))
+            showSelMenu(e->globalPos());
+    }
+    void showSelMenu(const QPoint &globalPos) {
+        QMenu menu(this);
+        menu.addAction("Search similar", this, [this] {
+            if (m_selRegion.isNull()) return;
+            emit regionSearch(m_selRegion, m_path);
+            closeFocus();
+        });
+        menu.addAction("Copy section", this, [this] {
+            if (m_selRegion.isNull()) return;
+            QGuiApplication::clipboard()->setImage(m_selRegion);
+            m_hint->setText("Copied");
+        });
+        menu.exec(globalPos);
+    }
+    // Box tracks the image through zoom/pan.
+    void updateSelBox() {
+        if (!m_hasSel || m_shownSize.isEmpty()) return;
+        const QImage &src = !m_selSrcImg.isNull() ? m_selSrcImg
+                            : m_xformImg.isNull() ? m_img : m_xformImg;
+        if (src.isNull()) return;
+        double sx = double(m_shownSize.width()) / src.width();
+        double sy = double(m_shownSize.height()) / src.height();
+        m_selRect = QRect(m_shownOrigin.x() + int(m_selSrcRect.x() * sx),
+                          m_shownOrigin.y() + int(m_selSrcRect.y() * sy),
+                          qMax(1, int(m_selSrcRect.width() * sx)),
+                          qMax(1, int(m_selSrcRect.height() * sy)));
+        m_selBox->setGeometry(m_selRect);
+        m_selBox->show(); m_selBox->raise();
     }
     void mouseMoveEvent(QMouseEvent *e) override {
         if (!(e->buttons() & Qt::LeftButton)) return;
@@ -10960,25 +11284,59 @@ protected:
         m_pan = m_panStart + (e->pos() - m_dragStart);
         renderImage();
     }
+    // Paused-frame geometry as displayed (zoom/pan/rot included),
+    // in overlay coords; snapshot transformed to match.
+    bool videoSelGeometry(QImage &frame, QRect &dest) {
+        frame = m_mpv->currentFrame();
+        QSize vs = m_mpv->videoSize();
+        if (frame.isNull() || vs.isEmpty()) return false;
+        if (m_flipH || m_flipV) frame = frame.mirrored(m_flipH, m_flipV);
+        if (m_rot) frame = frame.transformed(QTransform().rotate(m_rot));
+        if (m_invert) frame.invertPixels();
+        QSize ds = (m_rot % 180) ? QSize(m_mpv->height(), m_mpv->width())
+                                 : m_mpv->size();
+        double va = double(vs.width()) / vs.height();
+        QSizeF fit = double(ds.width()) / ds.height() > va
+            ? QSizeF(ds.height() * va, ds.height())
+            : QSizeF(ds.width(), ds.width() / va);
+        QSizeF shown = (m_rot % 180)
+            ? QSizeF(fit.height(), fit.width()) : fit;
+        shown *= m_zoom;
+        QPoint center = m_mpv->mapTo(this, QPoint(m_mpv->width() / 2,
+                                                  m_mpv->height() / 2)) +
+                        m_pan;
+        dest = QRect(int(center.x() - shown.width() / 2),
+                     int(center.y() - shown.height() / 2),
+                     qMax(1, int(shown.width())),
+                     qMax(1, int(shown.height())));
+        return true;
+    }
+    void finishSel(const QRect &r, const QImage &srcImg,
+                   QSize shown, QPoint origin) {
+        if (r.width() < 10 || r.height() < 10 || srcImg.isNull() ||
+            shown.isEmpty()) {
+            m_selBox->hide(); update(); return;
+        }
+        double sx = double(srcImg.width()) / shown.width();
+        double sy = double(srcImg.height()) / shown.height();
+        QRect src(int((r.x() - origin.x()) * sx),
+                  int((r.y() - origin.y()) * sy),
+                  int(r.width() * sx), int(r.height() * sy));
+        m_selSrcRect = src.intersected(srcImg.rect());
+        m_selSrcImg = srcImg;
+        m_selRegion = srcImg.copy(m_selSrcRect);
+        m_hasSel = !m_selRegion.isNull();
+        m_shownSize = shown; m_shownOrigin = origin;
+        if (m_hasSel) updateSelBox(); else m_selBox->hide();
+        update();
+    }
     void mouseReleaseEvent(QMouseEvent *e) override {
         if (!m_selecting) return;
         m_selecting = false;
-        m_selBox->hide();
-        QRect r = QRect(m_selStart, e->pos()).normalized();
-        if (r.width() < 10 || r.height() < 10 || m_img.isNull()) { update(); return; }
-        // map widget rect -> image coords
-        QSize shown = m_shownSize;
-        QPoint origin = m_shownOrigin;
-        double sx = double(m_img.width()) / shown.width();
-        double sy = double(m_img.height()) / shown.height();
-        QRect src(int((r.x() - origin.x()) * sx), int((r.y() - origin.y()) * sy),
-                  int(r.width() * sx), int(r.height() * sy));
-        QImage region = m_img.copy(src.intersected(m_img.rect()));
-        if (!region.isNull()) {
-            emit regionSearch(region, m_path);
-            closeFocus();
-        }
-        update();
+        // Just show the box; right-click it for Search/Copy.
+        finishSel(QRect(m_selStart, e->pos()).normalized(),
+                  m_xformImg.isNull() ? m_img : m_xformImg,
+                  m_shownSize, m_shownOrigin);
     }
     void paintEvent(QPaintEvent *e) override {
         QPainter bg(this);
@@ -11082,6 +11440,25 @@ private:
             return makePdfThumb(path, width, page);
         }));
     }
+    // Zoom paint: draw ONLY the visible crop, sampled straight
+    // from the source image. The old path smooth-scaled the full
+    // image to the full shown size every step -- at zoom 20 that
+    // is a ~32000px-wide pixmap, so each notch got laggier (and
+    // hungrier) than the last. Crop cost is bounded by the window
+    // and shrinks as zoom rises.
+    static void drawVisibleCrop(QPainter &p, const QImage &src,
+                                QSize shown, QPoint origin, QSize avail) {
+        QRect visible = QRect(QPoint(0, 0), avail)
+                            .intersected(QRect(origin, shown));
+        if (visible.isEmpty() || shown.isEmpty()) return;
+        double sx = double(src.width()) / shown.width();
+        double sy = double(src.height()) / shown.height();
+        QRectF srcRect((visible.x() - origin.x()) * sx,
+                       (visible.y() - origin.y()) * sy,
+                       visible.width() * sx, visible.height() * sy);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawImage(QRectF(visible), src, srcRect);
+    }
     void pdfRender() {
         if (m_stack->currentIndex() != 2 || m_pdfImg.isNull()) return;
         QSize avail = m_pdfLabel->size();
@@ -11089,20 +11466,17 @@ private:
         QSize fit = m_pdfImg.size().scaled(avail, Qt::KeepAspectRatio);
         QSize shown(qMax(1, int(fit.width() * m_pdfZoom)),
                     qMax(1, int(fit.height() * m_pdfZoom)));
-        const qint64 key = m_pdfImg.cacheKey();
-        if (m_pdfRenderKey != key || m_pdfRenderShown != shown) {
-            m_pdfPixmap = QPixmap::fromImage(m_pdfImg.scaled(
-                shown, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
-            m_pdfRenderKey = key; m_pdfRenderShown = shown;
-        }
         QPixmap canvas(avail);
         canvas.fill(Qt::transparent);
         QPainter p(&canvas);
         const bool stale = m_pdfImgPage != m_pdfPage;
         if (stale) p.setOpacity(0.35);
-        p.drawPixmap(QPoint((avail.width() - shown.width()) / 2 + m_pdfPan.x(),
-                            (avail.height() - shown.height()) / 2 + m_pdfPan.y()),
-                     m_pdfPixmap);
+        drawVisibleCrop(p, m_pdfImg, shown,
+                        QPoint((avail.width() - shown.width()) / 2 +
+                                   m_pdfPan.x(),
+                               (avail.height() - shown.height()) / 2 +
+                                   m_pdfPan.y()),
+                        avail);
         if (stale) { // instant feedback: page change registered
             p.setOpacity(1.0);
             p.setPen(Qt::white);
@@ -11120,18 +11494,18 @@ private:
         QSize fit = srcSize.scaled(avail, Qt::KeepAspectRatio);
         QSize shown(int(fit.width() * m_zoom), int(fit.height() * m_zoom));
         m_shownSize = shown;
+        // Transformed source cached across zoom/pan steps (was
+        // re-mirrored/rotated/inverted full-size every notch).
         const qint64 key = m_img.cacheKey();
-        if (m_renderImgKey != key || m_renderShown != shown ||
-            m_renderRot != m_rot || m_renderFlipH != m_flipH ||
-            m_renderFlipV != m_flipV || m_renderInvert != m_invert) {
+        if (m_renderImgKey != key || m_renderRot != m_rot ||
+            m_renderFlipH != m_flipH || m_renderFlipV != m_flipV ||
+            m_renderInvert != m_invert) {
             QImage img = m_img;
             if (m_flipH || m_flipV) img = img.mirrored(m_flipH, m_flipV);
             if (m_rot) img = img.transformed(QTransform().rotate(m_rot));
             if (m_invert) img.invertPixels();
-            m_renderPixmap = QPixmap::fromImage(
-                img.scaled(shown, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+            m_xformImg = img;
             m_renderImgKey = key;
-            m_renderShown = shown;
             m_renderRot = m_rot;
             m_renderFlipH = m_flipH;
             m_renderFlipV = m_flipV;
@@ -11148,8 +11522,9 @@ private:
         QPoint origin((avail.width() - shown.width()) / 2 + m_pan.x(),
                       (avail.height() - shown.height()) / 2 + m_pan.y());
         m_shownOrigin = m_imageLabel->mapTo(this, origin);
-        p.drawPixmap(origin, m_renderPixmap);
+        drawVisibleCrop(p, m_xformImg, shown, origin, avail);
         m_imageLabel->setPixmap(canvas);
+        updateSelBox();
     }
     QLabel *m_title, *m_hint, *m_imageLabel;
     QWidget *m_selBox = nullptr;
@@ -11172,9 +11547,6 @@ private:
     QMap<int, QImage> m_pdfCache;    // hi-res
     QMap<int, QImage> m_pdfCacheLo;  // fast first pass
     QSet<int> m_pdfInFlight;         // page*2 + (hi?1:0)
-    qint64 m_pdfRenderKey = -1;
-    QSize m_pdfRenderShown;
-    QPixmap m_pdfPixmap;
     MpvWidget *m_mpv;
     QSlider *m_seek;
     double m_dur = 0, m_zoom = 1.0;
@@ -11183,12 +11555,15 @@ private:
     QPoint m_pan, m_panStart, m_dragStart, m_selStart, m_selCur, m_shownOrigin;
     QSize m_shownSize;
     bool m_selecting = false;
+    bool m_hasSel = false;
+    QRect m_selRect, m_selSrcRect;
+    QImage m_selRegion;
+    QImage m_selSrcImg; // image or paused video frame, as shown
     quint64 m_loadGen = 0;
     qint64 m_renderImgKey = -1;
-    QSize m_renderShown;
     int m_renderRot = 0;
     bool m_renderFlipH = false, m_renderFlipV = false, m_renderInvert = false;
-    QPixmap m_renderPixmap;
+    QImage m_xformImg; // flip/rot/invert applied once, cropped per paint
 };
 
 // ---------------------------------------------------------------- main window
@@ -11404,6 +11779,7 @@ public:
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
         g_fillWidth = settings.value("fillWidth", true).toBool();
+        g_previewDim = settings.value("previewDim", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
         g_scrollBars = settings.value("scrollBars", false).toBool();
@@ -11666,9 +12042,34 @@ public:
         Embed::unloadSessions();
         g_embedWarmStarted = false; // warmup reloads on demand
     }
+    static QColor tabColorFor(const QString &path) {
+        if (path.startsWith("📌")) return QColor(255, 80, 180);
+        if (FileView::isInTrash(path)) return QColor(230, 40, 40);
+        return QColor();
+    }
+    // Drag-over tab glow: name yellow while hovered, restored after.
+    QTabWidget *m_dragGlowTabs = nullptr;
+    int m_dragGlowIndex = -1;
+    QColor m_dragGlowSaved;
+    void setDragTabGlow(QTabWidget *tw, int idx) {
+        if (m_dragGlowTabs == tw && m_dragGlowIndex == idx) return;
+        clearDragTabGlow();
+        if (!tw || idx < 0) return;
+        m_dragGlowTabs = tw; m_dragGlowIndex = idx;
+        m_dragGlowSaved = tw->tabBar()->tabTextColor(idx);
+        tw->tabBar()->setTabTextColor(idx, QColor(255, 215, 0));
+    }
+    void clearDragTabGlow() {
+        if (m_dragGlowTabs && m_dragGlowIndex >= 0 &&
+            m_dragGlowIndex < m_dragGlowTabs->count())
+            m_dragGlowTabs->tabBar()->setTabTextColor(m_dragGlowIndex,
+                                                      m_dragGlowSaved);
+        m_dragGlowTabs = nullptr; m_dragGlowIndex = -1;
+    }
     void setupTabWidget(QTabWidget *tw) {
         tw->setTabsClosable(true);
         tw->setMovable(true);
+        tw->tabBar()->setAcceptDrops(true); // drop files onto a tab
         tw->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
         tw->tabBar()->installEventFilter(this);
         connect(tw->tabBar(), &QTabBar::tabBarClicked, this, [this, tw](int idx) {
@@ -11748,6 +12149,12 @@ public:
                 appSettings().setValue("fillWidth", on);
                 forEachView([](FileView *fv) { fv->updateScroll(); fv->update(); });
             });
+            QAction *dim = showMenu->addAction("Fade preview scrolling");
+            dim->setCheckable(true); dim->setChecked(g_previewDim);
+            connect(dim, &QAction::toggled, this, [](bool on) {
+                g_previewDim = on;
+                appSettings().setValue("previewDim", on);
+            });
             const char *catNames[5] = {"Folders", "Images", "Videos", "Audio", "Files"};
             for (int c = 0; c < 5; ++c) {
                 QAction *a = showMenu->addAction(catNames[c]);
@@ -11814,8 +12221,10 @@ public:
             // Only tab anywhere: duplicate it into the other pane instead.
             addTab(static_cast<FileView *>(w)->dir(), to);
         } else {
+            QColor tc = from->tabBar()->tabTextColor(idx);
             from->removeTab(idx);
             int i = to->addTab(w, label);
+            to->tabBar()->setTabTextColor(i, tc);
             to->setCurrentIndex(i);
         }
         to->show();
@@ -11872,6 +12281,40 @@ public:
         // Dragging a tab down into the viewer splits: tab moves to other pane.
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (tw && obj == tw->tabBar()) {
+                if (ev->type() == QEvent::DragEnter ||
+                    ev->type() == QEvent::DragMove ||
+                    ev->type() == QEvent::DragLeave ||
+                    ev->type() == QEvent::Drop) {
+                    if (ev->type() == QEvent::DragLeave) {
+                        clearDragTabGlow();
+                        return true;
+                    }
+                    auto *de = static_cast<QDropEvent *>(ev);
+                    if (!de->mimeData()->hasUrls()) return false;
+                    int idx = tw->tabBar()->tabAt(de->position().toPoint());
+                    auto *v = idx >= 0 ? qobject_cast<FileView *>(
+                                             tw->widget(idx)) : nullptr;
+                    bool ok = v && v->dir().startsWith('/') &&
+                              QFileInfo(v->dir()).isDir();
+                    if (!ok) { clearDragTabGlow(); de->ignore(); return true; }
+                    bool copy = de->modifiers() & Qt::ControlModifier;
+                    if (ev->type() == QEvent::Drop) {
+                        clearDragTabGlow();
+                        QStringList paths;
+                        for (const QUrl &u : de->mimeData()->urls())
+                            if (u.isLocalFile()) paths << u.toLocalFile();
+                        v->dropPathsTo(paths, copy, v->dir());
+                        de->setDropAction(copy ? Qt::CopyAction
+                                               : Qt::MoveAction);
+                        de->accept();
+                    } else {
+                        setDragTabGlow(tw, idx);
+                        de->setDropAction(copy ? Qt::CopyAction
+                                               : Qt::MoveAction);
+                        de->accept();
+                    }
+                    return true;
+                }
                 if (ev->type() == QEvent::MouseButtonDblClick) {
                     auto *me = static_cast<QMouseEvent *>(ev);
                     if (me->button() == Qt::LeftButton &&
@@ -11928,6 +12371,7 @@ public:
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
         int i = tw->addTab(v, FileView::dirDisplayName(dir));
+        tw->tabBar()->setTabTextColor(i, tabColorFor(dir));
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
             QTabWidget *owner = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
             int idx = owner->indexOf(v);
@@ -11935,8 +12379,9 @@ public:
             // Full path lives here now (no breadcrumb bar);
             // refreshMemory appends tab-data stats below it.
             owner->tabBar()->setTabToolTip(idx, p);
-            owner->tabBar()->setTabTextColor(idx, p.startsWith("📌")
-                ? QColor(255, 80, 180) : QColor());
+            if (!(m_dragGlowTabs == owner && m_dragGlowIndex == idx))
+                owner->tabBar()->setTabTextColor(idx, tabColorFor(p));
+            else m_dragGlowSaved = tabColorFor(p);
             if (v == view()) {
                 syncChrome();
                 QSignalBlocker block(m_filterEdit);
@@ -12053,9 +12498,8 @@ public:
             if (p.isEmpty()) { m_simChip->hide(); return; }
             m_simChip->setIcon(QIcon(thumb.scaled(24, 18, Qt::KeepAspectRatio,
                                                   Qt::SmoothTransformation)));
-            m_simChip->setText("✕");
-            m_simChip->setToolTip("Similar to " + QFileInfo(p).fileName() +
-                                  " — click to clear");
+            m_simChip->setText(QString());
+            m_simChip->setToolTip(QFileInfo(p).fileName());
             m_simChip->show();
         });
         tw->setCurrentIndex(i);
@@ -12081,6 +12525,9 @@ private:
             p.setColor(QPalette::Text, Qt::black);
             p.setColor(QPalette::Button, QColor(235, 235, 235));
             p.setColor(QPalette::ButtonText, Qt::black);
+            for (auto role : {QPalette::WindowText, QPalette::Text,
+                              QPalette::ButtonText})
+                p.setColor(QPalette::Disabled, role, QColor(0, 0, 0, 90));
             qApp->setPalette(p);
         } else {
             QPalette p;
@@ -12091,12 +12538,28 @@ private:
             p.setColor(QPalette::Button, QColor(45, 45, 50));
             p.setColor(QPalette::ButtonText, QColor(230, 230, 230));
             p.setColor(QPalette::Highlight, QColor(60, 110, 180));
+            for (auto role : {QPalette::WindowText, QPalette::Text,
+                              QPalette::ButtonText})
+                p.setColor(QPalette::Disabled, role,
+                           QColor(230, 230, 230, 90));
             qApp->setPalette(p);
         }
         // App stylesheet repolishes every widget; tooltip style can
         // land after first paint instead of inside the ctor.
         QTimer::singleShot(0, this, [] {
-            qApp->setStyleSheet("QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
+            // Disabled items (Undo with empty stack) drew extra
+            // dark under Breeze/custom palettes: dim translucent
+            // text instead, matching the theme's foreground.
+            bool dark = qApp->palette().color(QPalette::Window)
+                            .lightness() < 128;
+            qApp->setStyleSheet(
+                "QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}"
+                "QMenu::item:disabled{color:" +
+                QString(dark ? "rgba(230,230,230,90)"
+                             : "rgba(0,0,0,90)") +
+                ";}QPushButton:disabled{color:" +
+                QString(dark ? "rgba(230,230,230,90)"
+                             : "rgba(0,0,0,90)") + ";}");
         });
         update();
     }
@@ -12193,7 +12656,7 @@ protected:
         if (ev->type() == QEvent::Wheel) {
             auto *we = static_cast<QWheelEvent *>(ev);
             FileView *owner = FileView::previewOwnerView();
-            bool previewUp = owner && owner->previewPtr()->isVisible();
+            bool previewUp = owner && owner->previewPtr()->isActive();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr,
                     "[wheel] target=%s mods=0x%x angle=(%d,%d) "
@@ -12263,7 +12726,7 @@ protected:
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
             view() && (!editingText ||
                        (FileView::previewOwnerView() &&
-                        FileView::previewOwnerView()->previewPtr()->isVisible()))) {
+                        FileView::previewOwnerView()->previewPtr()->isActive()))) {
             auto *k = static_cast<QKeyEvent *>(ev);
             bool arrowKey = k->key() == Qt::Key_Left ||
                             k->key() == Qt::Key_Right ||
@@ -12991,12 +13454,10 @@ private:
         });
         m_simChip = new QPushButton(this);
         m_simChip->setObjectName("simChip");
-        m_simChip->setToolTip("Similarity filter active — click to clear");
         m_simChip->setFlat(true);
         m_simChip->setFocusPolicy(Qt::NoFocus);
+        m_simChip->setAttribute(Qt::WA_TransparentForMouseEvents); // preview only; filter ✕ clears
         m_simChip->hide();
-        connect(m_simChip, &QPushButton::clicked, this,
-                [this] { view()->clearSimilarity(); });
         m_splitBtn = new QPushButton("🪟", this);
         auto *splitBtn = m_splitBtn;
         splitBtn->setObjectName("splitBtn");
@@ -13042,13 +13503,9 @@ private:
         cornerLay->addWidget(soundBtn);
         menuBar()->setCornerWidget(corner, Qt::TopRightCorner);
         QMenu *help = menuBar()->addMenu("&Help");
-        help->addAction("About Photon", this, [this] {
+        help->addAction("About", this, [this] {
             QMessageBox::about(this, "Photon",
-                "Speed-of-light file browser prototype.\n\n"
-                "Hover an image/video: full preview at cursor, video plays muted, "
-                "wheel scrubs, M unmutes, arrows step files.\n"
-                "Previews are cached in .previews.pack inside each folder — inside a "
-                "gocryptfs vault they stay encrypted and survive mount-point changes.");
+                "Photon\nMade with Muse.");
         });
     }
     QTabWidget *m_tabs;
@@ -14019,8 +14476,15 @@ int main(int argc, char **argv) {
                                                   pv.size()));
             QPixmap poster(320, 180); poster.fill(Qt::green);
             pv.showVideo(tmp.path() + "/nope.mp4", winRect.center(), poster);
-            QCoreApplication::processEvents();
-            bool posterFirst = pv.isVisible() && pv.hasContent();
+            // Dims unknown: hidden until ready/error, never a guessed
+            // aspect frame; error falls back to the poster.
+            bool hiddenAwaiting = !pv.isVisible() && pv.isActive();
+            for (int i = 0; i < 500 && !pv.isVisible(); ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
+            bool posterFirst = hiddenAwaiting && pv.isVisible() &&
+                               pv.hasContent();
             pv.closePreview();
             cleared = cleared && rebound && posterFirst;
             // Alpha follow warp: striped bg, 50% blue image. Move by
@@ -14681,6 +15145,43 @@ int main(int argc, char **argv) {
                    qPrintable(win.windowTitle()), tabH);
             check(titleOk && tabH > 0 && tabH <= 26,
                   "title folders only, short tab bar");
+            // Drop onto a tab moves there; tab name glows yellow
+            // during drag-over and reverts after. Trash tab is red.
+            bool tabDropOk = false, tabGlowOk = false, trashTabOk = false;
+            if (left && !tabs.isEmpty()) {
+                left->navigate(ui + "/left", false);
+                pumpUntil([&] { return left->dir() == ui + "/left"; }, 5000);
+                int li = tabs[0]->indexOf(left);
+                write(ui + "/tabdrop.txt", "x");
+                QMimeData mime;
+                mime.setUrls({QUrl::fromLocalFile(ui + "/tabdrop.txt")});
+                QPoint at = tabs[0]->tabBar()->tabRect(li).center();
+                QDragMoveEvent mv(at, Qt::MoveAction, &mime,
+                                  Qt::LeftButton, Qt::NoModifier);
+                win.handlePaneEvent(tabs[0]->tabBar(), &mv);
+                tabGlowOk = tabs[0]->tabBar()->tabTextColor(li) ==
+                            QColor(255, 215, 0);
+                QDropEvent dr(QPointF(at), Qt::MoveAction, &mime,
+                              Qt::LeftButton, Qt::NoModifier);
+                win.handlePaneEvent(tabs[0]->tabBar(), &dr);
+                tabDropOk = pumpUntil([&] {
+                    return QFile::exists(ui + "/left/tabdrop.txt") &&
+                           !QFile::exists(ui + "/tabdrop.txt");
+                }, 5000);
+                tabGlowOk = tabGlowOk &&
+                    tabs[0]->tabBar()->tabTextColor(li) !=
+                        QColor(255, 215, 0);
+                FileView *tv = win.addTab(FileView::trashFilesDir(),
+                                          tabs[0]);
+                int ti = tabs[0]->indexOf(tv);
+                trashTabOk = ti >= 0 &&
+                    tabs[0]->tabBar()->tabTextColor(ti) ==
+                        QColor(230, 40, 40) &&
+                    tabs[0]->tabText(ti) == "Trash";
+            }
+            check(tabDropOk, "drop onto tab moves file there");
+            check(tabGlowOk, "tab name glows yellow on drag-over, reverts");
+            check(trashTabOk, "trash tab red");
             // No bottom bar: no visible status bar, search is a
             // Ctrl+F popup (type searches, Esc clears+closes),
             // split button lives top-right, RAM in title.
@@ -14914,7 +15415,7 @@ int main(int argc, char **argv) {
                    iconThumb.isNull() ? -1 : qAlpha(iconThumb.pixel(0, 0)));
             check(iconThumb.isNull() || qAlpha(iconThumb.pixel(0, 0)) == 0,
                   "icon thumb transparent backdrop");
-            // Alt+wheel sign: up = back, down = advance.
+            // Alt+wheel sign reversed Dec 29: up = advance, down = back.
             QString vid = QCoreApplication::applicationDirPath() +
                           "/../testdata/films/apple.mp4";
             if (QFile::exists(vid)) {
@@ -14935,10 +15436,10 @@ int main(int argc, char **argv) {
                     [&] { return hp.mpv()->position() > back + 0.5; }, 5000);
                 printf("[alt-wheel] mid=%.2f back=%.2f fwd=%.2f\n",
                        mid, back, hp.mpv()->position());
-                check(wentBack && wentFwd, "alt-wheel up back, down advance");
+                check(wentBack && wentFwd, "altWheel delta sign back/fwd");
                 // Synthetic wheel events (not direct altWheel calls):
-                // Ctrl+wheel must NOT scrub; Alt+wheel down advances,
-                // Alt+wheel up backs.
+                // Ctrl+wheel must NOT scrub; Alt+wheel up advances,
+                // Alt+wheel down backs (reversed Dec 29).
                 double before = hp.mpv()->position();
                 QWheelEvent cw(QPointF(10, 10), QPointF(10, 10),
                                QPoint(0, 0), QPoint(0, -120),
@@ -14948,7 +15449,7 @@ int main(int argc, char **argv) {
                 pumpUntil([] { return false; }, 300); // playback alone ~+0.3
                 bool ctrlIdle = hp.mpv()->position() < before + 0.8;
                 QWheelEvent dw(QPointF(10, 10), QPointF(10, 10),
-                               QPoint(0, 0), QPoint(0, -120),
+                               QPoint(0, 0), QPoint(0, 120), // wheel up
                                Qt::NoButton, Qt::AltModifier,
                                Qt::NoScrollPhase, false);
                 QCoreApplication::sendEvent(&hp, &dw);
@@ -14958,7 +15459,7 @@ int main(int argc, char **argv) {
                 double afterCtrl = hp.mpv()->position();
                 for (int i = 0; i < 5; ++i) {
                     QWheelEvent aw(QPointF(10, 10), QPointF(10, 10),
-                                   QPoint(0, 0), QPoint(0, 120),
+                                   QPoint(0, 0), QPoint(0, -120), // down
                                    Qt::NoButton, Qt::AltModifier,
                                    Qt::NoScrollPhase, false);
                     QCoreApplication::sendEvent(&hp, &aw);
@@ -14971,7 +15472,7 @@ int main(int argc, char **argv) {
                 check(ctrlIdle && altFwd && altBack,
                       "synthetic Ctrl+wheel idle, Alt+wheel fwd/back");
                 // Vertical is primary even if horizontal also arrives;
-                // horizontal alone: right advances, left backs.
+                // horizontal alone: left advances, right backs.
                 QWheelEvent both(QPointF(10, 10), QPointF(10, 10),
                                  QPoint(0, 0), QPoint(120, -120),
                                  Qt::NoButton, Qt::AltModifier,
@@ -14984,27 +15485,27 @@ int main(int argc, char **argv) {
                                  QPoint(0, 0), QPoint(-120, 0),
                                  Qt::NoButton, Qt::AltModifier,
                                  Qt::NoScrollPhase, false);
-                check(wheelScrubDelta(&both) == -120 &&
-                      wheelScrubDelta(&right) == -120 &&
-                      wheelScrubDelta(&left) == 120,
+                check(wheelScrubDelta(&both) == 120 &&
+                      wheelScrubDelta(&right) == 120 &&
+                      wheelScrubDelta(&left) == -120,
                       "wheel delta vertical primary, horizontal fallback");
                 hp.mpv()->seekFraction(0.5);
                 pumpUntil([&] { return hp.mpv()->position() > 4; }, 5000);
                 double beforeH = hp.mpv()->position();
-                QCoreApplication::sendEvent(&hp, &right);
+                QCoreApplication::sendEvent(&hp, &left);
                 bool horizFwd = pumpUntil(
                     [&] { return hp.mpv()->position() > beforeH + 0.5; },
                     5000);
                 double afterH = hp.mpv()->position();
                 for (int i = 0; i < 5; ++i)
-                    QCoreApplication::sendEvent(&hp, &left);
+                    QCoreApplication::sendEvent(&hp, &right);
                 bool horizBack = pumpUntil(
                     [&] { return hp.mpv()->position() < afterH - 3.0; },
                     5000);
                 printf("[wheel-horiz] before=%.2f right=%.2f left=%.2f\n",
                        beforeH, afterH, hp.mpv()->position());
                 check(horizFwd && horizBack,
-                      "synthetic horizontal wheel right fwd, left back");
+                      "synthetic horizontal wheel left fwd, right back");
                 hp.closePreview();
             }
             v.navigate(trashFiles);
@@ -15264,7 +15765,17 @@ int main(int argc, char **argv) {
             pumpUntil([&] { return v.dir() == hdir && v.entryCount() == 1; },
                       5000);
             bool sharp = false;
-            if (v.hoverPath(hdir + "/chk.png") && v.previewPtr()->isVisible()) {
+            bool hpOk = false;
+            // Decode async + stray synthetic modifier/scroll events
+            // from earlier sections can close the first hover:
+            // re-hover until it sticks.
+            for (int tries = 0; tries < 20 && !v.previewPtr()->isVisible();
+                 ++tries) {
+                hpOk = v.hoverPath(hdir + "/chk.png");
+                pumpUntil([&] { return v.previewPtr()->isVisible(); },
+                          500);
+            }
+            if (hpOk && v.previewPtr()->isVisible()) {
                 pumpUntil([&] {
                     QImage s = v.previewPtr()->grab().toImage();
                     return s.width() > 300;

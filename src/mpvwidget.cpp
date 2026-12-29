@@ -236,6 +236,9 @@ void MpvWidget::paintEvent(QPaintEvent *) {
     QPainter p(this);
     // transparent: backdrop shows through
     if (m_frame.isNull()) return;
+    // No dims yet: painting would warp the frame to the widget
+    // aspect for a frame or two. Paint nothing until dims land.
+    if (m_vw <= 0 || m_vh <= 0) return;
     QImage img = m_frame;
     if (m_invert) { img = img.copy(); img.invertPixels(); }
     // Fast path (normal playback): no transform stack, plain blit.
@@ -436,6 +439,10 @@ void MpvWidget::seekFraction(double frac) {
     QByteArray v = QByteArray::number(frac * 100.0);
     const char *args[] = {"seek", v.constData(), "absolute-percent+exact", nullptr};
     api()->command_async(m_mpv, 0, args);
+}
+void MpvWidget::setPaused(bool paused) {
+    if (!m_mpv) return;
+    api()->set_property_string(m_mpv, "pause", paused ? "yes" : "no");
 }
 void MpvWidget::togglePause() {
     if (!m_mpv) return;
