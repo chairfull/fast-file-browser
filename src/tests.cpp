@@ -1353,8 +1353,8 @@ int runTransferTests() {
         QCoreApplication::processEvents();
         tabs = win.findChildren<QTabWidget *>();
         if (tabs.size() >= 2) {
-            left = qobject_cast<FileView *>(tabs[0]->currentWidget());
-            right = qobject_cast<FileView *>(tabs[1]->currentWidget());
+            left = MainWindow::pageView(tabs[0]->currentWidget());
+            right = MainWindow::pageView(tabs[1]->currentWidget());
         }
         bool splitOk = left && right;
         if (splitOk) {
@@ -1535,7 +1535,7 @@ int runTransferTests() {
                 return left->dir() == ui + "/left" &&
                        right->dir() == ui + "/right/inner";
             }, 5000);
-            int li = tabs[0]->indexOf(left);
+            int li = win.heroIndexOf(left);
             bool tip = li >= 0 && tabs[0]->tabBar()->tabToolTip(li)
                                       .startsWith(ui + "/left");
             pathOk = shape && splitPath && nav && tip;
@@ -1568,7 +1568,7 @@ int runTransferTests() {
         if (left && !tabs.isEmpty()) {
             left->navigate(ui + "/left", false);
             pumpUntil([&] { return left->dir() == ui + "/left"; }, 5000);
-            int li = tabs[0]->indexOf(left);
+            int li = win.heroIndexOf(left);
             write(ui + "/tabdrop.txt", "x");
             QMimeData mime;
             mime.setUrls({QUrl::fromLocalFile(ui + "/tabdrop.txt")});
@@ -1590,7 +1590,7 @@ int runTransferTests() {
                     QColor(255, 215, 0);
             FileView *tv = win.addTab(FileView::trashFilesDir(),
                                       tabs[0]);
-            int ti = tabs[0]->indexOf(tv);
+            int ti = win.heroIndexOf(tv);
             trashTabOk = ti >= 0 &&
                 tabs[0]->tabBar()->tabTextColor(ti) ==
                     QColor(230, 40, 40) &&
@@ -1622,6 +1622,9 @@ int runTransferTests() {
         pumpUntil([] { return false; }, 200);
         bool escOk = searchPopup && !searchPopup->isVisible() &&
                      searchEdit && searchEdit->text().isEmpty();
+        if (left) tabs[0]->setCurrentIndex(win.heroIndexOf(left));
+        pumpUntil([&] { return tabs.size() > 1 &&
+                               tabs[1]->isVisible(); }, 2000);
         bool splitWas = tabs.size() > 1 && tabs[0]->isVisible() &&
                         tabs[1]->isVisible();
         if (splitAct) splitAct->trigger();
@@ -2143,7 +2146,8 @@ int runTransferTests() {
                          cwin.findChildren<QSplitter *>())
                         if (sp->orientation() == Qt::Vertical &&
                             sp->count() == 2 &&
-                            qobject_cast<QTabWidget *>(sp->widget(0)))
+                            (qobject_cast<QTabWidget *>(sp->widget(0)) ||
+                             qobject_cast<QTabWidget *>(sp->widget(1))))
                             vertOk = true;
                     cwin.setSplitLayout(1);
                     ok = ok && plain == 2 && count == 3 && chipOk &&
@@ -2206,6 +2210,23 @@ int runTransferTests() {
                         child->currentWidget());
                     ok = ok && child->count() == 1 && childA &&
                          childA->dir() == hC;
+                    // Child WITHIN hero page, hero bar full width.
+                    bool within = pumpUntil([&] {
+                        QWidget *hp = hero->currentWidget();
+                        QRect heroRect(hp->mapTo(&wwin, QPoint(0,0)),
+                                       hp->size());
+                        QRect childRect(child->mapTo(&wwin, QPoint(0,0)),
+                                        child->size());
+                        bool nested = false;
+                        for (QWidget *w = child; w;
+                             w = w->parentWidget())
+                            if (w == hp) nested = true;
+                        return nested &&
+                               heroRect.contains(childRect) &&
+                               childRect.width() < heroRect.width() &&
+                               hero->width() > wwin.width() * 9 / 10;
+                    }, 5000);
+                    ok = ok && within;
                     bool bubble = pumpUntil([&] {
                         auto *hc = wwin.findChild<QLabel *>(
                             "hiddenChip");
@@ -2244,9 +2265,9 @@ int runTransferTests() {
                     QColor rightPx = img.pixelColor(900, 300);
                     bool onlyHot = rightPx.blue() > 150 &&
                                    leftPx.blue() < 150;
-                    printf("[workspace] ok=%d bubble=%d persist=%d "
+                    printf("[workspace] ok=%d within=%d bubble=%d persist=%d "
                            "exact=%d onlyHot=%d\n",
-                           int(ok), int(bubble), int(persisted),
+                           int(ok), int(within), int(bubble), int(persisted),
                            int(exact), int(onlyHot));
                     ok = ok && bubble && persisted && exact && onlyHot;
                 }
@@ -2293,7 +2314,8 @@ int runTransferTests() {
                     want = QRect(hp->mapTo(&swin, QPoint(0, 0)),
                                  hp->size());
                     return snap && snap->geometry() == want &&
-                           snap->width() < swin.width();
+                           want.y() > 0 &&
+                           hero->width() > swin.width() * 9 / 10;
                 }, 5000);
                 swin.hideSnap();
                 // Pills hide under focus, return after.

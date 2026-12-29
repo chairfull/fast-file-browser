@@ -2037,6 +2037,24 @@ protected:
         p.drawRect(r.adjusted(1, 1, -2, -2));
     }
 };
+// A hero tab page: the hero's own content plus, when split,
+// the child pane INSIDE this page (under the full-width hero
+// tab bar), never as a sibling splitting the main window.
+class HeroPage : public QWidget {
+public:
+    FileView *view = nullptr;
+    QWidget *content = nullptr;
+    QSplitter *split = nullptr;
+    HeroPage(QWidget *c, FileView *v) : view(v), content(c) {
+        auto *lay = new QVBoxLayout(this);
+        lay->setContentsMargins(0, 0, 0, 0);
+        lay->setSpacing(0);
+        split = new QSplitter(Qt::Horizontal, this);
+        split->setHandleWidth(3);
+        split->addWidget(content);
+        lay->addWidget(split);
+    }
+};
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -2066,10 +2084,23 @@ public:
     void saveSession();
     void closeEvent(QCloseEvent *ev) override;
     FileView *view();
+    static FileView *pageView(QWidget *w) {
+        if (auto *fv = qobject_cast<FileView *>(w)) return fv;
+        if (auto *hp = dynamic_cast<HeroPage *>(w)) return hp->view;
+        return nullptr;
+    }
+    int heroIndexOf(FileView *v) const {
+        for (int i = 0; m_tabs && i < m_tabs->count(); ++i)
+            if (pageView(m_tabs->widget(i)) == v) return i;
+        return -1;
+    }
+    void activateView(FileView *v);
+    void attachChildPane();
+    void detachChildPane();
     template <typename F> void forEachView(F fn) {
             for (QTabWidget *tw : {m_tabs, m_tabs2})
                 for (int i = 0; i < tw->count(); ++i)
-                    if (auto *fv = qobject_cast<FileView *>(tw->widget(i)))
+                    if (auto *fv = pageView(tw->widget(i)))
                         fn(fv);
             for (auto &ws : m_workspaces)
                 for (QWidget *w : ws.children)
