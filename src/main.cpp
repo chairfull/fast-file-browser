@@ -208,6 +208,16 @@ static bool g_previewFill = true;   // View toggle: preview as big as fits the w
 static bool g_previewWindowBounds = true; // View toggle: bound preview to window vs screen
 static bool g_scrollBars = false;
 static bool g_fillWidth = true; // scale cells to fill leftover width // View toggle: scroll bars (off = wheel/keys only)
+// Scrub delta: vertical wheel is primary (up = back, down = advance,
+// Qt angleDelta y positive = up). Horizontal (tilt wheel / axis-swapped
+// drivers) is only a fallback when no vertical delta arrives:
+// right = advance like wheel-down, left = back like wheel-up.
+static int wheelScrubDelta(QWheelEvent *e) {
+    if (e->angleDelta().y()) return e->angleDelta().y();
+    if (e->pixelDelta().y()) return e->pixelDelta().y() * 4;
+    if (e->angleDelta().x()) return -e->angleDelta().x();
+    return -e->pixelDelta().x() * 4;
+}
 static bool g_indexingEnabled = true;
 bool g_blurAdult = false;
 static bool g_thumbSmooth = true; // Preview Image Settings: bilinear grid paint
@@ -3286,8 +3296,7 @@ protected:
     void wheelEvent(QWheelEvent *e) override {
         if (!(e->modifiers() & (Qt::AltModifier | Qt::ControlModifier)))
             return;
-        int dy = e->angleDelta().y() ? e->angleDelta().y()
-                                     : e->pixelDelta().y() * 4;
+        int dy = wheelScrubDelta(e);
         altWheel(dy, e->modifiers() & Qt::ShiftModifier);
         e->accept();
     }
@@ -8400,7 +8409,7 @@ protected:
         if ((QApplication::keyboardModifiers() &
              (Qt::ShiftModifier | Qt::ControlModifier)) &&
             !(QApplication::keyboardModifiers() & Qt::AltModifier) &&
-            !m_preview->scrubbingRecently()) {
+            !m_preview->isVisible()) {
             m_hoverTimer.stop();
             closeAnyPreview();
             return;
@@ -8521,9 +8530,11 @@ protected:
         if ((ev->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)) &&
             !(ev->modifiers() & Qt::AltModifier) &&
             !m_preview->scrubbingRecently()) {
+            if (m_preview->isVisible() && indexAt(ev->pos()) == m_hover)
+                return; // same cell: keep preview for Ctrl+wheel scrub
             m_hoverTimer.stop();
             closeAnyPreview();
-            return; // selecting: no previews (Alt+Shift/Ctrl+wheel scrub exempt)
+            return; // selecting: no previews
         }
         int i = indexAt(ev->pos());
         // Preview up but owned by the OTHER pane: crossing into this
@@ -8607,6 +8618,8 @@ protected:
         if (ev->button() == Qt::BackButton) { goBack(); return; }
         if (ev->button() == Qt::ForwardButton) { goForward(); return; }
         if (i >= 0 && ev->button() == Qt::LeftButton) {
+            if (ev->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier))
+                closeAnyPreview(); // selecting, not scrubbing
             if (ev->modifiers() & Qt::ShiftModifier) {
                 int from = m_anchor >= 0 ? m_anchor : i;
                                 for (int k = qMin(from, i); k <= qMax(from, i); ++k) m_selection.insert(k);
@@ -8648,8 +8661,7 @@ protected:
         // always scrolls grid, even over a video preview.
         if ((ev->modifiers() & (Qt::AltModifier | Qt::ControlModifier)) &&
             m_preview->isVisible()) {
-            int dy = ev->angleDelta().y() ? ev->angleDelta().y()
-                                          : ev->pixelDelta().y() * 4;
+            int dy = wheelScrubDelta(ev);
             m_preview->altWheel(dy,
                                 ev->modifiers() & Qt::ShiftModifier);
             ev->accept();
@@ -8766,7 +8778,7 @@ private:
     void keyPressEvent(QKeyEvent *ev) override {
         if ((ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) &&
             !(ev->modifiers() & Qt::AltModifier) &&
-            !m_preview->scrubbingRecently()) {
+            !m_preview->isVisible()) {
             m_hoverTimer.stop();
             closeOwnPreview();
         }
@@ -12188,10 +12200,11 @@ protected:
             bool previewUp = owner && owner->previewPtr()->isVisible();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr,
-                    "[wheel] target=%s mods=0x%x angleY=%d pixelY=%d "
-                    "preview=%d focus=%d popup=%d\n",
+                    "[wheel] target=%s mods=0x%x angle=(%d,%d) "
+                    "pixel=(%d,%d) preview=%d focus=%d popup=%d\n",
                     obj ? obj->metaObject()->className() : "?",
-                    int(we->modifiers()), we->angleDelta().y(),
+                    int(we->modifiers()), we->angleDelta().x(),
+                    we->angleDelta().y(), we->pixelDelta().x(),
                     we->pixelDelta().y(), int(previewUp),
                     int(m_focus && m_focus->isVisible()),
                     int(QApplication::activePopupWidget() != nullptr));
@@ -12208,8 +12221,7 @@ protected:
                 !QApplication::activePopupWidget() &&
                 (we->modifiers() &
                  (Qt::AltModifier | Qt::ControlModifier))) {
-                int dy = we->angleDelta().y() ? we->angleDelta().y()
-                                              : we->pixelDelta().y() * 4;
+                int dy = wheelScrubDelta(we);
                 if (dy != 0) {
                     owner->previewPtr()->altWheel(
                         dy, we->modifiers() & Qt::ShiftModifier);
@@ -12273,7 +12285,7 @@ protected:
                 bool scrubExempt = (k->modifiers() & Qt::AltModifier) ||
                     (FileView::previewOwnerView() &&
                      FileView::previewOwnerView()->previewPtr()
-                         ->scrubbingRecently());
+                         ->isVisible());
                 if (ev->type() == QEvent::KeyPress && !scrubExempt)
                     view()->closePreviewIfAny();
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
@@ -14958,6 +14970,41 @@ int main(int argc, char **argv) {
                        before, afterCtrl, hp.mpv()->position());
                 check(ctrlFwd && altBack,
                       "synthetic Ctrl+wheel fwd, Alt+wheel back");
+                // Vertical is primary even if horizontal also arrives;
+                // horizontal alone: right advances, left backs.
+                QWheelEvent both(QPointF(10, 10), QPointF(10, 10),
+                                 QPoint(0, 0), QPoint(120, -120),
+                                 Qt::NoButton, Qt::ControlModifier,
+                                 Qt::NoScrollPhase, false);
+                QWheelEvent right(QPointF(10, 10), QPointF(10, 10),
+                                  QPoint(0, 0), QPoint(120, 0),
+                                  Qt::NoButton, Qt::ControlModifier,
+                                  Qt::NoScrollPhase, false);
+                QWheelEvent left(QPointF(10, 10), QPointF(10, 10),
+                                 QPoint(0, 0), QPoint(-120, 0),
+                                 Qt::NoButton, Qt::ControlModifier,
+                                 Qt::NoScrollPhase, false);
+                check(wheelScrubDelta(&both) == -120 &&
+                      wheelScrubDelta(&right) == -120 &&
+                      wheelScrubDelta(&left) == 120,
+                      "wheel delta vertical primary, horizontal fallback");
+                hp.mpv()->seekFraction(0.5);
+                pumpUntil([&] { return hp.mpv()->position() > 4; }, 5000);
+                double beforeH = hp.mpv()->position();
+                QCoreApplication::sendEvent(&hp, &right);
+                bool horizFwd = pumpUntil(
+                    [&] { return hp.mpv()->position() > beforeH + 0.5; },
+                    5000);
+                double afterH = hp.mpv()->position();
+                for (int i = 0; i < 5; ++i)
+                    QCoreApplication::sendEvent(&hp, &left);
+                bool horizBack = pumpUntil(
+                    [&] { return hp.mpv()->position() < afterH - 3.0; },
+                    5000);
+                printf("[wheel-horiz] before=%.2f right=%.2f left=%.2f\n",
+                       beforeH, afterH, hp.mpv()->position());
+                check(horizFwd && horizBack,
+                      "synthetic horizontal wheel right fwd, left back");
                 hp.closePreview();
             }
             v.navigate(trashFiles);
