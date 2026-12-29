@@ -2530,11 +2530,14 @@ public:
             m_bar->frac = dur > 0 ? pos / dur : 0;
             if (m_bar->isVisible()) m_bar->update();
         });
+        connect(m_mpv, &MpvWidget::mediaInfoChanged, this, [this] {
+            if (isActive()) updateInfo();
+        });
         connect(m_mpv, &MpvWidget::playbackFailed, this, [this] {
             // Decode error must not hide the preview: fall back to poster.
             if (!m_isVideo || (!isVisible() && !m_videoAwaiting)) return;
             beginSwap();
-            m_videoAwaiting = false;
+            m_videoAwaiting = false; m_videoPlaceholder = false;
             m_mpv->hide(); m_bar->hide(); m_image->show();
             if (!m_videoThumb.isNull())
                 m_image->setPixmap(m_videoThumb.scaled(size(),
@@ -2553,7 +2556,7 @@ public:
             if (!m_isVideo || m_vw <= 0 || m_vh <= 0) return;
             if (!isVisible() && !m_videoAwaiting) return;
             beginSwap();
-            m_videoAwaiting = false;
+            m_videoAwaiting = false; m_videoPlaceholder = false;
             m_image->hide(); m_mpv->show(); m_bar->show(); m_bar->raise();
             placeAt(m_anchorCursor);
             show(); raise();
@@ -2571,12 +2574,13 @@ public:
             if (m_mpv->hasFrame()) {
                 m_image->hide(); m_mpv->show();
                 m_bar->show(); m_bar->raise();
-            } else if (!m_videoThumb.isNull() && m_image->isVisible()) {
+            } else if (!m_videoThumb.isNull()) {
+                m_image->show();
                 m_image->setPixmap(m_videoThumb.scaled(size(),
                     Qt::KeepAspectRatioByExpanding,
                     Qt::SmoothTransformation));
-            }
-            m_videoAwaiting = false;
+            } else { m_image->show(); m_image->setText(m_name); }
+            m_videoAwaiting = false; m_videoPlaceholder = false;
             placeAt(m_anchorCursor);
             show(); raise();
             endSwap();
@@ -2622,6 +2626,17 @@ public:
     }
 protected:
     void paintEvent(QPaintEvent *) override {
+        if (m_videoPlaceholder) {
+            // Area only while dims/frame load: no guessed-aspect
+            // poster, no stale frame. Properties/index paint above.
+            QPainter p(this);
+            p.fillRect(rect(), QColor(0, 0, 0, 45));
+            p.setPen(QPen(QColor(255, 255, 255, 190), 2));
+            p.drawRect(rect().adjusted(1, 1, -2, -2));
+            p.setPen(QPen(QColor(0, 0, 0, 150), 1));
+            p.drawRect(rect().adjusted(3, 3, -4, -4));
+            return;
+        }
         // Child overlay: paint nothing, grid shows through alpha.
         // Unbound video: opaque black backing -- a screen-sized
         // translucent window forces the compositor to blend the
@@ -2749,7 +2764,8 @@ public:
             QString::number(m_vh) + "|" + QString::number(m_basePixmap.width()) +
             "|" + QString::number(m_clipEmb.size()) + "|" +
             QString::number(m_faceEmbs.size()) + "|" +
-            QString::number(m_mpv ? int(m_mpv->duration()) : 0);
+            QString::number(m_mpv ? int(m_mpv->duration()) : 0) +
+            "|" + (m_mpv ? m_mpv->mediaInfo() : QString());
         if (key == m_infoKey && m_info->isVisible()) { positionInfo(); return; }
         m_infoKey = key;
         QFileInfo fi(m_path);
@@ -2766,6 +2782,8 @@ public:
             lines << QString("%1:%2:%3").arg(t / 3600).arg((t / 60) % 60, 2, 10, QChar('0'))
                          .arg(t % 60, 2, 10, QChar('0'));
         }
+        if (m_isVideo && m_mpv && !m_mpv->mediaInfo().isEmpty())
+            lines << m_mpv->mediaInfo();
         if (visual) {
             QStringList labels = m_clipEmb.isEmpty()
                 ? QStringList() : zeroShotLabels(m_clipEmb);
@@ -2816,7 +2834,7 @@ public:
     }
     void endSwap() {
         setUpdatesEnabled(true);
-        if (alphaContent() && isVisible()) {
+        if ((alphaContent() || (m_videoPlaceholder && parentWidget())) && isVisible()) {
             // Dirty the stack, not just us: grid first, then image.
             parentWidget()->update(geometry());
             update();
@@ -2901,7 +2919,7 @@ public:
         const quint64 gen = ++m_previewGen;
         setUpdatesEnabled(false);
         m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
-        m_videoAwaiting = false;
+        m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3075,7 +3093,7 @@ public:
         beginSwap();
         m_genMode = 4;
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
-        m_videoAwaiting = false;
+        m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3113,7 +3131,7 @@ public:
         stopMovie();
         beginSwap();
         m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
-        m_videoAwaiting = false;
+        m_videoAwaiting = false; m_videoPlaceholder = false;
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
@@ -3205,7 +3223,7 @@ public:
     void showAudio(const QString &path, const QPixmap &thumb, const QPoint &cursor) {
         setUpdatesEnabled(false);
         stopMovie(); m_genMode = -1; m_isVideo = true; // scrub/pause/progress machinery applies
-        m_videoAwaiting = false;
+        m_videoAwaiting = false; m_videoPlaceholder = false;
         m_path = path; m_name = QFileInfo(path).fileName();
         m_image->show(); ensureMpv()->hide();
         m_bar->frac = 0;
@@ -3229,6 +3247,7 @@ public:
         if (m_isVideo && m_path == path && isActive()) {
             placeAt(cursor); return;
         }
+        QRect oldGeo = geometry();
         beginSwap();
         stopMovie(); m_genMode = -1; m_isVideo = true; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoThumb = thumb;
@@ -3260,11 +3279,20 @@ public:
         // frame cleared right now -- until videoSizeChanged paints
         // once at the final geometry. Known dims show immediately.
         m_videoAwaiting = known0.isEmpty();
+        m_videoPlaceholder = m_videoAwaiting;
         if (m_videoAwaiting) {
-            QRect oldGeo = geometry();
-            hide();
-            if (parentWidget()) parentWidget()->repaint(oldGeo);
-            setUpdatesEnabled(true);
+            // Show the area + properties now; frame/poster swaps
+            // in atomically at final aspect when ready. Previous
+            // frame already cleared above; dirty its old rect so
+            // a smaller placeholder cannot leave a ghost tail.
+            m_image->hide();
+            m_image->setPixmap(QPixmap()); m_image->setText(QString());
+            if (parentWidget()) parentWidget()->update(oldGeo);
+            show(); raise();
+            if (m_indexLabel && m_indexLabel->isVisible()) m_indexLabel->raise();
+            updateInfo();
+            if (m_info && m_info->isVisible()) m_info->raise();
+            endSwap();
         } else {
             show(); raise();
             endSwap();
@@ -3292,7 +3320,8 @@ public:
                             m_image->setPixmap(m_videoThumb.scaled(size(),
                                 Qt::KeepAspectRatioByExpanding,
                                 Qt::SmoothTransformation));
-                        m_videoAwaiting = false;
+                        m_videoAwaiting = false; m_videoPlaceholder = false;
+                        m_image->show();
                         placeAt(m_anchorCursor);
                         show(); raise();
                         endSwap();
@@ -3324,7 +3353,7 @@ public:
         QRect oldGeo = geometry();
         bool wasVisible = isVisible();
         hide(); m_path.clear(); m_isVideo = false; m_genMode = -1;
-        m_videoAwaiting = false;
+        m_videoAwaiting = false; m_videoPlaceholder = false;
         m_dimTimer.stop(); m_scrollDim = false; m_menuDim = false;
         applyDim();
         // Previous frame absolutely cleared now, not next paint:
@@ -3369,8 +3398,10 @@ protected:
     }
 public:
     bool isVideo() const { return m_isVideo; }
-    // Up or loading-hidden awaiting dims: input still targets it.
+    // Up (placeholder while loading): input still targets it.
     bool isActive() const { return isVisible() || m_videoAwaiting; }
+    bool placeholderShown() const { return m_videoPlaceholder && isVisible(); }
+    bool infoShown() const { return m_info && m_info->isVisible(); }
     int m_genMode = -1, m_pdfPage = 1, m_textLine = 0;
     QMovie *m_movie = nullptr;
     void stopMovie() { if (m_movie) { m_movie->stop(); m_image->setMovie(nullptr); delete m_movie; m_movie = nullptr; } }
@@ -3486,7 +3517,7 @@ private:
         // no composite to blit; dirty old+new and let one paint pass
         // sample the grid at the current position. All synchronous
         // within the mouse event, so no intermediate frame presents.
-        if (wasVisible && updatesEnabled() && alphaContent() &&
+        if (wasVisible && updatesEnabled() && (alphaContent() || m_videoPlaceholder) &&
             oldGeo != newGeo) {
             hide();
             parentWidget()->update(oldGeo);
@@ -3521,8 +3552,9 @@ private:
     ProgressBar *m_bar;
     bool m_isVideo = false;
     bool m_videoAwaiting = false;
+    bool m_videoPlaceholder = false;
     bool m_dimmed = false, m_scrollDim = false, m_menuDim = false;
-    QTimer m_dimTimer; // hidden until dims known: no setup frame
+    QTimer m_dimTimer;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     int m_rot = 0, m_vw = 0, m_vh = 0;
     QPixmap m_basePixmap;
@@ -10828,14 +10860,16 @@ class FocusOverlay : public QWidget {
 public:
     explicit FocusOverlay(QWidget *p = nullptr) : QWidget(p) {
         setAttribute(Qt::WA_StyledBackground);
-        setStyleSheet("background: transparent;");
+        // Scoped: unscoped background cascaded into child QMenus
+        // (transparent over dark backdrop + black text).
+        setStyleSheet("FocusOverlay{background: transparent;}");
         auto *lay = new QVBoxLayout(this);
         lay->setContentsMargins(12, 8, 12, 8);
         m_title = new QLabel(this);
         m_title->setStyleSheet("color: white; font-size: 15px;");
         lay->addWidget(m_title);
         m_stack = new QStackedWidget(this);
-        m_stack->setStyleSheet("background: transparent;");
+        m_stack->setStyleSheet("QStackedWidget{background: transparent;}");
         lay->addWidget(m_stack, 1);
         m_zoomLabel = new QLabel(this);
         m_zoomLabel->setStyleSheet("color:white;background:rgba(0,0,0,140);"
@@ -11226,6 +11260,8 @@ protected:
         if (e->button() == Qt::RightButton) {
             if (m_hasSel && m_selRect.contains(e->pos()))
                 showSelMenu(e->globalPosition().toPoint());
+            else if (m_stack->currentIndex() == 0)
+                showImageMenu(e->globalPosition().toPoint());
             return;
         }
         m_dragStart = e->pos();
@@ -11242,6 +11278,161 @@ protected:
     void contextMenuEvent(QContextMenuEvent *e) override {
         if (m_hasSel && m_selRect.contains(e->pos()))
             showSelMenu(e->globalPos());
+        else if (m_stack->currentIndex() == 0)
+            showImageMenu(e->globalPos());
+    }
+    // Send to: installed image apps autodiscovered from .desktop
+    // MimeType, reverse search (uploads, only on click), plus
+    // custom entries from ~/.config/photon/sendto.txt, one per
+    // line: Name|command %f   or   Name|https://...{file}
+    // Opening in a running app (Krita/GIMP) reuses its instance
+    // via its Exec; as a layer = Copy section + paste there.
+    QString sendTempPng(const QImage &img) {
+        QString f = QDir::tempPath() + "/photon-send-" +
+            QString::number(QCoreApplication::applicationPid()) + "-" +
+            QString::number(QDateTime::currentMSecsSinceEpoch()) + ".png";
+        return img.save(f, "PNG") ? f : QString();
+    }
+    void reverseSearch(const QString &engine, const QString &file) {
+        if (file.isEmpty()) return;
+        m_hint->setText("Uploading…");
+        QString url, field;
+        if (engine == "lens") {
+            url = "https://lens.google.com/v3/upload?stcs=" +
+                  QString::number(QDateTime::currentMSecsSinceEpoch());
+            field = "encoded_image";
+        } else if (engine == "yandex") {
+            url = "https://yandex.com/images/search?rpt=imageview"
+                  "&format=json&request={\"blocks\":[{\"block\":"
+                  "\"b-page_type_search-by-image__link\"}]}";
+            field = "upfile";
+        } else {
+            url = "https://tineye.com/search";
+            field = "image";
+        }
+        auto *proc = new QProcess(this);
+        connect(proc, &QProcess::finished, this,
+                [this, proc](int, QProcess::ExitStatus) {
+            QString out = QString::fromUtf8(proc->readAllStandardOutput());
+            proc->deleteLater();
+            QString target = out.trimmed();
+            if (!target.startsWith("http")) { // Yandex JSON
+                QRegularExpression re("\"url\":\"([^\"]+)\"");
+                auto m = re.match(out);
+                if (m.hasMatch()) {
+                    target = m.captured(1);
+                    target.replace("\\u0026", "&").replace("\\/", "/");
+                    if (target.startsWith("/"))
+                        target = "https://yandex.com" + target;
+                }
+            }
+            if (target.startsWith("http")) {
+                m_hint->setText(QString());
+                QDesktopServices::openUrl(QUrl(target));
+            } else m_hint->setText("Upload failed");
+        });
+        proc->start("curl", {"-s", "-m", "60", "-A",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+            "-o", "-", "-w", "\n%{redirect_url}",
+            "-F", field + "=@" + file + ";type=image/png", url});
+    }
+    void addSendTo(QMenu *menu, const QString &path, const QImage &img) {
+        QMenu *send = menu->addMenu("Send to");
+        auto fileFor = [this, path, img] {
+            return img.isNull() ? path : sendTempPng(img);
+        };
+        // Autodiscover: image/* (or image/png) MimeType, visible.
+        QMap<QString, QString> apps; // name -> exec
+        QStringList dirs = {QDir::homePath() + "/.local/share/applications",
+                            "/usr/local/share/applications",
+                            "/usr/share/applications"};
+        for (const QString &d : dirs) {
+            for (const QString &fn : QDir(d).entryList({"*.desktop"})) {
+                QFile f(d + "/" + fn);
+                if (!f.open(QIODevice::ReadOnly)) continue;
+                QString name, exec, mime; bool noDisplay = false;
+                for (const QString &line :
+                     QString::fromUtf8(f.readAll()).split('\n')) {
+                    if (line.startsWith("Name=") && name.isEmpty())
+                        name = line.mid(5).trimmed();
+                    else if (line.startsWith("Exec=") && exec.isEmpty())
+                        exec = line.mid(5).trimmed();
+                    else if (line.startsWith("MimeType="))
+                        mime = line.mid(9);
+                    else if (line.startsWith("NoDisplay=true"))
+                        noDisplay = true;
+                }
+                if (noDisplay || name.isEmpty() || exec.isEmpty()) continue;
+                if (!mime.contains("image/")) continue;
+                if (!apps.contains(name)) apps[name] = exec;
+            }
+        }
+        for (auto it = apps.begin(); it != apps.end(); ++it) {
+            QString exec = it.value();
+            send->addAction(it.key(), this, [fileFor, exec] {
+                QString file = fileFor();
+                if (file.isEmpty()) return;
+                QStringList parts = QProcess::splitCommand(exec);
+                QStringList args;
+                for (QString a : parts.mid(1)) {
+                    if (a == "%f" || a == "%F" || a == "%u" || a == "%U")
+                        a = file;
+                    else if (a.contains("%f")) a.replace("%f", file);
+                    else if (a.startsWith("%")) continue;
+                    args << a;
+                }
+                if (!args.contains(file)) args << file;
+                QProcess::startDetached(parts.value(0), args);
+            });
+        }
+        if (!apps.isEmpty()) send->addSeparator();
+        // Reverse search uploads the image: only ever on click.
+        for (auto [label, engine] : {qMakePair("Google Lens (uploads)", "lens"),
+                                     qMakePair("Yandex (uploads)", "yandex"),
+                                     qMakePair("TinEye (uploads)", "tineye")}) {
+            QString eng = engine;
+            send->addAction(label, this, [this, fileFor, eng] {
+                reverseSearch(eng, fileFor());
+            });
+        }
+        // Custom apps/URLs, no hardcoding.
+        QFile cfg(QDir::homePath() + "/.config/photon/sendto.txt");
+        if (cfg.open(QIODevice::ReadOnly)) {
+            bool first = true;
+            for (const QString &line :
+                 QString::fromUtf8(cfg.readAll()).split('\n')) {
+                int bar = line.indexOf('|');
+                if (bar <= 0) continue;
+                QString name = line.left(bar).trimmed();
+                QString cmd = line.mid(bar + 1).trimmed();
+                if (name.isEmpty() || cmd.isEmpty()) continue;
+                if (first) { send->addSeparator(); first = false; }
+                send->addAction(name, this, [fileFor, cmd] {
+                    QString file = fileFor();
+                    if (file.isEmpty()) return;
+                    if (cmd.startsWith("http")) {
+                        QString u = cmd;
+                        u.replace("{file}",
+                            QString::fromUtf8(QUrl::toPercentEncoding(file)));
+                        QDesktopServices::openUrl(QUrl(u));
+                    } else {
+                        QString c = cmd;
+                        c.replace("%f", file);
+                        QStringList parts = QProcess::splitCommand(c);
+                        if (!parts.isEmpty())
+                            QProcess::startDetached(parts[0], parts.mid(1));
+                    }
+                });
+            }
+        }
+    }
+    void showImageMenu(const QPoint &globalPos) {
+        QMenu menu(this);
+        // Video: send current frame; image: the file itself.
+        QImage frame = m_mpv && m_mpv->isVisible()
+                           ? m_mpv->currentFrame() : QImage();
+        addSendTo(&menu, m_path, frame);
+        menu.exec(globalPos);
     }
     void showSelMenu(const QPoint &globalPos) {
         QMenu menu(this);
@@ -11255,6 +11446,7 @@ protected:
             QGuiApplication::clipboard()->setImage(m_selRegion);
             m_hint->setText("Copied");
         });
+        addSendTo(&menu, QString(), m_selRegion);
         menu.exec(globalPos);
     }
     // Box tracks the image through zoom/pan.
@@ -11265,10 +11457,10 @@ protected:
         if (src.isNull()) return;
         double sx = double(m_shownSize.width()) / src.width();
         double sy = double(m_shownSize.height()) / src.height();
-        m_selRect = QRect(m_shownOrigin.x() + int(m_selSrcRect.x() * sx),
-                          m_shownOrigin.y() + int(m_selSrcRect.y() * sy),
-                          qMax(1, int(m_selSrcRect.width() * sx)),
-                          qMax(1, int(m_selSrcRect.height() * sy)));
+        m_selRect = QRect(m_shownOrigin.x() + qRound(m_selSrcRect.x() * sx),
+                          m_shownOrigin.y() + qRound(m_selSrcRect.y() * sy),
+                          qMax(1, qRound(m_selSrcRect.width() * sx)),
+                          qMax(1, qRound(m_selSrcRect.height() * sy)));
         m_selBox->setGeometry(m_selRect);
         m_selBox->show(); m_selBox->raise();
     }
@@ -11319,15 +11511,20 @@ protected:
         }
         double sx = double(srcImg.width()) / shown.width();
         double sy = double(srcImg.height()) / shown.height();
-        QRect src(int((r.x() - origin.x()) * sx),
-                  int((r.y() - origin.y()) * sy),
-                  int(r.width() * sx), int(r.height() * sy));
+        QRect src(qRound((r.x() - origin.x()) * sx),
+                  qRound((r.y() - origin.y()) * sy),
+                  qRound(r.width() * sx), qRound(r.height() * sy));
         m_selSrcRect = src.intersected(srcImg.rect());
         m_selSrcImg = srcImg;
         m_selRegion = srcImg.copy(m_selSrcRect);
         m_hasSel = !m_selRegion.isNull();
         m_shownSize = shown; m_shownOrigin = origin;
-        if (m_hasSel) updateSelBox(); else m_selBox->hide();
+        // Keep the exact drag rect: round-tripping through source
+        // coords truncated and shifted the box up-left on release.
+        // updateSelBox re-derives it only on zoom/pan.
+        if (m_hasSel) { m_selRect = r; m_selBox->setGeometry(r);
+                        m_selBox->show(); m_selBox->raise(); }
+        else m_selBox->hide();
         update();
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
@@ -14475,15 +14672,20 @@ int main(int argc, char **argv) {
                            winRect.contains(QRect(host.mapToGlobal(pv.pos()),
                                                   pv.size()));
             QPixmap poster(320, 180); poster.fill(Qt::green);
+            bool savedInfo = g_previewInfo;
+            g_previewInfo = true;
             pv.showVideo(tmp.path() + "/nope.mp4", winRect.center(), poster);
-            // Dims unknown: hidden until ready/error, never a guessed
-            // aspect frame; error falls back to the poster.
-            bool hiddenAwaiting = !pv.isVisible() && pv.isActive();
-            for (int i = 0; i < 500 && !pv.isVisible(); ++i) {
+            // Dims unknown: placeholder area + properties at once,
+            // never a guessed-aspect frame; error -> poster.
+            bool hiddenAwaiting = pv.placeholderShown() && pv.isActive() &&
+                                  pv.infoShown() && !pv.hasContent();
+            g_previewInfo = savedInfo;
+            for (int i = 0; i < 500 && pv.placeholderShown(); ++i) {
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
                 QThread::msleep(5);
             }
             bool posterFirst = hiddenAwaiting && pv.isVisible() &&
+                               !pv.placeholderShown() &&
                                pv.hasContent();
             pv.closePreview();
             cleared = cleared && rebound && posterFirst;

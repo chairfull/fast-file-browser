@@ -24,6 +24,7 @@ struct MpvApi {
     decltype(&mpv_set_property_string) set_property_string;
     decltype(&mpv_set_property) set_property;
     decltype(&mpv_get_property) get_property;
+    decltype(&mpv_free) free;
     decltype(&mpv_command_async) command_async;
     decltype(&mpv_observe_property) observe_property;
     decltype(&mpv_request_log_messages) request_log_messages;
@@ -59,6 +60,7 @@ static const MpvApi *api() {
             sym("mpv_set_property_string",api->set_property_string);
             sym("mpv_set_property",api->set_property);
             sym("mpv_get_property",api->get_property);
+            sym("mpv_free",api->free);
             sym("mpv_command_async",api->command_async);
             sym("mpv_observe_property",api->observe_property);
             sym("mpv_request_log_messages",api->request_log_messages);
@@ -81,6 +83,9 @@ static const MpvApi *api() {
     return a;
 }
 QString MpvWidget::libmpvPath() { api(); return g_libmpvPath; }
+static QHash<QString, QString> &mediaInfoCache() {
+    static QHash<QString, QString> c; return c;
+}
 
 MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // Not opaque: paint leaves the letterbox area unpainted so the focus
@@ -190,12 +195,16 @@ void MpvWidget::renderFrame() {
     // (mp_image_crop assert, 2026-12-24 hover crash).
     QSize renderSize = renderSizeFor(size(), m_rot, QSize(m_vw, m_vh));
     if (m_frame.size() != renderSize)
-        m_frame = QImage(renderSize, QImage::Format_RGB32);
+        // bgra/ARGB32, not bgr0/RGB32: bgr0 leaves alpha=0 and
+        // RGB32 requires 0xFF there -- QGraphicsOpacityEffect
+        // compositing then read frames as premultiplied-
+        // transparent (high-contrast distortion when dimmed).
+        m_frame = QImage(renderSize, QImage::Format_ARGB32);
     int dims[2] = {renderSize.width(), renderSize.height()};
     size_t stride = size_t(m_frame.bytesPerLine());
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_SW_SIZE, dims},
-        {MPV_RENDER_PARAM_SW_FORMAT, const_cast<char *>("bgr0")},
+        {MPV_RENDER_PARAM_SW_FORMAT, const_cast<char *>("bgra")},
         {MPV_RENDER_PARAM_SW_STRIDE, &stride},
         {MPV_RENDER_PARAM_SW_POINTER, m_frame.bits()},
         {MPV_RENDER_PARAM_INVALID, nullptr},
@@ -307,6 +316,35 @@ void MpvWidget::handleEvents() {
             auto *msg = static_cast<mpv_event_log_message *>(ev->data);
             fprintf(stderr, "[mpv/%s] %s", msg->prefix, msg->text);
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
+            {   // Codec/format/fps/bitrate: mpv already knows, no
+                // probe hitch. Cached per path for re-hover.
+                auto strProp = [this](const char *n) {
+                    char *v = nullptr;
+                    if (api()->get_property(m_mpv, n, MPV_FORMAT_STRING, &v) < 0 || !v)
+                        return QString();
+                    QString r = QString::fromUtf8(v);
+                    api()->free(v);
+                    return r;
+                };
+                QString codec = strProp("video-codec");
+                if (codec.isEmpty()) codec = strProp("audio-codec");
+                QString fmt = strProp("file-format");
+                double fps = 0; int64_t br = 0;
+                api()->get_property(m_mpv, "container-fps", MPV_FORMAT_DOUBLE, &fps);
+                api()->get_property(m_mpv, "video-bitrate", MPV_FORMAT_INT64, &br);
+                QStringList parts;
+                if (!codec.isEmpty()) parts << codec;
+                if (!fmt.isEmpty() && fmt != codec) parts << fmt;
+                if (fps > 0) parts << QString("%1 fps").arg(fps, 0, 'f', fps == int(fps) ? 0 : 2);
+                if (br > 0) parts << QString("%1 Mb/s").arg(br / 1e6, 0, 'f', 1);
+                QString info = parts.join(" · ");
+                if (!m_currentPath.isEmpty() && !info.isEmpty())
+                    mediaInfoCache()[m_currentPath] = info;
+                if (info != m_mediaInfo) {
+                    m_mediaInfo = info;
+                    emit mediaInfoChanged();
+                }
+            }
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) fprintf(stderr, "[mpv] file loaded\n");
             // Authoritative dims, queried directly: observed
             // dwidth/dheight only fire on CHANGE, so arrow-cycling
@@ -405,6 +443,7 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
     // seed from hint/known so paint crop is right from frame one.
     QSize seed = hint.isEmpty() ? knownDims(path) : hint;
     m_vw = seed.width(); m_vh = seed.height();
+    if (path != m_currentPath) m_mediaInfo = mediaInfoCache().value(path);
     m_pos = 0; m_dur = 0; m_paused = false; m_currentPath = path;
     m_frame = QImage(); m_frameReady = false;
     QByteArray p = path.toUtf8();
@@ -416,7 +455,8 @@ void MpvWidget::playFile(const QString &path, QSize hint) {
     api()->command_async(m_mpv, 0, play);
 }
 void MpvWidget::stop() {
-    m_currentPath.clear(); m_frame = QImage(); m_frameReady = false;
+    m_currentPath.clear(); m_mediaInfo.clear();
+    m_frame = QImage(); m_frameReady = false;
     m_vw = 0; m_vh = 0;
     if (!m_mpv) return;
     const char *args[] = {"stop", nullptr};

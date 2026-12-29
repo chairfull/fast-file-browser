@@ -54,6 +54,7 @@ public:
     bool muted() const { return m_muted; }
     double position() const { return m_pos; }
     double duration() const { return m_dur; }
+    QString mediaInfo() const { return m_mediaInfo; } // codec/format/fps/bitrate, cached
     bool paused() const { return m_paused; }
     void setZoomPan(double zoom, QPoint pan) { m_zoom = zoom; m_pan = pan; update(); }
     void setTransform(bool flipH, bool flipV, int rot90, bool invert) {
@@ -65,6 +66,7 @@ signals:
     void videoSizeChanged(int w, int h);
     void playbackFailed(); // decode error after software retry
     void frameReady(); // first frame of current file rendered
+    void mediaInfoChanged();
 protected:
     void paintEvent(QPaintEvent *) override;
 private:
@@ -80,6 +82,7 @@ private:
     bool m_muted = true;
     int m_vw = 0, m_vh = 0;
     QString m_currentPath;
+    QString m_mediaInfo;
     bool m_hwFallbackTried = false;
     bool m_hwdecOn = false;
     bool m_frameReady = false;
