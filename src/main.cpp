@@ -1765,8 +1765,10 @@ static QIcon formatIconFor(const QString &path, bool isDir, Kind kind) {
 static QImage makeSystemIconThumb(const QString &path) {
     QPixmap pm = formatIconFor(path, false, Kind::Other).pixmap(96, 96);
     if (pm.isNull()) return {};
-    QImage canvas(150, 118, QImage::Format_RGB32);
-    canvas.fill(qApp->palette().color(QPalette::Base));
+    // Transparent, like drawFormatIcon: a Base-filled canvas read as
+    // a white card behind every icon-only file.
+    QImage canvas(150, 118, QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::transparent);
     QPainter cp(&canvas);
     cp.setRenderHint(QPainter::SmoothPixmapTransform);
     cp.drawPixmap((150 - pm.width()) / 2, (118 - pm.height()) / 2, pm);
@@ -2489,8 +2491,8 @@ public:
         m_info->setStyleSheet(
             "color:rgba(255,255,255,235);padding:22px 10px 22px 34px;border:none;"
             "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-            "stop:0 rgba(0,0,0,0),stop:0.45 rgba(0,0,0,120),"
-            "stop:1 rgba(0,0,0,180));");
+            "stop:0 rgba(0,0,0,0),stop:0.45 rgba(0,0,0,55),"
+            "stop:1 rgba(0,0,0,95));");
         m_info->hide();
         m_indexLabel = new IndexOverlay(this);
         m_indexLabel->hide();
@@ -2602,7 +2604,13 @@ public:
         m_indexLabel->text = t;
         m_indexLabel->setGeometry(rect());
         m_indexLabel->show(); m_indexLabel->raise();
-        m_indexLabel->update(oldRect.united(m_indexLabel->labelRect()));
+        QRect dirty = oldRect.united(m_indexLabel->labelRect());
+        if (isVisible()) {
+            repaint(dirty); // image + badge, synchronous
+        } else {
+            if (m_image) m_image->update(dirty);
+            m_indexLabel->update(dirty);
+        }
     }
     QString indexText() const { return m_indexLabel->text; }
     QRect indexRect() const { return m_indexLabel->labelRect(); }
@@ -2984,16 +2992,21 @@ public:
         resetTransform(); m_basePixmap = QPixmap();
         if (m_mpv) { m_mpv->stop(); m_mpv->hide(); } m_bar->hide(); m_image->show();
         QSize cap = capSize();
-        QSize box(qMin(440, cap.width()), qMin(340, cap.height()));
+        // Tight box around the icon: a fixed 440x340 transparent
+        // box read as a black card (properties gradient + stale
+        // backing) around a small icon. Properties overlay needs
+        // room, so widen only when it is on.
+        QSize is = pm.size().scaled(qMin(256, pm.width()),
+                                     qMin(256, pm.height()),
+                                     Qt::KeepAspectRatio);
+        QSize box(qMin(cap.width(),
+                       qMax(is.width() + 32, g_previewInfo ? 340 : 0)),
+                  qMin(cap.height(),
+                       qMax(is.height() + 32, g_previewInfo ? 210 : 0)));
         QImage canvas(box, QImage::Format_ARGB32_Premultiplied);
         canvas.fill(Qt::transparent);
         QPainter cp(&canvas);
         cp.setRenderHint(QPainter::SmoothPixmapTransform);
-        // Never upscale a small theme icon into blur (Breeze gives
-        // 256; raster themes may give 16-128 -- draw at native size).
-        QSize is = pm.size().scaled(qMin(256, qMin(box.width() - 32, pm.width())),
-                                     qMin(256, qMin(box.height() - 32, pm.height())),
-                                     Qt::KeepAspectRatio);
         cp.drawPixmap(QPoint((box.width() - is.width()) / 2,
                              (box.height() - is.height()) / 2),
                       pm.scaled(is, Qt::KeepAspectRatio,
@@ -3228,9 +3241,15 @@ public:
     QMovie *m_movie = nullptr;
     void stopMovie() { if (m_movie) { m_movie->stop(); m_image->setMovie(nullptr); delete m_movie; m_movie = nullptr; } }
     void altWheel(int deltaY, bool shift) {
+        if (deltaY == 0) return;
+        // Qt angleDelta: positive = wheel up, negative = wheel down.
+        // Down advances, up goes back (video/PDF/text alike).
         if (m_isVideo) {
             double step = scrubStep(shift);
-            if (m_mpv) m_mpv->seekRelative(deltaY > 0 ? -step : step);
+            if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                fprintf(stderr, "[alt-wheel] deltaY=%d step=%.2f pos=%.2f\n",
+                        deltaY, step, m_mpv ? m_mpv->position() : -1.0);
+            if (m_mpv) m_mpv->seekRelative(deltaY < 0 ? step : -step);
         } else if (m_genMode == 2) { // PDF page
             m_pdfPage = qMax(1, m_pdfPage + (deltaY > 0 ? -1 : 1));
             showGenerated(m_path, m_anchorCursor, 2, QPixmap(), true);
@@ -3244,8 +3263,10 @@ public:
     double scrubStep(bool shift) const {
         double dur = m_mpv ? m_mpv->duration() : 0;
         if (dur <= 0) return shift ? 30.0 : 5.0;
-        return shift ? qBound(5.0, dur * 0.06, 60.0)
-                     : qBound(0.5, dur * 0.01, 15.0);
+        // Floor 1s: 0.5s back under continuing playback read as
+        // "both directions advance" on short clips.
+        return shift ? qBound(5.0, dur * 0.1, 60.0)
+                     : qBound(1.0, dur * 0.02, 15.0);
     }
 signals:
     void stepFile(int delta);
@@ -3740,10 +3761,33 @@ static void pruneListingCacheLocked() {
 // is an atomic rename; cross-device (or copy) writes to a .photon-partial
 // temp in the destination, verifies, renames into place, and only then
 // (for moves) removes the source. Any failure leaves the source intact.
-struct UndoOp { QString src, dst; bool wasCopy; QString trashed; };
+struct UndoOp { QString src, dst; bool wasCopy; QString trashed;
+                bool wasTrash = false; }; // src=original, dst=in Trash
 enum ConflictAction { ConflictSkip = 0, ConflictReplace = 1, ConflictRename = 2 };
 static QVector<QVector<UndoOp>> &undoStack() {
     static QVector<QVector<UndoOp>> s; return s;
+}
+static void pushUndo(QVector<UndoOp> ops) {
+    if (ops.isEmpty()) return;
+    undoStack().push_back(std::move(ops));
+    while (undoStack().size() > 50) undoStack().removeFirst();
+}
+static QString undoLabel() {
+    if (undoStack().isEmpty()) return "Undo";
+    const QVector<UndoOp> &ops = undoStack().last();
+    auto verb = [](const UndoOp &op) -> QString {
+        return op.wasTrash ? "trashing"
+             : !op.trashed.isEmpty() ? "replacing"
+             : op.wasCopy ? "copying" : "moving";
+    };
+    if (ops.size() == 1)
+        return QString("Revert %1 %2").arg(verb(ops[0]),
+                                           QFileInfo(ops[0].src).fileName());
+    bool same = true;
+    for (const UndoOp &op : ops) same = same && verb(op) == verb(ops[0]);
+    return same ? QString("Revert %1 %2 files").arg(verb(ops[0]))
+                      .arg(ops.size())
+                : QString("Revert %1 operations").arg(ops.size());
 }
 static void makeTreeWritable(const QString &p) {
     QFileInfo fi(p);
@@ -4313,12 +4357,29 @@ static QPair<int, int> transferPaths(const QStringList &paths, const QString &de
     }
     return {done, skipped};
 }
+static void pinboardMoved(const QString &from, const QString &to);
 static QString undoLastTransfer() {
     if (undoStack().isEmpty()) return "Nothing to undo";
     QVector<UndoOp> ops = undoStack().takeLast();
     int done = 0;
     for (int i = ops.size() - 1; i >= 0; --i) {
         const UndoOp &op = ops[i];
+        if (op.wasTrash) { // restore: dst (in Trash) -> src (original)
+            QDir().mkpath(QFileInfo(op.src).absolutePath());
+            QString dst = op.src;
+            if (QFile::exists(dst) || QFileInfo(dst).isSymLink())
+                dst = autoRename(dst); // never overwrite
+            if (movePathNoOverwrite(op.dst, dst)) {
+                QFile::remove(QDir::cleanPath(
+                    QFileInfo(op.dst).absolutePath() + "/../info/" +
+                    QFileInfo(op.dst).fileName() + ".trashinfo"));
+                pinboardMoved(op.dst, dst);
+                invalidateListingCache(QFileInfo(dst).absolutePath());
+                invalidateListingCache(QFileInfo(op.dst).absolutePath());
+                ++done;
+            }
+            continue;
+        }
         if (!op.trashed.isEmpty()) {
             if (op.wasCopy) {
                 bool restored = false;
@@ -7421,7 +7482,11 @@ protected:
                             QPainterPath clip;
                             clip.addRoundedRect(cb, 8, 8);
                             cp.setClipPath(clip);
-                            if (e.thumb.hasAlphaChannel()) {
+                            // Checker shows image transparency; icon-only
+                            // thumbs (Other, font fallback) sit straight
+                            // on the grid bg instead.
+                            if (e.thumb.hasAlphaChannel() &&
+                                e.kind != Kind::Other && e.kind != Kind::Font) {
                                 static const QBrush checker = [] {
                                     QPixmap tile(20, 20);
                                     tile.fill(QColor(235, 235, 235));
@@ -7491,7 +7556,8 @@ protected:
                 }
                 QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
-                    : QColor(255, 255, 255, e.isDir ? 255 : (i == m_hover ? 255 : 160));
+                    : QColor(255, 255, 255, i == m_hover ? 255
+                             : e.isDir ? 128 : 80); // half alpha, hover full
                 QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 230 : 180);
@@ -8084,7 +8150,10 @@ protected:
                         }
                     }
                 }
-                if (img.isNull()) {
+                // Old pack icon thumbs are white-backed opaque;
+                // regenerate once, stored PNG replaces them.
+                if (img.isNull() ||
+                    (kind == Kind::Other && !hasRealAlpha(img))) {
                     img = kind == Kind::Image ? makeImageThumb(path)
                         : kind == Kind::Video ? makeVideoPoster(path)
                         : kind == Kind::Text ? makeTextThumb(path)
@@ -9018,10 +9087,16 @@ private:
     }
     void trashSelected() {
         QStringList paths = selectedPaths();
-        int done = 0;
-        for (const QString &p : paths) if (QFile::moveToTrash(p)) ++done;
-        if (done) { invalidateIndex(); refresh(); }
-        emit status(QString("Trashed %1 of %2").arg(done).arg(paths.size()));
+        QVector<UndoOp> undo;
+        for (const QString &p : paths) {
+            QString trashed;
+            if (QFile::moveToTrash(p, &trashed) && !trashed.isEmpty())
+                undo.push_back({p, trashed, false, {}, true});
+        }
+        pushUndo(undo);
+        if (!undo.isEmpty()) { invalidateIndex(); refresh(); }
+        emit status(QString("Trashed %1 of %2 — Ctrl+Z undoes")
+                        .arg(undo.size()).arg(paths.size()));
     }
     // Freedesktop trash: files/ + info/<name>.trashinfo (Path= original).
     static QString trashOriginalPath(const QString &trashedPath) {
@@ -9287,7 +9362,7 @@ private:
                 cancelled = cancelled2;
             }
         }
-        if (!undo.isEmpty()) { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
+        pushUndo(undo);
         for (const UndoOp &op : undo)
             if (!op.wasCopy) {
                 pinboardMoved(op.src, op.dst);
@@ -9427,19 +9502,23 @@ private:
     void trashPaths(const QStringList &paths) {
         int done = 0, skipped = 0;
         m_lastTrashed.clear();
+        QVector<UndoOp> undo;
         for (const QString &p : paths) {
             if (isInTrashPath(p)) { ++skipped; continue; } // already there
             QString trashed;
             if (QFile::moveToTrash(p, &trashed)) {
                 ++done; m_lastTrashed << trashed;
+                if (!trashed.isEmpty())
+                    undo.push_back({p, trashed, false, {}, true});
             } else ++skipped;
             invalidateListingCache(QFileInfo(p).absolutePath());
         }
+        pushUndo(undo);
         invalidateListingCache(trashFilesDir());
         invalidateIndex();
         if (isInTrash(m_dir)) refresh();
-        emit status(skipped ? QString("Trashed %1, skipped %2").arg(done).arg(skipped)
-                            : QString("Trashed %1").arg(done));
+        emit status(skipped ? QString("Trashed %1, skipped %2 — Ctrl+Z undoes").arg(done).arg(skipped)
+                            : QString("Trashed %1 — Ctrl+Z undoes").arg(done));
     }
     void dropEvent(QDropEvent *ev) override {
         m_dragScroll.stop();
@@ -9961,6 +10040,7 @@ public:
         return m_selection.size();
     }
     QStringList selectedPathsForTest() const { return selectedPaths(); }
+    void trashSel() { trashSelected(); }
     void restoreSel() { restoreSelected(); }
     void deleteSel() { deleteSelected(); }
     void emptyTrashNow() { emptyTrash(); }
@@ -12004,7 +12084,8 @@ public:
             if (!tw) continue;
             bool active = (tw == m_activeTabs);
             if (restyle) tw->setStyleSheet(
-                "QTabBar::tab{height:20px;padding:1px 8px;}"
+                "QTabBar::tab{height:20px;padding:1px 8px;border:none;}"
+                "QTabBar::tab:!selected{background:transparent;}"
                 "QTabBar::close-button{width:14px;height:14px;}" +
                 QString(active
                     ? "QTabWidget::pane{border:2px solid palette(highlight);}"
@@ -12179,9 +12260,14 @@ private:
     void buildMenus() {
         QMenu *file = menuBar()->addMenu("&File");
         QMenu *edit = menuBar()->addMenu("&Edit");
-        edit->addAction("Undo Move/Copy", QKeySequence("Ctrl+Z"), this, [this] {
+        QAction *undoAct = edit->addAction("Undo", QKeySequence("Ctrl+Z"),
+                                           this, [this] {
             undoLastTransfer();
             forEachView([](FileView *fv) { fv->refresh(); });
+        });
+        connect(edit, &QMenu::aboutToShow, this, [undoAct] {
+            undoAct->setText(undoLabel());
+            undoAct->setEnabled(!undoStack().isEmpty());
         });
         file->addAction("New Tab", QKeySequence("Ctrl+T"), this, [this] {
             QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
@@ -12985,7 +13071,8 @@ int main(int argc, char **argv) {
         QVector<UndoOp> undo;
         auto r1 = transferPaths({a + "/one.txt"}, b, false, &undo);
         check(r1.first == 1 && QFile::exists(b + "/one.txt") && !QFile::exists(a + "/one.txt"), "move file");
-        { undoStack().push_back(undo); while (undoStack().size() > 50) undoStack().removeFirst(); }
+        pushUndo(undo);
+        check(undoLabel() == "Revert moving one.txt", "undo label move");
         undoLastTransfer();
         check(QFile::exists(a + "/one.txt") && !QFile::exists(b + "/one.txt"), "undo move");
         write(b + "/one.txt", "existing");
@@ -14702,7 +14789,61 @@ int main(int argc, char **argv) {
                       FileView::trashOrig(dropped.first()) ==
                           tmp.path() + "/orig/dropme.txt",
                       "drop already-trashed item is a no-op");
+                // Undo drag-to-trash: label + restore + info gone.
+                check(undoLabel() == "Revert trashing dropme.txt",
+                      "undo label trashing");
+                undoLastTransfer();
+                check(QFile::exists(tmp.path() + "/orig/dropme.txt") &&
+                      !QFile::exists(dropped.first()) &&
+                      FileView::trashOrig(dropped.first()).isEmpty(),
+                      "undo drag-to-trash restores file");
             }
+            // Undo Del-trash (trashSelected) the same way.
+            write(tmp.path() + "/orig/asafas.webp", "w");
+            v.navigate(tmp.path() + "/orig");
+            pumpUntil([&] {
+                return v.selectPath(tmp.path() + "/orig/asafas.webp");
+            }, 5000);
+            v.trashSel();
+            check(!QFile::exists(tmp.path() + "/orig/asafas.webp") &&
+                  undoLabel() == "Revert trashing asafas.webp",
+                  "trashSelected records undo");
+            undoLastTransfer();
+            check(QFile::exists(tmp.path() + "/orig/asafas.webp"),
+                  "undo trashSelected restores file");
+            // Icon-only thumb: transparent corners, no white card.
+            QImage iconThumb = makeSystemIconThumb(tmp.path() + "/x.zzq");
+            printf("[icon] thumb null=%d cornerAlpha=%d\n",
+                   int(iconThumb.isNull()),
+                   iconThumb.isNull() ? -1 : qAlpha(iconThumb.pixel(0, 0)));
+            check(iconThumb.isNull() || qAlpha(iconThumb.pixel(0, 0)) == 0,
+                  "icon thumb transparent backdrop");
+            // Alt+wheel sign: up = back, down = advance.
+            QString vid = QCoreApplication::applicationDirPath() +
+                          "/../testdata/films/apple.mp4";
+            if (QFile::exists(vid)) {
+                HoverPreview hp(&host);
+                hp.showVideo(vid, QPoint(100, 100));
+                pumpUntil([&] { return hp.mpv()->duration() > 0; }, 10000);
+                hp.mpv()->seekFraction(0.5);
+                pumpUntil([&] { return hp.mpv()->position() > 4; }, 5000);
+                hp.mpv()->togglePause();
+                pumpUntil([] { return false; }, 400);
+                double mid = hp.mpv()->position();
+                hp.altWheel(120, false); // wheel up
+                bool wentBack = pumpUntil(
+                    [&] { return hp.mpv()->position() < mid - 0.5; }, 5000);
+                double back = hp.mpv()->position();
+                hp.altWheel(-120, false); // wheel down
+                bool wentFwd = pumpUntil(
+                    [&] { return hp.mpv()->position() > back + 0.5; }, 5000);
+                printf("[alt-wheel] mid=%.2f back=%.2f fwd=%.2f\n",
+                       mid, back, hp.mpv()->position());
+                check(wentBack && wentFwd, "alt-wheel up back, down advance");
+                hp.closePreview();
+            }
+            v.navigate(trashFiles);
+            pumpUntil([&] { return v.dir() == trashFiles; }, 5000);
             // Conflict: original exists + broken symlink at (2)
             write(trashFiles + "/conf.txt", "new");
             mkTrash("conf.txt", tmp.path() + "/orig/conf.txt");
