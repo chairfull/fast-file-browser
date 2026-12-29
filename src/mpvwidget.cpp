@@ -3,6 +3,7 @@
 #include <mpv/render.h>
 #include <QMetaObject>
 #include <QPainter>
+#include <QElapsedTimer>
 #include <QtGlobal>
 #include <cstring>
 #include <QSettings>
@@ -107,8 +108,10 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     // Memory/thread caps: split view already duplicates entries/
     // thumbs per pane; uncapped decoder threads (all cores) + default
     // demuxer cache (~150MB) on top made big videos die in split
-    // while playing fine unsplit. 2 decode threads, 32MB cache.
-    api()->set_option_string(m_mpv, "vd-lavc-threads", "2");
+    // while playing fine unsplit. 4 decode threads (2 starved 1080p+
+    // software decode on the 6-core FX-6300; browser uses HW decode),
+    // 32MB cache.
+    api()->set_option_string(m_mpv, "vd-lavc-threads", "4");
     api()->set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
     api()->set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
     api()->set_option_string(m_mpv, "framedrop", "vo");
@@ -119,6 +122,14 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     api()->set_option_string(m_mpv, "correct-downscaling", "no");
     api()->set_option_string(m_mpv, "input-default-bindings", "no");
     api()->set_option_string(m_mpv, "config", "no");
+    // Debug: PHOTON_MPV_OPTS="k=v,k2=v2" overrides for A/B tests.
+    for (const QString &kv :
+         qEnvironmentVariable("PHOTON_MPV_OPTS").split(',', Qt::SkipEmptyParts)) {
+        int eq = kv.indexOf('=');
+        if (eq > 0)
+            api()->set_option_string(m_mpv, kv.left(eq).toUtf8().constData(),
+                                     kv.mid(eq + 1).toUtf8().constData());
+    }
     if (api()->initialize(m_mpv) < 0) { api()->destroy(m_mpv); m_mpv = nullptr; return; }
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_API_TYPE, const_cast<char *>(MPV_RENDER_API_TYPE_SW)},
@@ -177,7 +188,7 @@ void MpvWidget::renderFrame() {
     // (mpv scales into this buffer on the GUI thread) and even-sized:
     // odd targets made mpv's scaler crop round past the frame
     // (mp_image_crop assert, 2026-12-24 hover crash).
-    QSize renderSize = renderSizeFor(size(), m_rot);
+    QSize renderSize = renderSizeFor(size(), m_rot, QSize(m_vw, m_vh));
     if (m_frame.size() != renderSize)
         m_frame = QImage(renderSize, QImage::Format_RGB32);
     int dims[2] = {renderSize.width(), renderSize.height()};
@@ -189,17 +200,66 @@ void MpvWidget::renderFrame() {
         {MPV_RENDER_PARAM_SW_POINTER, m_frame.bits()},
         {MPV_RENDER_PARAM_INVALID, nullptr},
     };
+    QElapsedTimer rt; rt.start();
     api()->render_context_render(m_render, params);
+    if (qEnvironmentVariableIsSet("PHOTON_MPV_STATS")) {
+        qint64 now = rt.nsecsElapsed();
+        m_statRenderNs += now;
+        static QElapsedTimer clock = [] { QElapsedTimer t; t.start(); return t; }();
+        qint64 t = clock.nsecsElapsed();
+        if (m_statLastNs) {
+            qint64 iv = t - m_statLastNs;
+            m_statIntervalNs += iv;
+            m_statMaxIntervalNs = qMax(m_statMaxIntervalNs, iv);
+        }
+        m_statLastNs = t;
+        if (++m_statFrames >= 60) {
+            fprintf(stderr,
+                "[mpv] frames %d render %.2fms paint %.2fms interval "
+                "avg %.2fms max %.2fms size %dx%d\n",
+                m_statFrames,
+                m_statRenderNs / 1e6 / m_statFrames,
+                m_statPaintNs / 1e6 / m_statFrames,
+                m_statIntervalNs / 1e6 / qMax(1, m_statFrames - 1),
+                m_statMaxIntervalNs / 1e6,
+                renderSize.width(), renderSize.height());
+            m_statRenderNs = m_statPaintNs = m_statIntervalNs = 0;
+            m_statMaxIntervalNs = 0; m_statFrames = 0;
+        }
+    }
     if (!m_frameReady) { m_frameReady = true; emit frameReady(); }
     update();
 }
 
 void MpvWidget::paintEvent(QPaintEvent *) {
+    QElapsedTimer pt; pt.start();
     QPainter p(this);
     // transparent: backdrop shows through
     if (m_frame.isNull()) return;
     QImage img = m_frame;
     if (m_invert) { img = img.copy(); img.invertPixels(); }
+    // Fast path (normal playback): no transform stack, plain blit.
+    if (m_zoom == 1.0 && m_rot == 0 && !m_flipH && !m_flipV &&
+        m_pan.isNull() && m_vw > 0 && m_vh > 0) {
+        double va = double(m_vw) / m_vh;
+        QSizeF dest = double(width()) / height() > va
+            ? QSizeF(height() * va, height())
+            : QSizeF(width(), width() / va);
+        QRectF src(0, 0, img.width(), img.height());
+        if (double(img.width()) / img.height() > va) {
+            double w = img.height() * va;
+            src = QRectF((img.width() - w) / 2, 0, w, img.height());
+        } else if (double(img.width()) / img.height() < va) {
+            double h = img.width() / va;
+            src = QRectF(0, (img.height() - h) / 2, img.width(), h);
+        }
+        p.drawImage(QRectF((width() - dest.width()) / 2,
+                           (height() - dest.height()) / 2,
+                           dest.width(), dest.height()), img, src);
+        if (qEnvironmentVariableIsSet("PHOTON_MPV_STATS"))
+            m_statPaintNs += pt.nsecsElapsed();
+        return;
+    }
     p.translate(width() / 2.0 + m_pan.x(), height() / 2.0 + m_pan.y());
     p.scale(m_zoom, m_zoom);
     p.rotate(m_rot * 90);
@@ -229,6 +289,8 @@ void MpvWidget::paintEvent(QPaintEvent *) {
     }
     p.drawImage(QRectF(-dest.width() / 2, -dest.height() / 2,
                        dest.width(), dest.height()), img, src);
+    if (qEnvironmentVariableIsSet("PHOTON_MPV_STATS"))
+        m_statPaintNs += pt.nsecsElapsed();
 }
 
 void MpvWidget::handleEvents() {

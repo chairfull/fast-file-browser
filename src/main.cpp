@@ -187,6 +187,16 @@ static bool isInTrashPath(const QString &path) {
     QString clean = QDir::cleanPath(path);
     QString trash = photonTrashFilesDir();
     if (clean == trash || clean.startsWith(trash + "/")) return true;
+    // Volume trash ($topdir/.Trash-$uid/files): moveToTrash lands
+    // there for other mounts; treat as Trash too.
+    const QStringList seg = clean.split('/');
+    for (int i = 0; i + 1 < seg.size(); ++i) {
+        const QString uid = seg[i].mid(7);
+        bool digits = !uid.isEmpty();
+        for (QChar c : uid) digits = digits && c.isDigit();
+        if (seg[i].startsWith(".Trash-") && seg[i + 1] == "files" && digits)
+            return true;
+    }
     QString canon = canonicalPrefixPath(clean);
     QString canonTrash = canonicalPrefixPath(trash);
     return canon == canonTrash || canon.startsWith(canonTrash + "/");
@@ -7289,12 +7299,12 @@ protected:
         // would make that atomic repaint the new lag.
         QRect clip = ev->rect();
         QColor bg = palette().base().color();
-        if (isInTrash(m_dir)) { // pastel red, blended with theme
+        if (isInTrash(m_dir)) { // pronounced red, blended with theme
             bool dark = bg.lightness() < 128;
-            QColor red = dark ? QColor(120, 40, 44) : QColor(248, 205, 205);
-            bg = QColor((bg.red() * 3 + red.red()) / 4,
-                        (bg.green() * 3 + red.green()) / 4,
-                        (bg.blue() * 3 + red.blue()) / 4);
+            QColor red = dark ? QColor(140, 42, 48) : QColor(244, 165, 165);
+            bg = QColor((bg.red() * 45 + red.red() * 55) / 100,
+                        (bg.green() * 45 + red.green() * 55) / 100,
+                        (bg.blue() * 45 + red.blue() * 55) / 100);
         }
         p.fillRect(clip, bg);
         int first = 0, last = 0;
@@ -7578,7 +7588,7 @@ protected:
                            Qt::AlignVCenter | Qt::AlignRight,
                            e.isDir
                                ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(QLocale().toString(e.dirCount)))
-                               : m_showSize ? entrySizeText(e) : "QTabWidget::pane{border:2px solid transparent;}");
+                               : m_showSize ? entrySizeText(e) : "");
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            entryDateText(e));
@@ -9411,6 +9421,26 @@ private:
         if (target != m_dropTarget) { m_dropTarget = target; update(); }
     }
     void dragLeaveEvent(QDragLeaveEvent *) override { m_dragScroll.stop(); m_dropTarget = -1; update(); }
+    // Drop on Trash = trash it (moveToTrash writes .trashinfo);
+    // pastePaths refuses Trash dests, which made this a silent no-op.
+    QStringList m_lastTrashed;
+    void trashPaths(const QStringList &paths) {
+        int done = 0, skipped = 0;
+        m_lastTrashed.clear();
+        for (const QString &p : paths) {
+            if (isInTrashPath(p)) { ++skipped; continue; } // already there
+            QString trashed;
+            if (QFile::moveToTrash(p, &trashed)) {
+                ++done; m_lastTrashed << trashed;
+            } else ++skipped;
+            invalidateListingCache(QFileInfo(p).absolutePath());
+        }
+        invalidateListingCache(trashFilesDir());
+        invalidateIndex();
+        if (isInTrash(m_dir)) refresh();
+        emit status(skipped ? QString("Trashed %1, skipped %2").arg(done).arg(skipped)
+                            : QString("Trashed %1").arg(done));
+    }
     void dropEvent(QDropEvent *ev) override {
         m_dragScroll.stop();
         QStringList paths;
@@ -9421,6 +9451,12 @@ private:
         if (i >= 0 && m_entries[i].isDir && !paths.contains(m_entries[i].path))
             dest = m_entries[i].path;
         m_dropTarget = -1;
+        if (!paths.isEmpty() && isInTrash(dest)) {
+            trashPaths(paths);
+            ev->setDropAction(Qt::MoveAction);
+            ev->accept();
+            return;
+        }
         if (!paths.isEmpty()) {
             invalidateListingCache(dest);
             for (const QString &p : paths) invalidateListingCache(QFileInfo(p).absolutePath());
@@ -9928,6 +9964,16 @@ public:
     void restoreSel() { restoreSelected(); }
     void deleteSel() { deleteSelected(); }
     void emptyTrashNow() { emptyTrash(); }
+    QStringList dropForTest(const QStringList &paths) {
+        QMimeData mime;
+        QList<QUrl> urls;
+        for (const QString &p : paths) urls << QUrl::fromLocalFile(p);
+        mime.setUrls(urls);
+        QDropEvent ev(QPointF(width() - 20, height() - 20),
+                      Qt::MoveAction, &mime, Qt::LeftButton, Qt::NoModifier);
+        dropEvent(&ev);
+        return m_lastTrashed;
+    }
     static QString trashOrig(const QString &p) { return trashOriginalPath(p); }
     void focusHovered() {
         if (m_preview->isVisible() && !m_folderPreviewDir.isEmpty() &&
@@ -11537,8 +11583,8 @@ public:
                 });
                 menu.addSeparator();
             }
-            menu.addSection("Sort by");
-            auto *group = new QActionGroup(&menu);
+            QMenu *sortMenu = menu.addMenu("Sort by");
+            auto *group = new QActionGroup(sortMenu);
             const QVector<QPair<QString, FileView::SortMode>> modes = {
                 {"Name (A\u2192Z)", FileView::SortMode::Name},
                 {"Name (Z\u2192A)", FileView::SortMode::NameDesc},
@@ -11549,39 +11595,44 @@ public:
                 {"Type / extension", FileView::SortMode::Type},
             };
             for (auto &m : modes) {
-                QAction *a = menu.addAction(m.first);
+                QAction *a = sortMenu->addAction(m.first);
                 a->setCheckable(true);
                 a->setChecked(v->sortMode() == m.second);
                 group->addAction(a);
                 connect(a, &QAction::triggered, this, [v, m] { v->setSortMode(m.second, v->dirsFirst()); });
             }
-            menu.addSeparator();
-            QAction *dirs = menu.addAction("Folders first");
+            sortMenu->addSeparator();
+            QAction *dirs = sortMenu->addAction("Folders first");
             dirs->setCheckable(true);
             dirs->setChecked(v->dirsFirst());
             connect(dirs, &QAction::toggled, this, [v](bool on) { v->setSortMode(v->sortMode(), on); });
-            menu.addSection("Show");
-            QAction *hidF = menu.addAction("Hidden files");
+            QMenu *showMenu = menu.addMenu("Show");
+            QAction *hidF = showMenu->addAction("Hidden files");
             hidF->setCheckable(true); hidF->setChecked(v->showHiddenFiles());
             connect(hidF, &QAction::toggled, this, [v](bool on) { v->setShowHiddenFiles(on); });
-            QAction *hidD = menu.addAction("Hidden folders");
+            QAction *hidD = showMenu->addAction("Hidden folders");
             hidD->setCheckable(true); hidD->setChecked(v->showHiddenFolders());
             connect(hidD, &QAction::toggled, this, [v](bool on) { v->setShowHiddenFolders(on); });
             const char *catNames[5] = {"Folders", "Images", "Videos", "Audio", "Files"};
             for (int c = 0; c < 5; ++c) {
-                QAction *a = menu.addAction(catNames[c]);
+                QAction *a = showMenu->addAction(catNames[c]);
                 a->setCheckable(true);
                 a->setChecked(v->categoryVisible(c));
                 connect(a, &QAction::toggled, this, [v, c](bool on) { v->setCategory(c, on); });
             }
             menu.addSeparator();
-            QAction *idxAct = menu.addAction("🧠 Index this folder");
-            idxAct->setCheckable(true);
-            idxAct->setChecked(folderIndexingAllowed(v->dir()));
-            connect(idxAct, &QAction::toggled, this, [v](bool on) {
-                setFolderIndexingAllowed(v->dir(), on);
-                if (on) v->indexTree(); else v->stopIndexing();
-            });
+            if (FileView::isInTrash(v->dir())) {
+                // No indexing Trash (packs/orphans); Empty instead.
+                menu.addAction("Empty Trash", this, [v] { v->emptyTrashNow(); });
+            } else {
+                QAction *idxAct = menu.addAction("🧠 Index this folder");
+                idxAct->setCheckable(true);
+                idxAct->setChecked(folderIndexingAllowed(v->dir()));
+                connect(idxAct, &QAction::toggled, this, [v](bool on) {
+                    setFolderIndexingAllowed(v->dir(), on);
+                    if (on) v->indexTree(); else v->stopIndexing();
+                });
+            }
             {
                 QAction *rootAct = menu.addAction("👤 Face destination root");
                 rootAct->setCheckable(true);
@@ -11958,7 +12009,9 @@ public:
                 QString(active
                     ? "QTabWidget::pane{border:2px solid palette(highlight);}"
                       "QTabBar::tab:selected{background:palette(highlight);color:palette(highlighted-text);font-weight:bold;}"
-                    : ""));
+                    // Reserve the same 2px: no border on the inactive
+                    // pane shifted its icons up 2px until selected.
+                    : "QTabWidget::pane{border:2px solid transparent;}"));
             tw->setToolTip(QString());
         }
         if (!view()) return;
@@ -14631,6 +14684,25 @@ int main(int argc, char **argv) {
             check(QFile::exists(tmp.path() + "/orig/a=b c.txt") &&
                   !QFile::exists(trashInfo + "/a=b c.txt.trashinfo"),
                   "restore =/space file, info removed");
+            // Drag-drop onto Trash pane: trashes with .trashinfo,
+            // not a paste-orphan / silent refusal.
+            write(tmp.path() + "/orig/dropme.txt", "drop");
+            // moveToTrash may land in the volume trash (src on /tmp),
+            // not home Trash; either way .trashinfo must point home.
+            QStringList dropped = v.dropForTest({tmp.path() + "/orig/dropme.txt"});
+            check(!QFile::exists(tmp.path() + "/orig/dropme.txt") &&
+                  dropped.size() == 1 && QFile::exists(dropped.first()) &&
+                  FileView::trashOrig(dropped.first()) ==
+                      tmp.path() + "/orig/dropme.txt",
+                  "drop on Trash trashes with .trashinfo");
+            // Dropping an already-trashed item: no-op, stays put.
+            if (dropped.size() == 1) {
+                v.dropForTest({dropped.first()});
+                check(QFile::exists(dropped.first()) &&
+                      FileView::trashOrig(dropped.first()) ==
+                          tmp.path() + "/orig/dropme.txt",
+                      "drop already-trashed item is a no-op");
+            }
             // Conflict: original exists + broken symlink at (2)
             write(trashFiles + "/conf.txt", "new");
             mkTrash("conf.txt", tmp.path() + "/orig/conf.txt");

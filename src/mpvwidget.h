@@ -22,9 +22,15 @@ public:
     static void rememberDims(const QString &path, QSize d);
     // SW render target: unrotated dims, capped, even (chroma-subsampled
     // scaler crop rects round up past odd targets -> mp_image_crop assert).
-    static QSize renderSizeFor(QSize widget, int rot90) {
+    static QSize renderSizeFor(QSize widget, int rot90,
+                               QSize video = QSize()) {
         QSize s = (rot90 % 2) ? QSize(widget.height(), widget.width())
                               : widget;
+        // Fit the video aspect inside the widget: rendering the full
+        // widget rect baked letterbox bars in, then paint cropped and
+        // scaled a second time. Aspect-fit = one scale, fewer pixels.
+        if (!video.isEmpty())
+            s = video.scaled(s, Qt::KeepAspectRatio);
         const int kMaxRender = 1280;
         if (qMax(s.width(), s.height()) > kMaxRender)
             s = s.scaled(kMaxRender, kMaxRender, Qt::KeepAspectRatio);
@@ -79,4 +85,8 @@ private:
     double m_zoom = 1.0;
     QPoint m_pan;
     std::atomic<bool> m_renderQueued{false};
+    // PHOTON_DEBUG frame stats: render+paint cost vs frame interval.
+    qint64 m_statLastNs = 0, m_statRenderNs = 0, m_statPaintNs = 0;
+    qint64 m_statIntervalNs = 0, m_statMaxIntervalNs = 0;
+    int m_statFrames = 0;
 };
