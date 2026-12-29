@@ -1105,6 +1105,16 @@ struct PreviewPack {
         const QByteArray rec = makeRecord(fullKey, mtime, size, payload, &header);
         PackWriter::instance().enqueue(filePath(), fullKey, rec, header, mtime, size);
     }
+    static void appendAsyncPrefix(const QString &dir, const QString &pfx,
+                                  const QString &name, qint64 mtime,
+                                  qint64 size, const QByteArray &payload) {
+        if (!g_sidecarEnabled || payload.isEmpty()) return;
+        const QByteArray fullKey = (pfx + name).toUtf8();
+        int header = 0;
+        const QByteArray rec = makeRecord(fullKey, mtime, size, payload, &header);
+        PackWriter::instance().enqueue(dir + "/" + kPackName, fullKey, rec,
+                                       header, mtime, size);
+    }
     static void appendAsyncTo(const QString &dir, const QString &file, const QString &name,
                               qint64 mtime, qint64 size, const QByteArray &payload) {
         if (!g_sidecarEnabled || payload.isEmpty()) return;
@@ -3478,19 +3488,31 @@ static inline void hsvOf(QRgb px, float &h, float &sat, float &v) {
 static QVector<float> colorHistogram(const QImage &img) {
     QVector<float> hist(16, 0.0f); // 15 = transparent fraction
     if (img.isNull()) return hist;
-    QImage small = img.scaled(48, 48, Qt::IgnoreAspectRatio, Qt::FastTransformation);
-    if (small.format() != QImage::Format_ARGB32 &&
-        small.format() != QImage::Format_RGB32)
-        small = small.convertToFormat(QImage::Format_ARGB32);
+    QImage src = img;
+    if (src.format() != QImage::Format_ARGB32 &&
+        src.format() != QImage::Format_RGB32 &&
+        src.format() != QImage::Format_ARGB32_Premultiplied)
+        src = src.convertToFormat(QImage::Format_ARGB32);
+    const bool premult = src.format() == QImage::Format_ARGB32_Premultiplied;
+    // Strided sample ~48x48 straight from the thumb: scaled(48,48)
+    // allocated + resampled every image (161ms of colour-first x2000).
+    const int nx = qMin(48, src.width()), ny = qMin(48, src.height());
     float total = 0, transp = 0;
-    for (int y = 0; y < small.height(); ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
-        for (int x = 0; x < small.width(); ++x) {
-            float a = qAlpha(line[x]) / 255.0f;
+    for (int j = 0; j < ny; ++j) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(
+            src.constScanLine((2 * j + 1) * src.height() / (2 * ny)));
+        for (int i = 0; i < nx; ++i) {
+            QRgb px = line[(2 * i + 1) * src.width() / (2 * nx)];
+            int a8 = qAlpha(px);
+            float a = a8 / 255.0f;
             transp += 1.0f - a;
             if (a < 0.05f) continue; // transparent: no colour
+            if (premult && a8 < 255) // match old unpremultiplying convert
+                px = qRgb(qMin(255, qRed(px) * 255 / a8),
+                          qMin(255, qGreen(px) * 255 / a8),
+                          qMin(255, qBlue(px) * 255 / a8));
             float h, sat, v;
-            hsvOf(line[x], h, sat, v);
+            hsvOf(px, h, sat, v);
             int bucket;
             if (v < 0.14f) bucket = 13;                    // black
             else if (sat < 0.16f) bucket = v > 0.85f ? 14 : 12; // white / grey
@@ -3500,7 +3522,7 @@ static QVector<float> colorHistogram(const QImage &img) {
         }
     }
     if (total) for (int i = 0; i < 15; ++i) hist[i] /= total;
-    hist[15] = transp / float(small.width() * small.height());
+    hist[15] = transp / float(nx * ny);
     return hist;
 }
 static float colorMatchScore(const QVector<float> &hist, int bucket) {
@@ -3545,38 +3567,43 @@ struct ImageStats {
 static ImageStats imageStats(const QImage &img) {
     ImageStats st;
     if (img.isNull()) return st;
-    QImage small = img.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::FastTransformation);
-    if (small.format() != QImage::Format_RGB32 &&
-        small.format() != QImage::Format_ARGB32)
-        small = small.convertToFormat(QImage::Format_RGB32);
+    QImage src = img;
+    if (src.format() != QImage::Format_RGB32 &&
+        src.format() != QImage::Format_ARGB32 &&
+        src.format() != QImage::Format_ARGB32_Premultiplied)
+        src = src.convertToFormat(QImage::Format_RGB32);
+    // Strided ~64x64 sample, no scaled() alloc (see colorHistogram).
+    // Premultiplied rgb read raw = old convert-to-RGB32 semantics.
+    const int nx = qMin(64, src.width()), ny = qMin(64, src.height());
     int total = 0, skin = 0, green = 0, sky = 0, skyTotal = 0;
     double brightSum = 0;
     float lum[64 * 64];
-    for (int y = 0; y < 64; ++y) {
-        const QRgb *line = reinterpret_cast<const QRgb *>(small.constScanLine(y));
-        for (int x = 0; x < 64; ++x) {
+    for (int j = 0; j < ny; ++j) {
+        const QRgb *line = reinterpret_cast<const QRgb *>(
+            src.constScanLine((2 * j + 1) * src.height() / (2 * ny)));
+        for (int i = 0; i < nx; ++i) {
             float h, sat, v;
-            hsvOf(line[x], h, sat, v);
+            hsvOf(line[(2 * i + 1) * src.width() / (2 * nx)], h, sat, v);
             float hueDeg = h * 360.0f;
             if (hueDeg >= 5 && hueDeg <= 45 && sat >= 0.15f && sat <= 0.65f && v >= 0.35f) ++skin;
             if (hueDeg >= 60 && hueDeg <= 170 && sat > 0.25f && v > 0.15f) ++green;
-            if (y < 32) { ++skyTotal; if (hueDeg >= 185 && hueDeg <= 255 && sat > 0.2f && v > 0.3f) ++sky; }
+            if (j < ny / 2) { ++skyTotal; if (hueDeg >= 185 && hueDeg <= 255 && sat > 0.2f && v > 0.3f) ++sky; }
             brightSum += v;
-            lum[y * 64 + x] = v;
+            lum[j * nx + i] = v;
             ++total;
         }
     }
     int edges = 0;
-    for (int y = 0; y < 63; ++y)
-        for (int x = 0; x < 63; ++x) {
-            float d = qAbs(lum[y * 64 + x] - lum[y * 64 + x + 1]) +
-                      qAbs(lum[y * 64 + x] - lum[(y + 1) * 64 + x]);
+    for (int j = 0; j + 1 < ny; ++j)
+        for (int i = 0; i + 1 < nx; ++i) {
+            float d = qAbs(lum[j * nx + i] - lum[j * nx + i + 1]) +
+                      qAbs(lum[j * nx + i] - lum[(j + 1) * nx + i]);
             if (d > 0.35f) ++edges;
         }
     st.skin = float(skin) / total;
     st.green = float(green) / total;
     st.sky = skyTotal ? float(sky) / skyTotal : 0;
-    st.edge = float(edges) / (63 * 63);
+    st.edge = (nx > 1 && ny > 1) ? float(edges) / ((nx - 1) * (ny - 1)) : 0;
     st.bright = float(brightSum / total);
     st.known = true;
     return st;
@@ -3624,7 +3651,9 @@ struct Entry {
     // (shadow text): paint was 30ms/frame on FX-6300, mostly 6x
     // shadow drawText + smooth scale + rounded clip per cell.
     mutable QPixmap cellCache, labelCache;
-    mutable QString cellCacheKey, labelCacheKey;
+    mutable quint64 cellCacheKey = 0, labelCacheKey = 0;
+    mutable QString dirCountCache;
+    mutable int dirCountCacheVal = -2;
     mutable int adultCache = -1;
     // Filter metadata, computed once per entry.
     QString filterNameLower, filterPathLower, filterExtLower;
@@ -5268,7 +5297,7 @@ public:
         m_embPool.setMaxThreadCount(1);
         m_facePool.setMaxThreadCount(1); // low priority, after CLIP/DINO
         m_textPool.setMaxThreadCount(1); // search/filter query embeddings
-        m_queryPool.setMaxThreadCount(2); // off-thread search/filter scoring
+        m_queryPool.setMaxThreadCount(4); // user-initiated scoring burst
         m_colorTimer.setSingleShot(true);
         m_colorTimer.setInterval(16); // coalesce hue-strip / amount drags
         connect(&m_colorTimer, &QTimer::timeout, this, [this] { applyFilters(); });
@@ -6327,14 +6356,15 @@ public:
     static bool ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbImages,
                                   QHash<QString, PreviewPack> &packCache,
                                   QImage *imgOut = nullptr,
-                                  bool needStats = true) {
+                                  bool needStats = true,
+                                  bool allowWrite = true) {
         if (e.colorKnown && (!needStats || e.stats.known)) {
             if (imgOut) *imgOut = thumbImages.value(e.path);
             return true;
         }
-        QImage img = thumbImages.value(e.path);
-        if (img.isNull()) {
-            const QString dir = QFileInfo(e.path).absolutePath();
+        const QString dir = QFileInfo(e.path).absolutePath();
+        const QString name = QFileInfo(e.path).fileName();
+        auto packFor = [&]() -> PreviewPack & {
             auto it = packCache.find(dir);
             if (it == packCache.end()) {
                 PreviewPack pack;
@@ -6342,12 +6372,46 @@ public:
                 if (packCache.size() >= 64) packCache.clear();
                 it = packCache.insert(dir, pack);
             }
-            img = it->readThumb(QFileInfo(e.path).fileName(), e.mtime, e.size);
+            return it.value();
+        };
+        // hist: record (16 floats, +5 stats when known) beats decoding
+        // the pack thumb + histogram on every restart's colour-first.
+        if (!imgOut && !e.colorKnown) {
+            QByteArray raw = packFor().readRawAs("hist:", name, e.mtime, e.size);
+            if (raw.size() == 16 * 4 || raw.size() == 21 * 4) {
+                const float *f = reinterpret_cast<const float *>(raw.constData());
+                bool sane = true;
+                for (int i = 0; i < raw.size() / 4; ++i)
+                    if (!(f[i] >= -0.01f && f[i] <= 1.01f)) sane = false;
+                if (sane) {
+                    e.colorHist = QVector<float>(f, f + 16);
+                    e.colorKnown = true;
+                    if (raw.size() == 21 * 4) {
+                        e.stats = {f[16], f[17], f[18], f[19], f[20], true};
+                        return true;
+                    }
+                    if (!needStats) return true;
+                }
+            }
         }
+        QImage img = thumbImages.value(e.path);
+        if (img.isNull())
+            img = packFor().readThumb(name, e.mtime, e.size);
         if (img.isNull()) return false;
         if (!e.colorKnown) e.colorHist = colorHistogram(img);
         if (needStats && !e.stats.known) e.stats = imageStats(img);
         e.colorKnown = true;
+        if (allowWrite && !isInTrashPath(dir)) {
+            QVector<float> rec = e.colorHist;
+            if (e.stats.known)
+                rec += {e.stats.skin, e.stats.green, e.stats.sky,
+                        e.stats.edge, e.stats.bright};
+            if (rec.size() == 16 || rec.size() == 21)
+                PreviewPack::appendAsyncPrefix(
+                    dir, "hist:", name, e.mtime, e.size,
+                    QByteArray(reinterpret_cast<const char *>(rec.constData()),
+                               rec.size() * 4));
+        }
         if (imgOut) *imgOut = img;
         return true;
     }
@@ -6456,16 +6520,48 @@ public:
         const QVector<float> simDino = m_simDino, simClip = m_simClip;
         const QString simRefPath = m_simRefPath;
         const QHash<QString, int> dupGroup = m_dupGroup;
+        const bool searchMode = m_searchMode;
         QHash<QString, SimDesc> simCache = m_simCache;
         filtDbg();
         m_queryPool.start([this, gen, spec, semEmb, semPending, base, thumbImages,
                            colorBucket, colorMinFrac, colorName, filterQuery,
                            simActive, simDesc, simDino, simClip, simRefPath,
-                           dupGroup, simCache]() mutable {
+                           dupGroup, simCache, searchMode]() mutable {
             const QStringList &tokens = spec.tokens;
             const QStringList &tagTokens = spec.tagTokens;
             const QVector<FilterToken> compiledTokens = compileFilterTokens(tokens);
             QHash<QString, PreviewPack> packCache;
+            // Colour/tag first-run over 2000 entries was one sequential
+            // pack-decode+histogram pass (565ms FX-6300). Precompute in
+            // parallel chunks; scoring below then hits colorKnown.
+            if ((colorBucket >= 0 || !tagTokens.isEmpty()) && !simActive) {
+                base.detach(); // chunk threads write entries: no COW race
+                const bool needStats = !tagTokens.isEmpty();
+                const int nChunks = qBound(1, int(base.size()) / 128, 4);
+                std::atomic<int> nextChunk{0};
+                auto work = [&] {
+                    QHash<QString, PreviewPack> localPacks;
+                    for (int c = nextChunk.fetch_add(1); c < nChunks;
+                         c = nextChunk.fetch_add(1)) {
+                        int lo = int(qint64(base.size()) * c / nChunks);
+                        int hi = int(qint64(base.size()) * (c + 1) / nChunks);
+                        for (int i = lo; i < hi; ++i) {
+                            if (gen != m_filterGen.load()) return;
+                            Entry &e = base[i];
+                            if (e.kind != Kind::Image && e.kind != Kind::Video)
+                                continue;
+                            if (!e.colorKnown || (needStats && !e.stats.known))
+                                ensureColorWorker(e, thumbImages, localPacks,
+                                                  nullptr, needStats,
+                                                  !searchMode);
+                        }
+                    }
+                };
+                std::vector<std::thread> threads;
+                for (int t = 1; t < nChunks; ++t) threads.emplace_back(work);
+                work();
+                for (auto &th : threads) th.join();
+            }
             QHash<QString, SimDesc> newSimDescs;
             struct Scored { float score; int index; };
             QVector<Scored> hits;
@@ -6491,7 +6587,7 @@ public:
                 }
                 for (const QString &tag : tagTokens) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) { score = -1; break; }
-                    if (!ensureColorWorker(e, thumbImages, packCache)) { score = -1; break; }
+                    if (!ensureColorWorker(e, thumbImages, packCache, nullptr, true, !searchMode)) { score = -1; break; }
                     float ts = tagScore(e.stats, tag);
                     if (ts < 0.08f) { score = -1; break; }
                     score = tokens.isEmpty() && colorBucket < 0 ? ts * 1000.0f : score + ts * 500.0f;
@@ -6512,10 +6608,10 @@ public:
                         SimDesc desc;
                         if (cit != simCache.constEnd()) {
                             desc = cit.value();
-                            if (!e.colorKnown) ensureColorWorker(e, thumbImages, packCache, nullptr, false);
+                            if (!e.colorKnown) ensureColorWorker(e, thumbImages, packCache, nullptr, false, !searchMode);
                         } else {
                             QImage img;
-                            if (!ensureColorWorker(e, thumbImages, packCache, &img, false) ||
+                            if (!ensureColorWorker(e, thumbImages, packCache, &img, false, !searchMode) ||
                                 img.isNull())
                                 continue;
                             desc = simDescriptor(img, e.colorHist);
@@ -6537,7 +6633,7 @@ public:
                 } else if (spec.semExplicit) continue;
                 if (colorBucket >= 0) {
                     if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
-                    if (!ensureColorWorker(e, thumbImages, packCache, nullptr, false)) {
+                    if (!ensureColorWorker(e, thumbImages, packCache, nullptr, false, !searchMode)) {
                         // Transparent: no cached thumb yet -- decode
                         // check directly (alpha-capable sources only).
                         if (colorBucket != 15 || e.kind != Kind::Image ||
@@ -7242,10 +7338,9 @@ protected:
                     // smooth scale + rounded clip + shadow text was
                     // 30ms/frame on the FX-6300.
                     const bool blur = g_blurAdult && entryAdultBlur(e);
-                    QString key = QString::number(e.thumb.cacheKey()) +
-                        QChar(0x1f) + QString::number(int(e.kind)) +
-                        (e.isDir ? "d" : "") + (blur ? "b" : "") +
-                        (g_thumbSmooth ? "s" : "");
+                    quint64 key = quint64(e.thumb.cacheKey()) * 1315423911u +
+                        quint64(int(e.kind)) + (e.isDir ? 0x100 : 0) +
+                        (blur ? 0x200 : 0) + (g_thumbSmooth ? 0x400 : 0);
                     if (e.cellCacheKey != key || e.cellCache.isNull()) {
                         QPixmap cell(150, 118);
                         cell.fill(Qt::transparent);
@@ -7374,11 +7469,15 @@ protected:
                 bool sel = m_selection.contains(i);
                 QString meta;
                 if (e.isDir || m_showSize) { // folder count always shown
-                    if (e.isDir)
-                        meta = e.dirCount < 0 ? "…"
-                             : e.dirCount >= 100000 ? "100k+ files"
-                             : QString("%1 file%2").arg(QLocale().toString(e.dirCount)).arg(e.dirCount == 1 ? "" : "s");
-                    else meta = entrySizeText(e);
+                    if (e.isDir) {
+                        if (e.dirCountCacheVal != e.dirCount) {
+                            e.dirCountCacheVal = e.dirCount;
+                            e.dirCountCache = e.dirCount < 0 ? "…"
+                                : e.dirCount >= 100000 ? "100k+ files"
+                                : QString("%1 file%2").arg(QLocale().toString(e.dirCount)).arg(e.dirCount == 1 ? "" : "s");
+                        }
+                        meta = e.dirCountCache;
+                    } else meta = entrySizeText(e);
                 }
                 QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
@@ -7386,11 +7485,11 @@ protected:
                 QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : !g_iconsEnabled ? QColor(255, 255, 255, 255)
                     : QColor(255, 255, 255, e.isDir ? 230 : 180);
-                QString lkey = displayName(e) + QChar(0x1f) + meta +
-                    QChar(0x1f) + QString::number(nameFg.rgba()) +
-                    QChar(0x1f) + QString::number(metaFg.rgba()) +
-                    QChar(0x1f) + p.font().family() +
-                    QString::number(p.font().pointSizeF());
+                quint64 lkey = qHash(displayName(e)) * 1099511628211ULL ^
+                    qHash(meta) ^ (quint64(nameFg.rgba()) << 32) ^
+                    metaFg.rgba() ^ quint64(r.width()) << 8 ^
+                    qHash(p.font().family()) ^
+                    quint64(p.font().pointSizeF() * 4);
                 if (e.labelCacheKey != lkey || e.labelCache.isNull()) {
                     QPixmap strip(r.width(), 15);
                     strip.fill(Qt::transparent);
@@ -10940,7 +11039,47 @@ public:
     // Palette above its button, clamped inside the app window
     // (button sits at the pane's right edge: unclamped it stuck
     // out of the window/screen and got cut off).
+    ColorPopup *ensureColorPopup() {
+        if (m_colorPopup) return m_colorPopup;
+        m_colorPopup = new ColorPopup(this);
+        connect(m_colorPopup, &ColorPopup::colorChosen, this,
+                [this](int bucket, const QString &name, const QColor &col) {
+                    m_colorBucket = bucket;
+                    m_colorName = name;
+                    m_colorBtn->setChecked(true);
+                    m_colorBtn->setText("🎨 " + name);
+                    QString css = bucket == 15
+                        ? QString("background:qconicalgradient(cx:0.5,cy:0.5,"
+                                  "stop:0 #fff,stop:0.25 #fff,stop:0.25 #bbb,"
+                                  "stop:0.5 #bbb,stop:0.5 #fff,stop:0.75 #fff,"
+                                  "stop:0.75 #bbb,stop:1 #bbb);color:#000;")
+                        : QString("background:%1;color:%2;")
+                              .arg(col.name(),
+                                   col.lightness() > 140 ? "#000" : "#fff");
+                    m_colorBtn->setStyleSheet(css);
+                    FileView *t = m_colorTarget ? m_colorTarget : view();
+                    t->setColorFilter(bucket, m_colorPopup->amount(), name);
+                    t->setPaneColorState(true, name, css);
+                });
+        connect(m_colorPopup, &ColorPopup::amountChanged, this, [this](float frac) {
+            if (m_colorBucket >= 0) (m_colorTarget ? m_colorTarget : view())
+                ->setColorFilter(m_colorBucket, frac, m_colorName);
+        });
+        connect(m_colorPopup, &ColorPopup::cleared, this,
+                [this] { clearColorFilter(); });
+        return m_colorPopup;
+    }
+    TerminalPanel *ensureTerminal() {
+        if (!m_terminal) {
+            m_terminal = new TerminalPanel(this);
+            m_terminal->setMinimumHeight(180);
+            m_vsplit->addWidget(m_terminal);
+            m_vsplit->setStretchFactor(0, 1);
+        }
+        return m_terminal;
+    }
     void showColorPopup(QWidget *anchor) {
+        ensureColorPopup();
         QSize sz = m_colorPopup->sizeHint();
         m_colorPopup->resize(sz);
         QPoint pos = anchor->mapToGlobal(QPoint(0, -sz.height()));
@@ -11120,6 +11259,7 @@ public:
         m_searchDebounce.setInterval(60);
         connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchDebounce.start(); });
         connect(&m_searchDebounce, &QTimer::timeout, this, [this] { view()->search(m_searchEdit->text()); });
+        dbgBoot("ctor searchEdit");
         m_filterEdit = new QLineEdit(this);
         m_filterEdit->setPlaceholderText("Filter (Ctrl+I): fruit apple · *.mp4 · type:video · size:>100mb");
         m_filterEdit->setMinimumWidth(240);
@@ -11143,10 +11283,10 @@ public:
                 v->setFilter(m_filterEdit2->text());
         });
         connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] { view()->setFocus(); });
+        dbgBoot("ctor filterEdits");
         m_colorBtn = new QPushButton("🎨 Colour", this);
         m_colorBtn->setCheckable(true);
         m_colorBtn->setToolTip("Filter/search by colour (palette + hue picker)");
-        m_colorPopup = new ColorPopup(this);
         connect(m_colorBtn, &QPushButton::clicked, this, [this] {
             if (m_colorBucket >= 0 && !m_colorBtn->isChecked()) {
                 clearColorFilter();
@@ -11155,31 +11295,8 @@ public:
             m_colorBtn->setChecked(m_colorBucket >= 0);
             showColorPopup(m_colorBtn);
         });
-        connect(m_colorPopup, &ColorPopup::colorChosen, this,
-                [this](int bucket, const QString &name, const QColor &col) {
-                    m_colorBucket = bucket;
-                    m_colorName = name;
-                    m_colorBtn->setChecked(true);
-                    m_colorBtn->setText("🎨 " + name);
-                    QString css = bucket == 15
-                        ? QString("background:qconicalgradient(cx:0.5,cy:0.5,"
-                                  "stop:0 #fff,stop:0.25 #fff,stop:0.25 #bbb,"
-                                  "stop:0.5 #bbb,stop:0.5 #fff,stop:0.75 #fff,"
-                                  "stop:0.75 #bbb,stop:1 #bbb);color:#000;")
-                        : QString("background:%1;color:%2;")
-                              .arg(col.name(),
-                                   col.lightness() > 140 ? "#000" : "#fff");
-                    m_colorBtn->setStyleSheet(css);
-                    FileView *t = m_colorTarget ? m_colorTarget : view();
-                    t->setColorFilter(bucket, m_colorPopup->amount(), name);
-                    t->setPaneColorState(true, name, css);
-                });
-        connect(m_colorPopup, &ColorPopup::amountChanged, this, [this](float frac) {
-            if (m_colorBucket >= 0) (m_colorTarget ? m_colorTarget : view())
-                ->setColorFilter(m_colorBucket, frac, m_colorName);
-        });
-        connect(m_colorPopup, &ColorPopup::cleared, this, [this] { clearColorFilter(); });
 
+        dbgBoot("ctor edits+colour");
         m_tabs = new QTabWidget(this);
         m_tabs2 = new QTabWidget(this);
         m_activeTabs = m_tabs;
@@ -11191,17 +11308,16 @@ public:
         m_paneSplit->addWidget(m_tabs);
         m_paneSplit->addWidget(m_tabs2);
 
-        m_terminal = new TerminalPanel(this);
-        m_terminal->setMinimumHeight(180);
         auto *vsplit = new QSplitter(Qt::Vertical, this);
+        m_vsplit = vsplit;
         vsplit->addWidget(m_paneSplit);
-        vsplit->addWidget(m_terminal);
         vsplit->setStretchFactor(0, 1);
         setCentralWidget(vsplit);
 
         // No bottom bar: search is a Ctrl+F popup, split/similarity
         // live in the top-right corner, RAM lives in the title,
         // status messages are gone.
+        dbgBoot("ctor terminal");
         m_filterEdit->hide();
         m_colorBtn->hide();
         m_searchPopup = new QFrame(this, Qt::Popup);
@@ -11215,6 +11331,7 @@ public:
             m_searchPopup->hide();
             if (view()) view()->setFocus();
         });
+        dbgBoot("ctor searchpopup");
         setStatusBar(nullptr);
         auto *memTimer = new QTimer(this);
         connect(memTimer, &QTimer::timeout, this, [this] { refreshMemory(); });
@@ -11770,7 +11887,6 @@ private:
     void applyTheme(const QString &name) {
         if (name == "System") {
             qApp->setPalette(QPalette());
-            qApp->setStyleSheet("");
         } else if (name == "Light") {
             QPalette p;
             p.setColor(QPalette::Window, QColor(245, 245, 245));
@@ -11791,7 +11907,11 @@ private:
             p.setColor(QPalette::Highlight, QColor(60, 110, 180));
             qApp->setPalette(p);
         }
-        qApp->setStyleSheet("QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
+        // App stylesheet repolishes every widget; tooltip style can
+        // land after first paint instead of inside the ctor.
+        QTimer::singleShot(0, this, [] {
+            qApp->setStyleSheet("QToolTip{background:palette(window);color:palette(window-text);border:1px solid palette(mid);}");
+        });
         update();
     }
 public:
@@ -12557,7 +12677,7 @@ private:
             forEachView([on](FileView *fv) { fv->setScrollBarsVisible(on); });
         });
         viewMenu->addAction("Terminal Panel", QKeySequence("F4"), this,
-                            [this] { m_terminal->toggle(view()->dir()); });
+                            [this] { ensureTerminal()->toggle(view()->dir()); });
         viewMenu->addAction("Refresh", QKeySequence("F5"), this, [this] { view()->refresh(); });
         QMenu *themeMenu = viewMenu->addMenu("Theme");
         auto *themeGroup = new QActionGroup(this);
@@ -12708,7 +12828,8 @@ private:
     QTabWidget *m_tabDragSource = nullptr;
     QLineEdit *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
     QTimer m_searchDebounce, m_filterDebounce;
-    TerminalPanel *m_terminal;
+    TerminalPanel *m_terminal = nullptr;
+    QSplitter *m_vsplit = nullptr;
     QPushButton *m_colorBtn = nullptr;
     QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr, *m_splitBtn = nullptr;
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
