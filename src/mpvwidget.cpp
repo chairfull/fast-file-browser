@@ -316,8 +316,9 @@ void MpvWidget::handleEvents() {
             auto *msg = static_cast<mpv_event_log_message *>(ev->data);
             fprintf(stderr, "[mpv/%s] %s", msg->prefix, msg->text);
         } else if (ev->event_id == MPV_EVENT_FILE_LOADED) {
-            {   // Codec/format/fps/bitrate: mpv already knows, no
-                // probe hitch. Cached per path for re-hover.
+            {   // Codec/fps/bitrate: mpv already knows, no probe
+                // hitch. Cached per path for re-hover. (file-format
+                // omitted: it's a comma list of extensions.)
                 auto strProp = [this](const char *n) {
                     char *v = nullptr;
                     if (api()->get_property(m_mpv, n, MPV_FORMAT_STRING, &v) < 0 || !v)
@@ -328,13 +329,11 @@ void MpvWidget::handleEvents() {
                 };
                 QString codec = strProp("video-codec");
                 if (codec.isEmpty()) codec = strProp("audio-codec");
-                QString fmt = strProp("file-format");
                 double fps = 0; int64_t br = 0;
                 api()->get_property(m_mpv, "container-fps", MPV_FORMAT_DOUBLE, &fps);
                 api()->get_property(m_mpv, "video-bitrate", MPV_FORMAT_INT64, &br);
                 QStringList parts;
                 if (!codec.isEmpty()) parts << codec;
-                if (!fmt.isEmpty() && fmt != codec) parts << fmt;
                 if (fps > 0) parts << QString("%1 fps").arg(fps, 0, 'f', fps == int(fps) ? 0 : 2);
                 if (br > 0) parts << QString("%1 Mb/s").arg(br / 1e6, 0, 'f', 1);
                 QString info = parts.join(" · ");

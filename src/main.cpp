@@ -9,6 +9,7 @@
 #include <QMainWindow>
 #include <QTabWidget>
 #include <QToolBar>
+#include <QToolButton>
 #include <QLineEdit>
 #include <QLabel>
 #include <QStatusBar>
@@ -2917,6 +2918,14 @@ public:
         // toggle) returns null by design and must not icon-ify the
         // current preview.
         const quint64 gen = ++m_previewGen;
+        // Clear old before setup (same as video): resizing the
+        // visible box presented the previous image one tick at the
+        // new aspect before the repaint landed.
+        if (isVisible() && m_path != path) {
+            QRect oldGeo = geometry();
+            hide();
+            if (parentWidget()) parentWidget()->update(oldGeo);
+        }
         setUpdatesEnabled(false);
         m_genMode = -1; m_isVideo = false; m_path = path; m_name = QFileInfo(path).fileName();
         m_videoAwaiting = false; m_videoPlaceholder = false;
@@ -2950,7 +2959,9 @@ public:
         {   // Animated (gif/webp): geometry settled above before first
             // paint; movie scaled once to target, started once.
             QImageReader ar(path);
-            if (ar.supportsAnimation() && ar.imageCount() != 1 && !target.isEmpty()) {
+            static QSet<QString> movieFailed;
+            if (!movieFailed.contains(path) &&
+                ar.supportsAnimation() && ar.imageCount() != 1 && !target.isEmpty()) {
                 m_movie = new QMovie(path, QByteArray(), this);
                 if (m_movie->isValid()) {
                     m_movie->setScaledSize(target);
@@ -2967,6 +2978,17 @@ public:
                     show(); raise();
                     endSwap();
                     m_movie->start();
+                    // Valid-but-frameless movie (odd gif variants)
+                    // left a blank preview forever: fall back to a
+                    // static decode if no frame lands promptly.
+                    QTimer::singleShot(600, this, [this, path, placeholder, cursor, gen] {
+                        if (gen != m_previewGen || !m_movie || m_path != path) return;
+                        if (!m_movie->currentPixmap().isNull()) return;
+                        movieFailed.insert(path);
+                        stopMovie();
+                        m_path.clear(); // bypass same-file early return
+                        showImage(path, placeholder, cursor);
+                    });
                     return;
                 }
                 delete m_movie; m_movie = nullptr;
@@ -2996,7 +3018,7 @@ public:
                 qAbs(pm.height()-target.height()) > 2) setFixedSize(pm.size());
         } else if (!placeholder.isNull() && !target.isEmpty())
             m_image->setPixmap(placeholder.scaled(target,
-                Qt::IgnoreAspectRatio, Qt::FastTransformation)); // brief
+                Qt::KeepAspectRatio, Qt::FastTransformation)); // brief, unwarped
         placeAt(cursor);
         show(); raise();
         endSwap();
@@ -8618,8 +8640,10 @@ protected:
         if (previewOwner() == this) previewOwner() = nullptr;
     }
     void refreshHoverAtCursor() {
-        if (m_paneFilter && (m_paneFilter->hasFocus() ||
-            m_paneFilter->geometry().contains(mapFromGlobal(QCursor::pos())))) {
+        // Filter focus alone must not kill previews while scrolling
+        // icons; only cursor actually over the filter bar does.
+        if (m_paneFilter &&
+            m_paneFilter->geometry().contains(mapFromGlobal(QCursor::pos()))) {
             closePreviewNow(); return;
         }
         if (!window()->geometry().contains(QCursor::pos())) {
@@ -10885,17 +10909,9 @@ public:
         m_selBox->hide();
         m_imageLabel = new QLabel(this);
         m_imageLabel->setAlignment(Qt::AlignCenter);
-        {   // static checkerboard; image pans/zooms over it
-            QPixmap chk(24, 24);
-            QPainter cp(&chk);
-            cp.fillRect(0, 0, 24, 24, QColor(210, 210, 210, 90));
-            cp.fillRect(0, 0, 12, 12, QColor(150, 150, 150, 90));
-            cp.fillRect(12, 12, 12, 12, QColor(150, 150, 150, 90));
-            QPalette pal = m_imageLabel->palette();
-            pal.setBrush(QPalette::Window, QBrush(chk));
-            m_imageLabel->setPalette(pal);
-            m_imageLabel->setAutoFillBackground(true);
-        }
+        // No checkerboard fill: its tiling over the blurred backdrop
+        // read as a glitchy texture (video page has none and looks
+        // right). Transparent: backdrop shows through alpha.
         m_imageLabel->setMouseTracking(true);
         m_stack->addWidget(m_imageLabel);
         // text page
@@ -10985,13 +11001,13 @@ public:
         m_mpv->setTransform(false, false, 0, false);
         m_mpv->setZoomPan(1.0, QPoint());
         if (parentWidget()) {
+            // One fast downscale: two smooth full-window scales on
+            // the GUI thread were a visible open hitch (video worst,
+            // preview frame repainting under the grab).
             QPixmap shot = parentWidget()->grab();
-            QPixmap step1 = shot.scaled(qMax(1, shot.width() / 8),
-                                        qMax(1, shot.height() / 8),
-                                        Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-            m_backdrop = step1.scaled(qMax(1, step1.width() / 4),
-                                      qMax(1, step1.height() / 4),
-                                      Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+            m_backdrop = shot.scaled(qMax(1, shot.width() / 24),
+                                     qMax(1, shot.height() / 24),
+                                     Qt::IgnoreAspectRatio, Qt::FastTransformation);
         }
         m_path = e.path;
         m_hasSel = false; m_selRegion = QImage(); m_selSrcImg = QImage();
@@ -11081,7 +11097,8 @@ public:
             cw->setFuture(QtConcurrent::run([path] { return pdfPageCount(path); }));
         } else if (e.kind == Kind::Video || e.kind == Kind::Audio) {
             m_stack->setCurrentIndex(3);
-            ensureEmbedWarmup();
+            // No embed warmup here: model load off HDD competed with
+            // mpv start. Shift+drag triggers it when actually needed.
             m_hint->setText("Shift+drag box, right-click it · Space/Esc close");
             m_mpv->setMuted(!g_soundEnabled);
             m_mpv->playFile(e.path);
@@ -11225,8 +11242,8 @@ public:
     void closeFocus() {
         g_focusOpen = false;
         ++m_loadGen;
-        m_mpv->stop();
-        hide();
+        hide(); // vanish first; mpv stop after, off the close path
+        QTimer::singleShot(0, this, [this] { m_mpv->stop(); });
         emit closed();
     }
     bool isOpen() const { return isVisible(); }
@@ -12263,6 +12280,31 @@ public:
                                                       m_dragGlowSaved);
         m_dragGlowTabs = nullptr; m_dragGlowIndex = -1;
     }
+    // Custom × per tab: Breeze's close button slides/fades on tab
+    // swap while everything else snaps. Ours is instant, semi-
+    // translucent, red circle on hover (Dolphin-style).
+    void ensureCloseButtons(QTabWidget *tw) {
+        if (!tw) return;
+        for (int i = 0; i < tw->count(); ++i) {
+            QWidget *cur = tw->tabBar()->tabButton(i, QTabBar::RightSide);
+            if (cur && cur->objectName() == "photonClose") continue;
+            auto *b = new QToolButton(tw->tabBar());
+            b->setObjectName("photonClose");
+            b->setText("×");
+            b->setFixedSize(16, 16);
+            b->setFocusPolicy(Qt::NoFocus);
+            b->setStyleSheet(
+                "QToolButton{border:none;border-radius:8px;background:transparent;"
+                "color:rgba(140,140,140,170);font-size:13px;padding:0;}"
+                "QToolButton:hover{background:#d33;color:white;}");
+            QWidget *page = tw->widget(i);
+            connect(b, &QToolButton::clicked, this, [this, tw, page] {
+                int idx = tw->indexOf(page);
+                if (idx >= 0) emit tw->tabCloseRequested(idx);
+            });
+            tw->tabBar()->setTabButton(i, QTabBar::RightSide, b);
+        }
+    }
     void setupTabWidget(QTabWidget *tw) {
         tw->setTabsClosable(true);
         tw->setMovable(true);
@@ -12568,6 +12610,7 @@ public:
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
         int i = tw->addTab(v, FileView::dirDisplayName(dir));
+        ensureCloseButtons(tw);
         tw->tabBar()->setTabTextColor(i, tabColorFor(dir));
         connect(v, &FileView::pathChanged, this, [this, v](const QString &p) {
             QTabWidget *owner = (m_tabs->indexOf(v) >= 0) ? m_tabs : m_tabs2;
@@ -12797,6 +12840,7 @@ public:
         }
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw) continue;
+            ensureCloseButtons(tw);
             bool active = (tw == m_activeTabs);
             if (restyle) tw->setStyleSheet(
                 "QTabBar::tab{height:20px;padding:1px 8px;border:none;}"
