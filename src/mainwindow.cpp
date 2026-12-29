@@ -312,6 +312,39 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         m_paneSplit->setHandleWidth(3);
         m_paneSplit->addWidget(m_tabs);
         m_paneSplit->addWidget(m_tabs2);
+        connect(m_paneSplit, &QSplitter::splitterMoved, this,
+                [this] { updateChildChip(); });
+        m_snap = new SnapOverlay(this);
+        // Child pane label: floating top-left inside the child
+        // pane, no x. Hover = solid, right-click = menu,
+        // drag = re-snap to an edge (centre release = unsplit).
+        m_childChip = new QLabel(this);
+        m_childChip->setObjectName("childChip");
+        m_childChip->setFocusPolicy(Qt::NoFocus);
+        m_childChip->setContextMenuPolicy(Qt::CustomContextMenu);
+        m_childChip->installEventFilter(this);
+        m_childChip->hide();
+        connect(m_childChip, &QWidget::customContextMenuRequested,
+                this, [this](const QPoint &pos) {
+            QMenu menu(this);
+            for (int i = 0; i < m_tabs2->count(); ++i) {
+                QAction *a = menu.addAction(m_tabs2->tabText(i));
+                a->setCheckable(true);
+                a->setChecked(i == m_tabs2->currentIndex());
+                connect(a, &QAction::triggered, this, [this, i] {
+                    m_tabs2->setCurrentIndex(i);
+                    m_activeTabs = m_tabs2; syncChrome();
+                });
+            }
+            menu.addSeparator();
+            menu.addAction("Close child tab", this, [this] {
+                int i = m_tabs2->currentIndex();
+                if (i >= 0) emit m_tabs2->tabCloseRequested(i);
+            });
+            menu.addAction("Move to top bar (unsplit)", this,
+                           [this] { toggleSplit(); });
+            menu.exec(m_childChip->mapToGlobal(pos));
+        });
 
         auto *vsplit = new QSplitter(Qt::Vertical, this);
         m_vsplit = vsplit;
@@ -422,6 +455,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
             QList<int> sizes;
             for (const QVariant &v : settings.value("session/splitSizes").toList())
                 sizes << v.toInt();
+            setSplitLayout(settings.value("session/splitZone", 1).toInt());
             if (sizes.size() == 2 && sizes[0] > 0 && sizes[1] > 0)
                 m_paneSplit->setSizes(sizes);
         }
@@ -446,8 +480,10 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         // making every child "invisible" and saving split as empty.
         settings.setValue("session/right", m_tabs2->isHidden() ? QStringList() : dirsOf(m_tabs2));
         settings.setValue("session/rightIdx", m_tabs2->currentIndex());
-        if (!m_tabs2->isHidden() && m_paneSplit->sizes().size() == 2)
+        if (!m_tabs2->isHidden() && m_paneSplit->sizes().size() == 2) {
             settings.setValue("session/splitSizes", QVariant::fromValue(m_paneSplit->sizes()));
+            settings.setValue("session/splitZone", m_splitZone);
+        }
         // _Exit bypasses QSettings destructor: without sync() the
         // session (incl. split) never reached disk.
         settings.sync();
@@ -685,7 +721,66 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             }
         });
     }
-    void MainWindow::moveTabToOtherPane(QTabWidget *from, int idx) {
+    // Hero tab stays in the top bar; the child pane snaps to
+    // one edge. Left/top put the child first in the splitter.
+    void MainWindow::setSplitLayout(int zone) {
+        m_splitZone = qBound(0, zone, 3);
+        bool vert = m_splitZone >= 2;
+        m_paneSplit->setOrientation(vert ? Qt::Vertical
+                                         : Qt::Horizontal);
+        bool childFirst = m_splitZone == 0 || m_splitZone == 2;
+        if ((m_paneSplit->widget(0) == m_tabs2) != childFirst)
+            m_paneSplit->insertWidget(0, childFirst ? m_tabs2 : m_tabs);
+        int total = vert ? height() : width();
+        if (!m_tabs2->isHidden())
+            m_paneSplit->setSizes({total / 2, total / 2});
+        updateChildChip();
+    }
+    void MainWindow::updateChildChip() {
+        if (!m_childChip || !m_tabs2) return;
+        bool split = !m_tabs2->isHidden() && m_tabs2->count() > 0;
+        m_tabs2->tabBar()->setVisible(!split);
+        if (!split) { m_childChip->hide(); return; }
+        int i = m_tabs2->currentIndex();
+        m_childChip->setText(i >= 0 ? m_tabs2->tabText(i) : QString());
+        m_childChip->setToolTip(i >= 0 && qobject_cast<FileView *>(
+            m_tabs2->widget(i)) ? qobject_cast<FileView *>(
+            m_tabs2->widget(i))->dir() : QString());
+        m_childChip->adjustSize();
+        m_childChip->resize(qMax(m_childChip->width(),
+            m_childChip->fontMetrics().horizontalAdvance(
+                m_childChip->text()) + 22),
+            qMax(m_childChip->height(), 22));
+        QPoint p = m_tabs2->mapTo(this, QPoint(10, 8));
+        m_childChip->move(p);
+        bool hot = m_childChip->underMouse() || m_chipDragging;
+        m_childChip->setStyleSheet(QString(
+            "QLabel{border:1px solid rgba(120,120,120,%1);"
+            "border-radius:4px;padding:1px 8px;"
+            "background:rgba(40,40,40,%2);color:rgba(255,255,255,%3);}")
+            .arg(hot ? 220 : 140).arg(hot ? 225 : 175)
+            .arg(hot ? 255 : 235));
+        m_childChip->show();
+        m_childChip->raise();
+    }
+    int MainWindow::snapZoneAt(QPoint globalPos) {
+        if (!m_snap || m_snap->isHidden()) return -1;
+        return m_snap->zoneAt(m_snap->mapFromGlobal(globalPos));
+    }
+    void MainWindow::showSnap(QPoint globalPos) {
+        if (!m_snap) return;
+        QRect r(m_paneSplit->mapTo(this, QPoint(0, 0)),
+                m_paneSplit->size());
+        m_snap->setGeometry(r);
+        m_snap->zone = m_snap->zoneAt(m_snap->mapFromGlobal(globalPos));
+        m_snap->show();
+        m_snap->raise();
+        m_snap->update();
+    }
+    void MainWindow::hideSnap() {
+        if (m_snap) { m_snap->hide(); m_snap->zone = -1; }
+    }
+    void MainWindow::moveTabToOtherPane(QTabWidget *from, int idx, int zone) {
         if (idx < 0 || idx >= from->count()) return;
         QTabWidget *to = (from == m_tabs) ? m_tabs2 : m_tabs;
         QWidget *w = from->widget(idx);
@@ -703,7 +798,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         to->show();
         m_activeTabs = to;
         if (from == m_tabs2 && from->count() == 0) from->hide();
-        m_paneSplit->setSizes({width() / 2, width() / 2});
+        setSplitLayout(zone);
         syncChrome();
     }
     void MainWindow::refreshMemory() {
@@ -750,8 +845,8 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 FileView *nv = addTab(src->dir(), m_tabs2);
                 if (nv) nv->restoreScrollAnchor(srcAnchor);
             }
-            m_paneSplit->setSizes({width() / 2, width() / 2});
-            syncChrome(); // split button checked (Ctrl+\ path too)
+            setSplitLayout(m_splitZone);
+            syncChrome();
         } else {
             while (m_tabs2->count() > 0) {
                 QWidget *w = m_tabs2->widget(0);
@@ -762,13 +857,55 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             m_tabs2->hide();
             if (m_filterEdit2) m_filterEdit2->hide();
             m_activeTabs = m_tabs;
+            setSplitLayout(m_splitZone);
             syncChrome();
         }
         restore();
         QTimer::singleShot(0, this, restore); // after splitter layout
     }
     bool MainWindow::handlePaneEvent(QObject *obj, QEvent *ev) {
-        // Dragging a tab down into the viewer splits: tab moves to other pane.
+        // Child chip: hover solid, drag to re-snap / unsplit.
+        if (obj == m_childChip) {
+            if (ev->type() == QEvent::Enter ||
+                ev->type() == QEvent::Leave) {
+                QTimer::singleShot(0, this, [this] { updateChildChip(); });
+            } else if (ev->type() == QEvent::MouseButtonPress) {
+                auto *me = static_cast<QMouseEvent *>(ev);
+                if (me->button() == Qt::LeftButton) {
+                    m_chipDragStart = me->globalPosition().toPoint();
+                    m_chipDragging = false;
+                }
+            } else if (ev->type() == QEvent::MouseMove) {
+                auto *me = static_cast<QMouseEvent *>(ev);
+                QPoint g = me->globalPosition().toPoint();
+                if ((me->buttons() & Qt::LeftButton) &&
+                    (g - m_chipDragStart).manhattanLength() > 12) {
+                    m_chipDragging = true;
+                    showSnap(g);
+                    updateChildChip();
+                }
+            } else if (ev->type() == QEvent::MouseButtonRelease) {
+                auto *me = static_cast<QMouseEvent *>(ev);
+                if (me->button() == Qt::LeftButton && m_chipDragging) {
+                    int zone = snapZoneAt(me->globalPosition().toPoint());
+                    m_chipDragging = false;
+                    hideSnap();
+                    if (zone >= 0) setSplitLayout(zone);
+                    else toggleSplit(); // centre release: unsplit
+                    syncChrome();
+                    return true;
+                }
+                if (me->button() == Qt::LeftButton) {
+                    m_activeTabs = m_tabs2;
+                    if (auto *v = qobject_cast<FileView *>(
+                            m_tabs2->currentWidget())) v->setFocus();
+                    syncChrome();
+                }
+            }
+            return false;
+        }
+        // Dragging a tab to a window edge snaps it as child pane;
+        // blue segments show the zones while dragging.
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (tw && obj == tw->tabBar()) {
                 if (ev->type() == QEvent::DragEnter ||
@@ -818,8 +955,28 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     m_tabDragStart = me->pos();
                     m_tabDragIndex = tw->tabBar()->tabAt(me->pos());
                     m_tabDragSource = tw;
+                } else if (ev->type() == QEvent::MouseMove &&
+                           m_tabDragSource == tw && m_tabDragIndex >= 0) {
+                    auto *me = static_cast<QMouseEvent *>(ev);
+                    // Segments only once the drag leaves the tab
+                    // bar, so plain tab reordering never snaps.
+                    if ((me->buttons() & Qt::LeftButton) &&
+                        (me->pos().y() > tw->tabBar()->height() + 4 ||
+                         me->pos().x() < -4 ||
+                         me->pos().x() > tw->tabBar()->width() + 4))
+                        showSnap(me->globalPosition().toPoint());
+                    else if (m_snap && !m_snap->isHidden())
+                        hideSnap();
                 } else if (ev->type() == QEvent::MouseButtonRelease && m_tabDragSource == tw) {
                     auto *me = static_cast<QMouseEvent *>(ev);
+                    int zone = snapZoneAt(me->globalPosition().toPoint());
+                    hideSnap();
+                    if (m_tabDragIndex >= 0 && zone >= 0) {
+                        int idx = m_tabDragIndex;
+                        m_tabDragIndex = -1; m_tabDragSource = nullptr;
+                        moveTabToOtherPane(tw, idx, zone);
+                        return true;
+                    }
                     if (m_tabDragIndex >= 0 && me->pos().y() > tw->tabBar()->height() + 50) {
                         int idx = m_tabDragIndex;
                         m_tabDragIndex = -1; m_tabDragSource = nullptr;
@@ -873,6 +1030,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             if (!(m_dragGlowTabs == owner && m_dragGlowIndex == idx))
                 owner->tabBar()->setTabTextColor(idx, tabColorFor(p));
             else m_dragGlowSaved = tabColorFor(p);
+            updateChildChip();
             if (v == view()) {
                 syncChrome();
                 QSignalBlocker block(m_filterEdit);
@@ -884,10 +1042,11 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             ensureFocusOverlay()->openFocus(e);
         });
         connect(v, &FileView::focusMultiRequested, this,
-                [this, v](const QVector<Entry> &entries) {
+                [this, v](const QVector<Entry> &entries, bool unionSplit) {
             v->closePreviewIfAny();
-            // Split union: both panes' selections, left pane
-            // first, deduped by path. Compare similar folders.
+            // Shift+Space only: union both panes' selections,
+            // hero pane first, deduped by path. Plain Space
+            // never touches the other pane.
             QVector<Entry> all;
             QSet<QString> seen;
             auto addAll = [&](const QVector<Entry> &es) {
@@ -901,7 +1060,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 m_tabs->currentWidget());
             FileView *right = m_tabs2->isHidden() ? nullptr
                 : qobject_cast<FileView *>(m_tabs2->currentWidget());
-            if (v == left || v == right) {
+            if (unionSplit && (v == left || v == right)) {
                 if (left) addAll(left->selectedEntries());
                 if (right) addAll(right->selectedEntries());
             }
@@ -1092,10 +1251,6 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         static QTabWidget *styledActive = nullptr;
         const bool restyle = styledActive != m_activeTabs;
         if (restyle) styledActive = m_activeTabs;
-        if (m_splitBtn && m_tabs2) {
-            QSignalBlocker b(m_splitBtn);
-            m_splitBtn->setChecked(!m_tabs2->isHidden());
-        }
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
             if (!tw) continue;
             ensureCloseButtons(tw);
@@ -1112,6 +1267,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     : "QTabWidget::pane{border:2px solid transparent;}"));
             tw->setToolTip(QString());
         }
+        updateChildChip();
         if (!view()) return;
         QStringList dirs;
         for (QTabWidget *tw : {m_tabs, m_tabs2}) {
@@ -1244,10 +1400,19 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 else if (!(k->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier)))
                     view()->modifierReleased();
              } else if (ev->type() == QEvent::KeyPress &&
+                   k->key() == Qt::Key_Space &&
+                   (k->modifiers() & Qt::ShiftModifier) && !editingText &&
+                   !(m_focus && m_focus->isVisible()) &&
+                   !QApplication::activePopupWidget()) {
+                FileView *fv = FileView::previewOwnerView()
+                    ? FileView::previewOwnerView() : view();
+                if (fv) fv->focusHovered(true);
+                return true;
+            } else if (ev->type() == QEvent::KeyPress &&
                    !(k->isAutoRepeat() && k->key() == Qt::Key_Space) &&
                    ((FileView::previewOwnerView() &&
-                     FileView::previewOwnerView()->previewKey(k->key())) ||
-                    view()->previewKey(k->key()))) {
+                     FileView::previewOwnerView()->previewKey(k->key(), k->modifiers())) ||
+                    view()->previewKey(k->key(), k->modifiers()))) {
                 return true;
             }
         }
@@ -1290,7 +1455,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             QSignalBlocker b(m_iconsBtn);
             m_iconsBtn->setChecked(on);
             m_iconsBtn->setText("🖼️");
-            m_iconsBtn->setToolTip(on ? "Icons (F3)" : "Icons off (F3)");
+            m_iconsBtn->setToolTip(on ? "Icons (Ctrl+F3)" : "Icons off (Ctrl+F3)");
         }
         if (m_iconsAct) {
             QSignalBlocker b(m_iconsAct);
@@ -1918,7 +2083,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             appSettings().setValue("blurAdult", on);
             forEachView([](FileView *fv) { fv->update(); });
         });
-        m_iconsAct = viewMenu->addAction("Icons", QKeySequence("F3"));
+        m_iconsAct = viewMenu->addAction("Icons", QKeySequence("Ctrl+F3"));
         m_iconsAct->setCheckable(true);
         m_iconsAct->setChecked(g_iconsEnabled);
         connect(m_iconsAct, &QAction::toggled, this, [this](bool on) {
@@ -1930,7 +2095,10 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         connect(m_hwAct, &QAction::toggled, this, [this](bool on) {
             setHwDecode(on);
         });
-        viewMenu->addAction("Split View", QKeySequence("Ctrl+\\"), this, [this] { toggleSplit(); });
+        auto *splitAct = viewMenu->addAction("Split View", this,
+                                             [this] { toggleSplit(); });
+        splitAct->setShortcuts({QKeySequence("F3"),
+                                QKeySequence("Ctrl+\\")});
         QAction *fillAct = viewMenu->addAction("Preview Fills Window");
         fillAct->setCheckable(true);
         fillAct->setChecked(g_previewFill);
@@ -2027,7 +2195,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         m_iconsBtn->setChecked(g_iconsEnabled);
         m_iconsBtn->setFlat(true);
         m_iconsBtn->setFocusPolicy(Qt::NoFocus);
-        m_iconsBtn->setToolTip(g_iconsEnabled ? "Icons (F3)" : "Icons off (F3)");
+        m_iconsBtn->setToolTip(g_iconsEnabled ? "Icons (Ctrl+F3)" : "Icons off (Ctrl+F3)");
         connect(m_iconsBtn, &QPushButton::toggled, this, [this](bool on) {
             setIconsEnabled(on);
         });
@@ -2048,16 +2216,6 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         m_simChip->setFocusPolicy(Qt::NoFocus);
         m_simChip->setAttribute(Qt::WA_TransparentForMouseEvents); // preview only; filter ✕ clears
         m_simChip->hide();
-        m_splitBtn = new QPushButton("🪟", this);
-        auto *splitBtn = m_splitBtn;
-        splitBtn->setObjectName("splitBtn");
-        splitBtn->setCheckable(true);
-        splitBtn->setChecked(m_tabs2 && !m_tabs2->isHidden());
-        splitBtn->setToolTip("Split view (Ctrl+\\)");
-        splitBtn->setFlat(true);
-        splitBtn->setFocusPolicy(Qt::NoFocus);
-        connect(splitBtn, &QPushButton::clicked, this,
-                [this] { toggleSplit(); syncChrome(); });
         auto *corner = new QWidget(this);
         auto *cornerLay = new QHBoxLayout(corner);
         cornerLay->setContentsMargins(0, 0, 0, 0);
@@ -2065,7 +2223,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         // One spec for every corner toggle: same box, emoji font/size,
         // checked = highlight fill (flat theme checked state was invisible
         // or inconsistent per glyph/system emoji font).
-        for (QPushButton *b : {splitBtn, indexBtn, m_iconsBtn, m_hwBtn, soundBtn}) {
+        for (QPushButton *b : {indexBtn, m_iconsBtn, m_hwBtn, soundBtn}) {
             b->setFixedSize(34, 28);
             QFont f("Noto Color Emoji");
             f.setPixelSize(16);
@@ -2086,7 +2244,6 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             cornerLay->addWidget(badge);
         }
         cornerLay->addWidget(m_simChip);
-        cornerLay->addWidget(splitBtn);
         cornerLay->addWidget(indexBtn);
         cornerLay->addWidget(m_iconsBtn);
         cornerLay->addWidget(m_hwBtn);

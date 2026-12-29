@@ -3580,7 +3580,8 @@ void FileView::revalidate() {
             if (m_selected >= 0) openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
             break;
         case Qt::Key_Backspace: goUp(); break;
-        case Qt::Key_Space: focusHovered(); break;
+        case Qt::Key_Space:
+            focusHovered(ev->modifiers() & Qt::ShiftModifier); break;
         case Qt::Key_F2: if (!isInTrash(m_dir)) renameSelected(); break;
         case Qt::Key_Delete:
             // In Trash (incl. inside a trashed folder) Del is
@@ -4908,7 +4909,7 @@ bool FileView::selectPath(const QString &path) {
         return m_lastTrashed;
     }
     QString FileView::trashOrig(const QString &p) { return trashOriginalPath(p); }
-    void FileView::focusHovered() {
+    void FileView::focusHovered(bool unionSplit) {
         if (m_preview->isActive() && !m_folderPreviewDir.isEmpty() &&
             !m_folderFiles.isEmpty()) {
             int fi2 = (m_folderIdx % m_folderFiles.size() +
@@ -4924,25 +4925,29 @@ bool FileView::selectPath(const QString &path) {
             return;
         }
         int idx = m_hover >= 0 ? m_hover : m_selected;
-        // Multi-select Space: selection wins when hovered/selected
-        // item is part of it; hover outside it stays single.
-        // Even a 1-item selection goes this route: MainWindow
-        // unions the other split pane's selection (compare
-        // similar folders), falling back to single focus.
+        // Space: this pane's selection only. Shift+Space: union
+        // both split panes (compare similar folders). Focused is
+        // not selected: focusing never changes the selection.
         if (!m_selection.isEmpty() &&
             (m_hover < 0 || m_selection.contains(idx))) {
             QVector<Entry> entries = selectedEntries();
+            if (!entries.isEmpty() && (unionSplit || entries.size() > 1)) {
+                emit focusMultiRequested(entries, unionSplit);
+                return;
+            }
             if (!entries.isEmpty()) {
-                emit focusMultiRequested(entries);
+                emit focusRequested(entries.first());
                 return;
             }
         }
-        if (idx >= 0 && idx < m_entries.size()) {
-            m_selected = idx; m_selection = {idx}; update();
-            emit focusRequested(m_entries[idx]);
+        if (unionSplit) { // no selection here; other pane may have one
+            emit focusMultiRequested({}, true);
+            return;
         }
+        if (idx >= 0 && idx < m_entries.size())
+            emit focusRequested(m_entries[idx]);
     }
-    bool FileView::previewKey(int key) {
+    bool FileView::previewKey(int key, Qt::KeyboardModifiers mods) {
         bool arrow = key == Qt::Key_Right || key == Qt::Key_Left ||
                      key == Qt::Key_Up || key == Qt::Key_Down;
         if (!m_preview->isActive()) {
@@ -4956,7 +4961,9 @@ bool FileView::selectPath(const QString &path) {
             if (!m_preview->isActive()) return false;
         }
         if (previewOwner() != this) return false;
-        if (key == Qt::Key_Space) { focusHovered(); return true; }
+        if (key == Qt::Key_Space) {
+            focusHovered(mods & Qt::ShiftModifier); return true;
+        }
         if (key == Qt::Key_Right) { stepHover(1); return true; }
         if (key == Qt::Key_Left) { stepHover(-1); return true; }
         if (!m_folderPreviewDir.isEmpty()) {

@@ -1208,7 +1208,7 @@ signals:
     void pathChanged(const QString &path);
     void status(const QString &text);
     void focusRequested(const Entry &e);
-    void focusMultiRequested(const QVector<Entry> &entries);
+    void focusMultiRequested(const QVector<Entry> &entries, bool unionSplit);
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
     void embedProgress(int done, int total);
@@ -1397,8 +1397,8 @@ public:
     void emptyTrashNow();
     QStringList dropForTest(const QStringList &paths);
     static QString trashOrig(const QString &p);
-    void focusHovered();
-    bool previewKey(int key);
+    void focusHovered(bool unionSplit = false);
+    bool previewKey(int key, Qt::KeyboardModifiers mods = Qt::NoModifier);
 private:
     float m_colorMinFrac = 0.15f;
     QString m_colorName;
@@ -1983,6 +1983,45 @@ private:
     bool m_renderFlipH = false, m_renderFlipV = false, m_renderInvert = false;
     QImage m_xformImg;
 };
+// Drag-a-tab snap segments: blue edge zones over the panes.
+// Zone: 0 left, 1 right, 2 top, 3 bottom, -1 none.
+class SnapOverlay : public QWidget {
+public:
+    int zone = -1;
+    explicit SnapOverlay(QWidget *parent) : QWidget(parent) {
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+        setAttribute(Qt::WA_NoSystemBackground);
+        hide();
+    }
+    QRect zoneRect(int z) const {
+        int w = width(), h = height();
+        int tw = qMax(48, w / 5), th = qMax(48, h / 5);
+        switch (z) {
+        case 0: return QRect(4, 4, tw, h - 8);
+        case 1: return QRect(w - tw - 4, 4, tw, h - 8);
+        case 2: return QRect(4, 4, w - 8, th);
+        default: return QRect(4, h - th - 4, w - 8, th);
+        }
+    }
+    int zoneAt(QPoint p) const {
+        if (!rect().contains(p)) return -1;
+        double dl = double(p.x()) / width(), dr = 1 - dl;
+        double dt = double(p.y()) / height(), db = 1 - dt;
+        double m = qMin(qMin(dl, dr), qMin(dt, db));
+        if (m > 0.2) return -1;
+        return m == dl ? 0 : m == dr ? 1 : m == dt ? 2 : 3;
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        for (int z = 0; z < 4; ++z) {
+            bool hot = z == zone;
+            p.fillRect(zoneRect(z), QColor(60, 140, 255, hot ? 110 : 36));
+            p.setPen(QPen(QColor(60, 140, 255), hot ? 3 : 2));
+            p.drawRect(zoneRect(z));
+        }
+    }
+};
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -2026,9 +2065,18 @@ public:
     void clearDragTabGlow();
     void ensureCloseButtons(QTabWidget *tw);
     void setupTabWidget(QTabWidget *tw);
-    void moveTabToOtherPane(QTabWidget *from, int idx);
+    void moveTabToOtherPane(QTabWidget *from, int idx, int zone = 1);
+    void setSplitLayout(int zone);
+    void updateChildChip();
+    int snapZoneAt(QPoint globalPos);
+    void showSnap(QPoint globalPos);
+    void hideSnap();
     void refreshMemory();
     void toggleSplit();
+    void resizeEvent(QResizeEvent *e) override {
+        QMainWindow::resizeEvent(e);
+        updateChildChip();
+    }
     bool handlePaneEvent(QObject *obj, QEvent *ev);
     void closeViewAsync(QWidget *w);
     FileView *addTab(const QString &dir, QTabWidget *tw = nullptr);
@@ -2057,12 +2105,17 @@ private:
     QPoint m_tabDragStart;
     int m_tabDragIndex = -1;
     QTabWidget *m_tabDragSource = nullptr;
+    int m_splitZone = 1; // child pane edge: 0L 1R 2T 3B
+    SnapOverlay *m_snap = nullptr;
+    QLabel *m_childChip = nullptr;
+    QPoint m_chipDragStart;
+    bool m_chipDragging = false;
     QLineEdit *m_searchEdit, *m_filterEdit, *m_filterEdit2 = nullptr;
     QTimer m_searchDebounce, m_filterDebounce;
     TerminalPanel *m_terminal = nullptr;
     QSplitter *m_vsplit = nullptr;
     QPushButton *m_colorBtn = nullptr;
-    QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr, *m_splitBtn = nullptr;
+    QPushButton *m_iconsBtn = nullptr, *m_hwBtn = nullptr;
     QAction *m_iconsAct = nullptr, *m_hwAct = nullptr;
     FileView *m_colorTarget = nullptr;
     QString m_ramText;

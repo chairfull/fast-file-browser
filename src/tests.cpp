@@ -1551,7 +1551,9 @@ int runTransferTests() {
             MainWindow::composeTitle({QDir::homePath()}) ==
                 QFileInfo(QDir::homePath()).fileName() + " — Photon" &&
             !win.windowTitle().contains(ui);
-        int tabH = tabs.isEmpty() ? -1 : tabs[0]->tabBar()->height();
+        int tabH = -1; // hero bar (child bar hidden in split)
+        for (auto *tw : tabs)
+            tabH = qMax(tabH, tw->tabBar()->height());
         printf("[title-tabs] title=%s tabBarH=%d\n",
                qPrintable(win.windowTitle()), tabH);
         check(titleOk && tabH > 0 && tabH <= 26,
@@ -1602,7 +1604,9 @@ int runTransferTests() {
         auto *searchPopup = win.findChild<QFrame *>("searchPopup");
         auto *searchEdit = searchPopup
             ? searchPopup->findChild<QLineEdit *>() : nullptr;
-        auto *splitBtn = win.findChild<QPushButton *>("splitBtn");
+        QAction *splitAct = nullptr;
+        for (QAction *a : win.findChildren<QAction *>())
+            if (a->text() == "Split View") splitAct = a;
         win.showSearchPopup();
         pumpUntil([&] { return searchPopup && searchPopup->isVisible(); }, 2000);
         bool popupOpen = searchPopup && searchPopup->isVisible() &&
@@ -1616,12 +1620,12 @@ int runTransferTests() {
                      searchEdit && searchEdit->text().isEmpty();
         bool splitWas = tabs.size() > 1 && tabs[0]->isVisible() &&
                         tabs[1]->isVisible();
-        if (splitBtn) splitBtn->click();
+        if (splitAct) splitAct->trigger();
         pumpUntil([&] { return tabs[0]->isVisible() !=
                                tabs[1]->isVisible(); }, 2000);
-        bool splitToggled = splitBtn && splitWas && tabs.size() > 1 &&
+        bool splitToggled = splitAct && splitWas && tabs.size() > 1 &&
                             tabs[0]->isVisible() != tabs[1]->isVisible();
-        if (splitBtn) splitBtn->click(); // restore split
+        if (splitAct) splitAct->trigger(); // restore split
         pumpUntil([&] { return tabs[0]->isVisible() &&
                                tabs[1]->isVisible(); }, 2000);
         bool ramTitle = win.windowTitle().contains("RAM");
@@ -1632,7 +1636,7 @@ int runTransferTests() {
                    .arg(tabs[1]->isVisible()).arg(splitWas)),
                left ? left->height() : -1);
         check(noBottom && popupOpen && escOk && splitToggled && ramTitle,
-              "no bottom bar, search popup, split top-right, RAM title");
+              "no bottom bar, search popup, F3 split, RAM title");
         if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
             QString shotDir = qEnvironmentVariable("PHOTON_UI_SHOT");
             QDir().mkpath(shotDir);
@@ -2103,15 +2107,49 @@ int runTransferTests() {
                          tmp.path() + "/cmpA/a2.txt"});
                     right->selectPathsForTest(
                         {tmp.path() + "/cmpB/b1.txt"});
+                    // Plain Space: this pane only (2). Shift+Space:
+                    // union both panes (3).
                     left->focusHovered();
                     auto *canvas =
                         cwin.findChild<MultiFocusCanvas *>();
+                    int plain = canvas ? canvas->count() : -1;
+                    left->focusHovered(true);
                     count = canvas ? canvas->count() : -1;
-                    ok = ok && count == 3;
+                    // Child chip visible, no x, child tab bar hidden.
+                    auto *chip = cwin.findChild<QLabel *>(
+                        "childChip");
+                    bool chipOk = chip && chip->isVisible() &&
+                        !chip->text().isEmpty() &&
+                        !chip->text().contains("×");
+                    // F3 split / Ctrl+F3 icons; no split button.
+                    bool f3Ok = !cwin.findChild<QPushButton *>(
+                        "splitBtn");
+                    for (QAction *a : cwin.findChildren<QAction *>()) {
+                        if (a->text() == "Split View")
+                            f3Ok = f3Ok && a->shortcuts().contains(
+                                QKeySequence("F3"));
+                        if (a->text() == "Icons")
+                            f3Ok = f3Ok && a->shortcut() ==
+                                QKeySequence("Ctrl+F3");
+                    }
+                    // Snap child to bottom: vertical splitter.
+                    cwin.setSplitLayout(3);
+                    bool vertOk = false;
+                    for (QSplitter *sp :
+                         cwin.findChildren<QSplitter *>())
+                        if (sp->orientation() == Qt::Vertical &&
+                            sp->count() == 2 &&
+                            qobject_cast<QTabWidget *>(sp->widget(0)))
+                            vertOk = true;
+                    cwin.setSplitLayout(1);
+                    ok = ok && plain == 2 && count == 3 && chipOk &&
+                         f3Ok && vertOk;
+                    printf("[split-multi] plain=%d union=%d chip=%d "
+                           "f3=%d vert=%d\n", plain, count, chipOk,
+                           f3Ok, vertOk);
                 }
-                printf("[split-multi] views=%d count=%d\n",
-                       int(views.size()), count);
-                check(ok, "split Space unions both selections");
+                check(ok, "Space pane-only, Shift+Space union, "
+                          "child chip, F3 split, bottom snap");
             }
             // Disabled Undo paint: dim translucent in both
             // themes, never extra dark. Grab + pixel-check.
@@ -2335,12 +2373,10 @@ int runTransferTests() {
                 if (sv) sv->restoreScrollAnchor(want);
                 QCoreApplication::processEvents();
                 int topBefore = sv ? sv->scrollAnchor().index : -1;
-                auto *splitBtn2 =
-                    swin.findChild<QPushButton *>("splitBtn");
-                if (splitBtn2) splitBtn2->click(); // split on
+                swin.toggleSplit(); // split on
                 pumpUntil([] { return false; }, 400);
                 int topSplit = sv ? sv->scrollAnchor().index : -1;
-                if (splitBtn2) splitBtn2->click(); // split off
+                swin.toggleSplit(); // split off
                 pumpUntil([] { return false; }, 400);
                 int topBack = sv ? sv->scrollAnchor().index : -1;
                 printf("[split-scroll] before=%d split=%d back=%d\n",

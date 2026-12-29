@@ -63,7 +63,9 @@ int main(int argc, char **argv) {
         if (!args[i].startsWith('-') && QFileInfo(args[i]).isDir()) startDir = QDir::cleanPath(args[i]);
 
     if (args.contains("--test-face-sort")) return runFaceSortTest(args);
+#ifdef PHOTON_TESTS
     if (args.contains("--test-transfer")) return runTransferTests();
+#endif
     { int r = runBenchModes(args); if (r >= 0) return r; }
 
     MainWindow win(startDir);
