@@ -13,7 +13,11 @@ struct mpv_render_context;
 class MpvWidget : public QWidget {
     Q_OBJECT
 public:
-    explicit MpvWidget(QWidget *parent = nullptr);
+    // tile: multi-focus grid cell. Cheap decode profile (1 thread,
+    // small demuxer, optional non-ref frame skip) -- parallelism
+    // comes from many tiles, not threads inside each.
+    explicit MpvWidget(QWidget *parent = nullptr, bool tile = false,
+                       int decodeMode = 1); // 1 fast, 2 balanced, 3 full
     ~MpvWidget() override;
     void playFile(const QString &path, QSize hint = QSize());
     // Learned video dims per path: hwdec gate needs dims BEFORE load.
@@ -23,7 +27,8 @@ public:
     // SW render target: unrotated dims, capped, even (chroma-subsampled
     // scaler crop rects round up past odd targets -> mp_image_crop assert).
     static QSize renderSizeFor(QSize widget, int rot90,
-                               QSize video = QSize()) {
+                               QSize video = QSize(),
+                               int maxEdge = 1280) {
         QSize s = (rot90 % 2) ? QSize(widget.height(), widget.width())
                               : widget;
         // Fit the video aspect inside the widget: rendering the full
@@ -31,9 +36,8 @@ public:
         // scaled a second time. Aspect-fit = one scale, fewer pixels.
         if (!video.isEmpty())
             s = video.scaled(s, Qt::KeepAspectRatio);
-        const int kMaxRender = 1280;
-        if (qMax(s.width(), s.height()) > kMaxRender)
-            s = s.scaled(kMaxRender, kMaxRender, Qt::KeepAspectRatio);
+        if (qMax(s.width(), s.height()) > maxEdge)
+            s = s.scaled(maxEdge, maxEdge, Qt::KeepAspectRatio);
         return QSize(qMax(2, s.width() & ~1), qMax(2, s.height() & ~1));
     }
     // R9/UVD VAAPI coded-size window; outside it hw setup fails.
@@ -48,6 +52,13 @@ public:
     void seekRelative(double seconds);
     void seekFraction(double frac); // 0..1
     void setSpeed(double speed);
+    // Tile render budget: cap frame rate (staggered by phase so
+    // tiles don't all render on the same tick) and long edge.
+    void setTileRenderCap(int fps, int maxEdge, int phaseMs) {
+        m_tileFps = fps; m_renderCapEdge = qMax(64, maxEdge);
+        if (m_nextRenderMs == 0 && phaseMs > 0)
+            m_nextRenderMs = phaseMs; // relative, see renderFrame
+    }
     void togglePause();
     void setPaused(bool paused);
     void setMuted(bool muted);
@@ -91,6 +102,10 @@ private:
     double m_zoom = 1.0;
     QPoint m_pan;
     std::atomic<bool> m_renderQueued{false};
+    bool m_tile = false;
+    int m_tileFps = 0;
+    int m_renderCapEdge = 1280;
+    qint64 m_nextRenderMs = 0;
     // PHOTON_DEBUG frame stats: render+paint cost vs frame interval.
     qint64 m_statLastNs = 0, m_statRenderNs = 0, m_statPaintNs = 0;
     qint64 m_statIntervalNs = 0, m_statMaxIntervalNs = 0;

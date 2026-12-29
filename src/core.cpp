@@ -75,6 +75,11 @@ bool g_previewDim = true;
 bool g_hiddenFilesDefault = false;
 bool g_hiddenFoldersDefault = false;
 double g_altScrubPercent = 1.0; // % of duration per notch
+int g_focusMaxVideos = 12;
+int g_focusTileFps = 0;
+int g_focusTileRes = 0;
+int g_focusDecode = 0;
+bool g_focusPausePan = true;
     void PhotonStyle::drawControl(ControlElement element, const QStyleOption *option, QPainter *painter, const QWidget *widget) const {
         if ((element == CE_MenuItem || element == CE_PushButtonLabel) &&
             !(option->state & State_Enabled)) {

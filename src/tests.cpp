@@ -2001,19 +2001,29 @@ int runTransferTests() {
                     auto *spin = dlg ? dlg->findChild<QDoubleSpinBox *>(
                                            "altScrubPercent")
                                      : nullptr;
-                    dialogOk = tabs && tabs->count() >= 3 &&
+                    auto *maxVid = dlg ? dlg->findChild<QSpinBox *>(
+                                             "focusMaxVideos")
+                                       : nullptr;
+                    dialogOk = tabs && tabs->count() >= 4 &&
                                tabs->tabText(0) == "Video" &&
-                               tabs->tabText(1) == "Icon" &&
-                               tabs->tabText(2) == "Folder" && spin &&
+                               tabs->tabText(1) == "Focus" &&
+                               tabs->tabText(2) == "Icon" &&
+                               tabs->tabText(3) == "Folder" && spin &&
+                               maxVid &&
                                qAbs(spin->value() - 1.0) < 0.001;
                     if (spin) spin->setValue(2.5);
+                    if (maxVid) maxVid->setValue(9);
                     if (dlg) dlg->accept();
                 });
                 if (settingsAct) settingsAct->trigger();
                 bool persisted = dialogOk &&
                     qAbs(g_altScrubPercent - 2.5) < 0.001 &&
+                    g_focusMaxVideos == 9 &&
+                    appSettings().value("focusMaxVideos").toInt() == 9 &&
                     qAbs(appSettings().value("altScrubPercent")
                              .toDouble() - 2.5) < 0.001;
+                g_focusMaxVideos = 12;
+                appSettings().remove("focusMaxVideos");
                 printf("[settings] dialog=%d speed=%.2f\n",
                        int(dialogOk), g_altScrubPercent);
                 check(persisted,
@@ -2248,6 +2258,62 @@ int runTransferTests() {
                 check(packed && gridDefault && zoomed && overlap &&
                       faded && backGrid && !fo.isOpen(),
                       "multi focus packed grid, overlap fade, zoom");
+            }
+            // Multi pan uses snapshot cache; playing cap honoured
+            // with staggered starts (8 videos, cap 3).
+            {
+                FocusOverlay fo2(&host);
+                QVector<Entry> ventries;
+                for (int i = 0; i < 8; ++i) {
+                    Entry ve; ve.path = vid;
+                    ve.name = QFileInfo(vid).fileName();
+                    ve.kind = Kind::Video;
+                    ventries.push_back(ve);
+                }
+                int savedCap = g_focusMaxVideos;
+                g_focusMaxVideos = 3;
+                fo2.openMulti(ventries);
+                pumpUntil([&] {
+                    return fo2.multiCanvas() &&
+                           fo2.multiCanvas()->playingCount() == 3;
+                }, 5000);
+                pumpUntil([] { return false; }, 600);
+                auto *c2 = fo2.multiCanvas();
+                int mpvKids = c2 ? int(c2->findChildren<MpvWidget *>()
+                                           .size()) : -1;
+                bool capOk = c2 && c2->playingCount() == 3 &&
+                             mpvKids >= 3 && mpvKids <= 4;
+                bool panCache = false, panDone = false;
+                if (c2) {
+                    QMouseEvent press(QEvent::MouseButtonPress,
+                                      QPointF(100, 100), QPointF(100, 100),
+                                      Qt::LeftButton, Qt::LeftButton,
+                                      Qt::NoModifier);
+                    QCoreApplication::sendEvent(c2, &press);
+                    QMouseEvent move(QEvent::MouseMove,
+                                     QPointF(160, 130), QPointF(160, 130),
+                                     Qt::NoButton, Qt::LeftButton,
+                                     Qt::NoModifier);
+                    QCoreApplication::sendEvent(c2, &move);
+                    panCache = c2->panCached();
+                    QMouseEvent rel(QEvent::MouseButtonRelease,
+                                    QPointF(160, 130), QPointF(160, 130),
+                                    Qt::LeftButton, Qt::NoButton,
+                                    Qt::NoModifier);
+                    QCoreApplication::sendEvent(c2, &rel);
+                    panDone = !c2->panCached() &&
+                              c2->playingCount() == 3;
+                }
+                printf("[multi-cap] playing=%d mpv=%d panCache=%d "
+                       "panDone=%d\n",
+                       c2 ? c2->playingCount() : -1, mpvKids,
+                       int(panCache), int(panDone));
+                check(capOk && panCache && panDone,
+                      "multi cap 3 playing, pan snapshot cache");
+                g_focusMaxVideos = savedCap;
+                QKeyEvent space2(QEvent::KeyPress, Qt::Key_Space,
+                                 Qt::NoModifier);
+                QCoreApplication::sendEvent(&fo2, &space2);
             }
             // Split off->on preserves scrollbar place (top entry).
             {

@@ -203,6 +203,7 @@ void PlacesPanel::queueRefresh() {
                 if (gen != m_gen || i >= m_items.size()) return;
                 if (!img.isNull()) {
                     m_items[i].img = img;
+                    m_items[i].cache = QPixmap();
                     layout();
                     if (!m_userMoved) fit();
                     layoutMpv();
@@ -228,6 +229,10 @@ void PlacesPanel::queueRefresh() {
         update();
     }
     void MultiFocusCanvas::clearItems() {
+        m_cacheMode = false;
+        m_viewCache = QPixmap();
+        m_settleTimer.stop();
+        m_playingCount = 0;
         ++m_gen;
         m_timer.stop();
         for (auto &it : m_items)
@@ -243,6 +248,7 @@ void PlacesPanel::queueRefresh() {
     }
     void MultiFocusCanvas::setOverlap(bool on) {
         if (m_overlap == on) return;
+        endViewCache();
         m_overlap = on;
         m_userMoved = false;
         fit();
@@ -264,17 +270,20 @@ void PlacesPanel::queueRefresh() {
                 b.center() * m_zoom;
     }
     void MultiFocusCanvas::resizeEvent(QResizeEvent *) {
+        endViewCache();
         if (!m_userMoved) fit();
         layoutMpv();
     }
     void MultiFocusCanvas::wheelEvent(QWheelEvent *e) {
+        if (!m_overlap) beginViewCache();
         double old = m_zoom;
         m_zoom = qBound(0.01, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87),
                         20.0);
         QPointF cur = e->position();
         m_pan = cur - (cur - m_pan) * (m_zoom / old); // cursor anchored
         m_userMoved = true;
-        layoutMpv();
+        if (m_cacheMode) m_settleTimer.start(); // crisp on settle
+        else layoutMpv();
         update();
         e->accept();
     }
@@ -287,34 +296,86 @@ void PlacesPanel::queueRefresh() {
     }
     void MultiFocusCanvas::mouseMoveEvent(QMouseEvent *e) {
         if (!m_dragging) return;
+        if (!m_overlap && !m_cacheMode &&
+            (e->pos() - m_dragStart).manhattanLength() > 4)
+            beginViewCache();
         m_pan = m_panStart + (e->pos() - m_dragStart);
         m_userMoved = true;
-        layoutMpv();
-        update();
+        if (!m_cacheMode) layoutMpv();
+        update(); // cache mode: one pixmap blit
     }
-    void MultiFocusCanvas::mouseReleaseEvent(QMouseEvent *) { m_dragging = false; }
+    void MultiFocusCanvas::mouseReleaseEvent(QMouseEvent *) {
+        m_dragging = false;
+        endViewCache();
+    }
     void MultiFocusCanvas::mouseDoubleClickEvent(QMouseEvent *) {
+        endViewCache();
         m_userMoved = false;
         fit();
         layoutMpv();
         update();
     }
-    void MultiFocusCanvas::paintEvent(QPaintEvent *) {
+    void MultiFocusCanvas::paintEvent(QPaintEvent *e) {
         QPainter p(this);
-        p.setRenderHint(QPainter::SmoothPixmapTransform);
+        if (m_cacheMode && !m_viewCache.isNull()) {
+            double scale = m_zoom / m_cacheZoom;
+            QPointF tl = (m_cacheOrigin - m_cachePan) * scale + m_pan;
+            if (scale != 1.0)
+                p.setRenderHint(QPainter::SmoothPixmapTransform);
+            p.drawPixmap(QRectF(tl, QSizeF(m_viewCache.size()) * scale),
+                         m_viewCache, QRectF(m_viewCache.rect()));
+            return;
+        }
         if (m_overlap) {
             int i = qBound(0, int(m_fade), qMax(0, int(m_items.size()) - 1));
             double frac = m_fade - i;
-            paintItem(p, i, 1.0);
+            paintItem(p, i, 1.0, e->rect());
             if (frac > 0.001 && i + 1 < m_items.size())
-                paintItem(p, i + 1, frac);
+                paintItem(p, i + 1, frac, e->rect());
             return;
         }
         for (int i = 0; i < m_items.size(); ++i) {
             // Playing videos paint themselves as child widgets.
-            if (m_items[i].mpv && m_items[i].mpv->isVisible()) continue;
-            paintItem(p, i, 1.0);
+            if (m_items[i].mpv && m_items[i].appliedVisible) continue;
+            paintItem(p, i, 1.0, e->rect());
         }
+    }
+    void MultiFocusCanvas::beginViewCache() {
+        if (m_cacheMode || m_overlap || width() <= 0 || height() <= 0)
+            return;
+        // Snapshot viewport + 40% margin each side: panning into
+        // the margin still shows content, not blank.
+        int mx = width() * 2 / 5, my = height() * 2 / 5;
+        m_viewCache = QPixmap(width() + 2 * mx, height() + 2 * my);
+        m_viewCache.fill(Qt::transparent);
+        m_cacheOrigin = QPointF(-mx, -my);
+        m_cacheZoom = m_zoom;
+        m_cachePan = m_pan;
+        QRect clip(-mx, -my, m_viewCache.width(), m_viewCache.height());
+        {
+            QPainter p(&m_viewCache);
+            p.translate(mx, my);
+            for (int i = 0; i < m_items.size(); ++i)
+                paintItem(p, i, 1.0, clip);
+        }
+        m_cacheMode = true;
+        for (auto &it : m_items) {
+            if (!it.mpv) continue;
+            it.mpv->hide();
+            it.appliedVisible = false;
+            if (g_focusPausePan && !it.appliedPaused) {
+                it.mpv->setPaused(true);
+                it.appliedPaused = true;
+            }
+        }
+    }
+    void MultiFocusCanvas::endViewCache() {
+        if (!m_cacheMode) return;
+        m_cacheMode = false;
+        m_viewCache = QPixmap();
+        m_settleTimer.stop();
+        layoutMpv(); // reposition, show, resume
+        update();
     }
     QThreadPool *MultiFocusCanvas::loadPool() {
         static QThreadPool *pool = [] {
@@ -389,28 +450,57 @@ void MultiFocusCanvas::layout() {
             return it.mpv->currentFrame();
         return it.img;
     }
-    void MultiFocusCanvas::paintItem(QPainter &p, int i, double opacity) {
+    void MultiFocusCanvas::paintItem(QPainter &p, int i, double opacity,
+                                     const QRect &clip) {
         if (i < 0 || i >= m_items.size()) return;
         Item &it = m_items[i];
         QRectF r = screenRect(it);
-        if (!r.intersects(rect())) return;
+        if (!r.intersects(QRectF(clip))) return;
         p.setOpacity(opacity);
+        bool liveFrame = it.e.kind == Kind::Video && it.mpv &&
+                         it.mpv->hasFrame();
         QImage img = itemImage(it);
         if (!img.isNull()) {
-            // Visible crop only, sampled from source (zoom-safe).
-            QRectF vis = r.intersected(rect());
-            double sx = img.width() / r.width();
-            double sy = img.height() / r.height();
-            QRectF src((vis.x() - r.x()) * sx, (vis.y() - r.y()) * sy,
-                       vis.width() * sx, vis.height() * sy);
-            p.drawImage(vis, img, src);
+            QRectF vis = r.intersected(QRectF(clip));
+            if (!liveFrame && opacity == 1.0) {
+                // Cached pre-scaled pixmap: repaint = 1:1 blit,
+                // not a smooth-scale of the source every time.
+                QSize want = r.size().toSize();
+                if (qMax(want.width(), want.height()) > 1920)
+                    want = want.scaled(1920, 1920, Qt::KeepAspectRatio);
+                if (it.cache.isNull() || it.cacheSrc != img.size() ||
+                    qAbs(it.cacheFor.width() - want.width()) > 2 ||
+                    qAbs(it.cacheFor.height() - want.height()) > 2) {
+                    it.cache = QPixmap::fromImage(img.scaled(
+                        want, Qt::IgnoreAspectRatio,
+                        Qt::SmoothTransformation));
+                    it.cacheFor = want;
+                    it.cacheSrc = img.size();
+                }
+                double sx = double(it.cache.width()) / r.width();
+                double sy = double(it.cache.height()) / r.height();
+                QRectF src((vis.x() - r.x()) * sx, (vis.y() - r.y()) * sy,
+                           vis.width() * sx, vis.height() * sy);
+                if (qAbs(sx - 1.0) > 0.01)
+                    p.setRenderHint(QPainter::SmoothPixmapTransform);
+                p.drawPixmap(vis, it.cache, src);
+                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            } else {
+                double sx = img.width() / r.width();
+                double sy = img.height() / r.height();
+                QRectF src((vis.x() - r.x()) * sx, (vis.y() - r.y()) * sy,
+                           vis.width() * sx, vis.height() * sy);
+                p.setRenderHint(QPainter::SmoothPixmapTransform);
+                p.drawImage(vis, img, src);
+                p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+            }
         } else {
             p.fillRect(r, QColor(40, 40, 46));
             p.setPen(Qt::white);
             p.drawText(r, Qt::AlignCenter, it.e.name);
         }
         if (it.e.kind == Kind::Video &&
-            !(it.mpv && it.mpv->isVisible())) {
+            !(it.mpv && it.appliedVisible)) {
             p.setPen(Qt::white);
             QFont f = p.font();
             f.setPixelSize(qBound(14, int(r.height() / 6), 64));
@@ -421,39 +511,142 @@ void MultiFocusCanvas::layout() {
     }
     MpvWidget *MultiFocusCanvas::ensureVideo(Item &it) {
         if (!it.mpv) {
-            it.mpv = new MpvWidget(this);
+            int videos = 0;
+            for (auto &o : m_items)
+                if (o.e.kind == Kind::Video) ++videos;
+            // Auto: fast decode once many tiles compete.
+            int mode = g_focusDecode == 0
+                ? (videos > 6 ? 1 : 2) : g_focusDecode;
+            it.mpv = new MpvWidget(this, true, mode);
             it.mpv->setAttribute(Qt::WA_TransparentForMouseEvents);
             it.mpv->setMuted(true); // multi: never a chorus
+            it.appliedPaused = false; // playFile starts playing
             it.mpv->playFile(it.e.path);
         }
         return it.mpv;
     }
     void MultiFocusCanvas::layoutMpv() {
-        int playing = 0;
+        if (m_cacheMode) return;
+        qint64 now = QDateTime::currentMSecsSinceEpoch();
+        int cap = qBound(1, g_focusMaxVideos, 64);
         int cur = qBound(0, int(m_fade), qMax(0, int(m_items.size()) - 1));
+        // Pick who plays: biggest visible area first (zoomed-in
+        // tiles win over tiny ones), already-playing get a bonus
+        // so the set doesn't churn while panning a little.
+        QVector<int> cand;
+        for (int i = 0; i < m_items.size(); ++i) {
+            Item &it = m_items[i];
+            it.want = false;
+            if (it.e.kind != Kind::Video) continue;
+            if (m_overlap) {
+                if (i == cur || (i == cur + 1 && cap > 1)) cand.push_back(i);
+            } else if (screenRect(it).intersects(rect())) {
+                cand.push_back(i);
+            }
+        }
+        if (!m_overlap)
+            std::sort(cand.begin(), cand.end(), [this](int a, int b) {
+                auto score = [this](int i) {
+                    QRectF v = screenRect(m_items[i]).intersected(rect());
+                    double area = v.width() * v.height();
+                    return m_items[i].want || m_items[i].appliedVisible
+                        ? area * 4.0 : area; // sticky: poster-load relayouts must not churn the set
+                };
+                return score(a) > score(b);
+            });
+        int wantN = qMin(int(cand.size()), m_overlap ? 2 : cap);
+        for (int k = 0; k < wantN; ++k) {
+            m_items[cand[k]].want = true;
+            m_items[cand[k]].lastWantMs = now;
+        }
+        // Auto budget: ~360 tile-frames/s total render+paint.
+        int fps = g_focusTileFps > 0 ? g_focusTileFps
+            : m_overlap ? 30 : qBound(8, 360 / qMax(1, wantN), 30);
+        int res = g_focusTileRes > 0 ? g_focusTileRes
+            : m_overlap || wantN <= 6 ? 1280 : wantN <= 12 ? 640
+            : wantN <= 24 ? 480 : wantN <= 48 ? 360 : 256;
+        int playing = 0;
         for (int i = 0; i < m_items.size(); ++i) {
             Item &it = m_items[i];
             if (it.e.kind != Kind::Video) continue;
-            QRectF r = screenRect(it);
-            bool want = false;
-            if (m_overlap)
-                want = (i == cur || i == cur + 1);
-            else
-                want = r.intersects(rect()) && playing < 6;
-            if (want) {
-                ++playing;
+            if (it.want) {
+                if (!it.mpv && !m_overlap) {
+                    // Stagger starts: 16 loadfiles at once thrash
+                    // the HDD and spike CPU. 3 per 150ms.
+                    if (now - m_startWindowMs > 150) {
+                        m_startWindowMs = now;
+                        m_startsInWindow = 0;
+                    }
+                    if (m_startsInWindow >= 3) {
+                        if (!m_startQueued) {
+                            m_startQueued = true;
+                            QTimer::singleShot(160, this, [this] {
+                                m_startQueued = false;
+                                layoutMpv();
+                                update();
+                            });
+                        }
+                        continue; // poster until its turn
+                    }
+                    ++m_startsInWindow;
+                }
                 MpvWidget *m = ensureVideo(it);
-                m->setPaused(false);
+                ++playing;
+                m->setTileRenderCap(fps, res,
+                                    fps > 0 ? (i * 37) % (1000 / fps) : 0);
+                if (it.appliedPaused) {
+                    m->setPaused(false);
+                    it.appliedPaused = false;
+                }
                 if (m_overlap) {
-                    m->hide(); // frames painted with fade opacity
+                    if (it.appliedVisible) {
+                        m->hide();
+                        it.appliedVisible = false;
+                    }
                 } else {
-                    m->setGeometry(r.toRect());
-                    m->show();
-                    m->raise();
+                    QRect g = screenRect(it).toRect();
+                    if (g != it.appliedGeom) {
+                        m->setGeometry(g);
+                        it.appliedGeom = g;
+                    }
+                    if (!it.appliedVisible) {
+                        m->show();
+                        m->raise();
+                        it.appliedVisible = true;
+                    }
                 }
             } else if (it.mpv) {
-                it.mpv->setPaused(true);
-                it.mpv->hide();
+                if (!it.appliedPaused) {
+                    it.mpv->setPaused(true);
+                    it.appliedPaused = true;
+                }
+                if (it.appliedVisible) {
+                    it.mpv->hide();
+                    it.appliedVisible = false;
+                }
+            }
+        }
+        m_playingCount = playing;
+        // Bound live mpv instances (demuxer+decoder each): keep
+        // playing set + a few recent, drop the stalest paused.
+        int created = 0;
+        for (auto &it : m_items) if (it.mpv) ++created;
+        int excess = created - (cap + 6);
+        if (excess > 0) {
+            QVector<int> stale;
+            for (int i = 0; i < m_items.size(); ++i)
+                if (m_items[i].mpv && !m_items[i].want) stale.push_back(i);
+            std::sort(stale.begin(), stale.end(), [this](int a, int b) {
+                return m_items[a].lastWantMs < m_items[b].lastWantMs;
+            });
+            for (int k = 0; k < qMin(excess, int(stale.size())); ++k) {
+                Item &it = m_items[stale[k]];
+                it.mpv->stop();
+                delete it.mpv;
+                it.mpv = nullptr;
+                it.appliedGeom = QRect();
+                it.appliedVisible = false;
+                it.appliedPaused = true;
             }
         }
     }
@@ -1074,10 +1267,22 @@ bool FocusOverlay::videoSelGeometry(QImage &frame, QRect &dest) {
     void FocusOverlay::paintEvent(QPaintEvent *e) {
         QPainter bg(this);
         if (!m_backdrop.isNull()) {
-            bg.setRenderHint(QPainter::SmoothPixmapTransform);
-            bg.drawPixmap(rect(), m_backdrop);
+            // Backdrop+tint baked at window size once; repaint is
+            // a clipped blit, not a full smooth-scale + alpha fill
+            // (that ran under every multi-canvas repaint).
+            if (m_backdropScaled.size() != size() ||
+                m_backdropKey != m_backdrop.cacheKey()) {
+                m_backdropScaled = QPixmap(size());
+                QPainter bp(&m_backdropScaled);
+                bp.setRenderHint(QPainter::SmoothPixmapTransform);
+                bp.drawPixmap(rect(), m_backdrop);
+                bp.fillRect(rect(), QColor(10, 10, 14, 170));
+                m_backdropKey = m_backdrop.cacheKey();
+            }
+            bg.drawPixmap(e->rect(), m_backdropScaled, e->rect());
+        } else {
+            bg.fillRect(e->rect(), QColor(10, 10, 14, 170));
         }
-        bg.fillRect(rect(), QColor(10, 10, 14, 170));
         QWidget::paintEvent(e);
         if (m_selecting) {
             QPainter p(this);

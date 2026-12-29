@@ -203,6 +203,11 @@ extern bool g_previewDim;
 extern bool g_hiddenFilesDefault;   // Settings > Folder
 extern bool g_hiddenFoldersDefault; // per-folder manual overrides win
 extern double g_altScrubPercent; // % of duration per Alt+scroll notch
+extern int g_focusMaxVideos; // multi-focus playing cap (Settings > Focus)
+extern int g_focusTileFps;   // 0 = auto frame budget
+extern int g_focusTileRes;   // 0 = auto, else long-edge cap px
+extern int g_focusDecode;    // 0 auto, 1 fast, 2 balanced, 3 full
+extern bool g_focusPausePan; // pause tile videos while panning
 // Disabled menu/button text: stylesheet color + palette Disabled
 // roles still drew extra dark on KDE/Breeze (System palette can
 // disagree with the menu bg). Paint-time fix: derive a translucent
@@ -1674,6 +1679,10 @@ class MultiFocusCanvas : public QWidget {
             connect(&m_timer, &QTimer::timeout, this, [this] {
                 if (m_overlap && isVisible()) update();
             });
+            m_settleTimer.setSingleShot(true);
+            m_settleTimer.setInterval(140);
+            connect(&m_settleTimer, &QTimer::timeout, this,
+                    [this] { if (!m_dragging) endViewCache(); });
         }
     void setItems(const QVector<Entry> &entries);
     void clearItems();
@@ -1681,6 +1690,8 @@ class MultiFocusCanvas : public QWidget {
     bool overlap() const;
     double fadePos() const;
     double zoom() const;
+    int playingCount() const { return m_playingCount; }
+    bool panCached() const { return m_cacheMode; }
     QRectF itemRect(int i) const;
     void setOverlap(bool on);
     void setFade(double pos);
@@ -1699,15 +1710,29 @@ private:
             QImage img;
             QRectF rect;
             MpvWidget *mpv = nullptr;
+            QPixmap cache;      // img pre-scaled to screen size
+            QSize cacheFor;     // screen size cache was made for
+            QSize cacheSrc;     // img size cache was made from
+            QRect appliedGeom;
+            bool appliedVisible = false;
+            bool appliedPaused = true;
+            bool want = false;
+            qint64 lastWantMs = 0;
         };
     static QThreadPool *loadPool();
     double aspect(const Item &it) const;
     void layout();
     QRectF screenRect(const Item &it) const;
     QImage itemImage(Item &it);
-    void paintItem(QPainter &p, int i, double opacity);
+    void paintItem(QPainter &p, int i, double opacity,
+                   const QRect &clip);
     MpvWidget *ensureVideo(Item &it);
     void layoutMpv();
+    // Pan/zoom: snapshot the view (+margin) into one pixmap and
+    // blit it while moving. No per-item repaint, no child-widget
+    // geometry churn, videos hidden (and paused) until settle.
+    void beginViewCache();
+    void endViewCache();
     QVector<Item> m_items;
     QRectF m_bounds;
     double m_zoom = 1.0, m_fade = 0;
@@ -1716,6 +1741,15 @@ private:
     bool m_overlap = false, m_dragging = false, m_userMoved = false;
     quint64 m_gen = 0;
     QTimer m_timer;
+    QTimer m_settleTimer;
+    QPixmap m_viewCache;
+    bool m_cacheMode = false;
+    double m_cacheZoom = 1.0;
+    QPointF m_cachePan, m_cacheOrigin;
+    int m_playingCount = 0;
+    qint64 m_startWindowMs = 0;
+    int m_startsInWindow = 0;
+    bool m_startQueued = false;
 };
 
 class FocusOverlay : public QWidget {
@@ -1913,6 +1947,8 @@ private:
     int m_rot = 0;
     bool m_flipH = false, m_flipV = false, m_invert = false;
     QPixmap m_backdrop;
+    QPixmap m_backdropScaled; // backdrop+tint at window size
+    qint64 m_backdropKey = 0;
     QPoint m_lastDrag;
     bool m_dragging = false;
     QStackedWidget *m_stack;

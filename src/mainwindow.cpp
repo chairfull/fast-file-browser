@@ -230,6 +230,11 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
             g_altScrubPercent = qBound(0.1, settings.value("altScrubSpeed").toDouble() * 2.0, 10.0);
             settings.setValue("altScrubPercent", g_altScrubPercent);
         }
+        g_focusMaxVideos = qBound(1, settings.value("focusMaxVideos", 12).toInt(), 64);
+        g_focusTileFps = settings.value("focusTileFps", 0).toInt();
+        g_focusTileRes = settings.value("focusTileRes", 0).toInt();
+        g_focusDecode = qBound(0, settings.value("focusDecode", 0).toInt(), 3);
+        g_focusPausePan = settings.value("focusPausePan", true).toBool();
         g_previewFill = settings.value("previewFill", true).toBool();
         g_previewWindowBounds = settings.value("previewWindowBounds", true).toBool();
         g_scrollBars = settings.value("scrollBars", false).toBool();
@@ -1349,6 +1354,41 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             form->addRow("Alt+scroll per notch:", speed);
             form->addRow(slider);
             tabs->addTab(video, "Video");
+            // Focus tab: multi-select Space grid video budget.
+            auto *focus = new QWidget(tabs);
+            auto *fform2 = new QFormLayout(focus);
+            auto *maxVid = new QSpinBox(focus);
+            maxVid->setObjectName("focusMaxVideos");
+            maxVid->setRange(1, 64);
+            maxVid->setValue(g_focusMaxVideos);
+            fform2->addRow("Max playing videos:", maxVid);
+            auto *tileFps = new QComboBox(focus);
+            tileFps->setObjectName("focusTileFps");
+            tileFps->addItem("Auto", 0);
+            for (int f : {30, 24, 15, 12, 8})
+                tileFps->addItem(QString("%1 fps").arg(f), f);
+            tileFps->setCurrentIndex(
+                qMax(0, tileFps->findData(g_focusTileFps)));
+            fform2->addRow("Tile frame rate:", tileFps);
+            auto *tileRes = new QComboBox(focus);
+            tileRes->setObjectName("focusTileRes");
+            tileRes->addItem("Auto", 0);
+            for (int r : {1280, 960, 720, 480, 360, 240})
+                tileRes->addItem(QString("%1 px").arg(r), r);
+            tileRes->setCurrentIndex(
+                qMax(0, tileRes->findData(g_focusTileRes)));
+            fform2->addRow("Tile resolution:", tileRes);
+            auto *decode = new QComboBox(focus);
+            decode->setObjectName("focusDecode");
+            decode->addItems({"Auto", "Fast", "Balanced", "Full"});
+            decode->setCurrentIndex(g_focusDecode);
+            fform2->addRow("Tile decode:", decode);
+            auto *pausePan = new QCheckBox(
+                "Pause videos while panning", focus);
+            pausePan->setObjectName("focusPausePan");
+            pausePan->setChecked(g_focusPausePan);
+            fform2->addRow(pausePan);
+            tabs->addTab(focus, "Focus");
             // Icon tab; Preview subsection (was Edit > Preview
             // Image Settings).
             auto *preview = new QWidget(tabs);
@@ -1405,6 +1445,16 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             if (dlg.exec() == QDialog::Accepted) {
                 g_altScrubPercent = speed->value();
                 appSettings().setValue("altScrubPercent", g_altScrubPercent);
+                g_focusMaxVideos = maxVid->value();
+                g_focusTileFps = tileFps->currentData().toInt();
+                g_focusTileRes = tileRes->currentData().toInt();
+                g_focusDecode = decode->currentIndex();
+                g_focusPausePan = pausePan->isChecked();
+                st.setValue("focusMaxVideos", g_focusMaxVideos);
+                st.setValue("focusTileFps", g_focusTileFps);
+                st.setValue("focusTileRes", g_focusTileRes);
+                st.setValue("focusDecode", g_focusDecode);
+                st.setValue("focusPausePan", g_focusPausePan);
                 st.setValue("thumbSize", size->value());
                 g_thumbSize.store(size->value());
                 st.setValue("thumbFormat", fmt->currentText());

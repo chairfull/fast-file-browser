@@ -4,6 +4,7 @@
 #include <QMetaObject>
 #include <QPainter>
 #include <QElapsedTimer>
+#include <QDateTime>
 #include <QtGlobal>
 #include <cstring>
 #include <QSettings>
@@ -87,7 +88,8 @@ static QHash<QString, QString> &mediaInfoCache() {
     static QHash<QString, QString> c; return c;
 }
 
-MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
+MpvWidget::MpvWidget(QWidget *parent, bool tile, int decodeMode)
+    : QWidget(parent), m_tile(tile) {
     // Not opaque: paint leaves the letterbox area unpainted so the focus
     // backdrop (or grid, in hover) shows there instead of black bars.
     if (!api()) return;
@@ -125,6 +127,24 @@ MpvWidget::MpvWidget(QWidget *parent) : QWidget(parent) {
     api()->set_option_string(m_mpv, "dscale", "bilinear");
     api()->set_option_string(m_mpv, "dither", "no");
     api()->set_option_string(m_mpv, "correct-downscaling", "no");
+    if (tile) {
+        // Measured (720p24 h264, Deckard libavcodec): threads 4
+        // vs 1 = same total CPU, so 4N threads only oversubscribe.
+        // skiploopfilter -17% CPU, skipframe=nonref -45% (drops
+        // B-frames nothing references; motion stays, at tile size
+        // the deblock loss is invisible). fps/res caps alone save
+        // ~nothing: decode dominates, they only cut GUI render.
+        api()->set_option_string(m_mpv, "vd-lavc-threads", "1");
+        api()->set_option_string(m_mpv, "demuxer-max-bytes", "8388608");
+        api()->set_option_string(m_mpv, "demuxer-max-back-bytes", "2097152");
+        api()->set_option_string(m_mpv, "framedrop", "decoder+vo");
+        if (decodeMode < 3)
+            api()->set_option_string(m_mpv, "vd-lavc-skiploopfilter", "all");
+        if (decodeMode == 1) {
+            api()->set_option_string(m_mpv, "vd-lavc-fast", "yes");
+            api()->set_option_string(m_mpv, "vd-lavc-skipframe", "nonref");
+        }
+    }
     api()->set_option_string(m_mpv, "input-default-bindings", "no");
     api()->set_option_string(m_mpv, "config", "no");
     // Debug: PHOTON_MPV_OPTS="k=v,k2=v2" overrides for A/B tests.
@@ -187,13 +207,23 @@ void MpvWidget::onMpvUpdate(void *ctx) {
 
 void MpvWidget::renderFrame() {
     if (!m_render || width() <= 0 || height() <= 0) return;
+    if (m_tile && m_tileFps > 0 && m_frameReady && !m_paused) {
+        // Skip this frame; the next update callback brings a
+        // newer one. Paused/first frames always render.
+        qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (m_nextRenderMs < 1000000) // phase offset, first cap
+            m_nextRenderMs = now + m_nextRenderMs;
+        if (now < m_nextRenderMs) return;
+        m_nextRenderMs = now + 850 / m_tileFps; // slack: cap==source fps must not halve
+    }
     if (!(api()->render_context_update(m_render) & MPV_RENDER_UPDATE_FRAME)) return;
     // Render at unrotated dims; paint rotates. Rendering into the swapped
     // widget size would warp the aspect ratio. Capped at 1280 long edge
     // (mpv scales into this buffer on the GUI thread) and even-sized:
     // odd targets made mpv's scaler crop round past the frame
     // (mp_image_crop assert, 2026-12-24 hover crash).
-    QSize renderSize = renderSizeFor(size(), m_rot, QSize(m_vw, m_vh));
+    QSize renderSize = renderSizeFor(size(), m_rot, QSize(m_vw, m_vh),
+                                     m_renderCapEdge);
     if (m_frame.size() != renderSize)
         // bgra/ARGB32, not bgr0/RGB32: bgr0 leaves alpha=0 and
         // RGB32 requires 0xFF there -- QGraphicsOpacityEffect
@@ -265,6 +295,8 @@ void MpvWidget::paintEvent(QPaintEvent *) {
             double h = img.width() / va;
             src = QRectF(0, (img.height() - h) / 2, img.width(), h);
         }
+        if (img.width() < dest.width())
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
         p.drawImage(QRectF((width() - dest.width()) / 2,
                            (height() - dest.height()) / 2,
                            dest.width(), dest.height()), img, src);
