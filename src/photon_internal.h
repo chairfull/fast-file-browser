@@ -1944,6 +1944,8 @@ private:
                                     QSize shown, QPoint origin, QSize avail);
     void pdfRender();
     void renderImage();
+    void scheduleSvgCrop(const QRectF &frac, QSize out);
+    void requestSvgCrop();
     QLabel *m_title, *m_hint, *m_imageLabel;
     QPushButton *m_gridBtn = nullptr, *m_overlapBtn = nullptr;
     MultiFocusCanvas *m_multi = nullptr;
@@ -1988,6 +1990,13 @@ private:
     int m_renderRot = 0;
     bool m_renderFlipH = false, m_renderFlipV = false, m_renderInvert = false;
     QImage m_xformImg;
+    // SVG infinite zoom: vector re-render of visible crop only.
+    QImage m_svgCrop;
+    QRectF m_svgCropFrac;
+    QRectF m_svgWantFrac;
+    QSize m_svgWantOut;
+    quint64 m_svgGen = 0;
+    QTimer *m_svgTimer = nullptr;
 };
 // Drag-a-tab snap segments: blue edge zones over the panes.
 // Zone: 0 left, 1 right, 2 top, 3 bottom, -1 none.

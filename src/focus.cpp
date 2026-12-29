@@ -679,6 +679,7 @@ void MultiFocusCanvas::layout() {
         m_img = QImage();
         m_renderImgKey = -1;
         m_xformImg = QImage(); m_renderImgKey = -1;
+        m_svgCrop = QImage(); m_svgCropFrac = QRectF(); ++m_svgGen;
         auto startImageLoad = [this, gen](const QString &path, bool archiveFallback) {
             auto *watcher = new QFutureWatcher<QImage>(this);
             connect(watcher, &QFutureWatcher<QImage>::finished, this,
@@ -975,13 +976,20 @@ void MultiFocusCanvas::layout() {
     void FocusOverlay::wheelEvent(QWheelEvent *e) {
         if (m_stack->currentIndex() != 0) { QWidget::wheelEvent(e); return; }
         double old = m_zoom;
-        m_zoom = qBound(0.1, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87), 20.0);
+        // SVG is math: no practical zoom cap, crop re-renders.
+        double cap = isSvgPath(m_path) ? 10000.0 : 20.0;
+        m_zoom = qBound(0.1, m_zoom * (e->angleDelta().y() > 0 ? 1.15 : 0.87), cap);
         // Zoom centred on cursor, not image centre.
         QPointF c = QPointF(m_imageLabel->mapTo(this, QPoint(0, 0))) +
                     QPointF(m_imageLabel->width() / 2.0, m_imageLabel->height() / 2.0);
         QPointF cur = e->position();
         m_pan = (cur - c - (cur - c - QPointF(m_pan)) * (m_zoom / old)).toPoint();
         renderImage();
+        // Label even before decode lands (renderImage bails).
+        m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
+        m_zoomLabel->adjustSize();
+        m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
+        m_zoomLabel->show(); m_zoomLabel->raise();
     }
     void FocusOverlay::mousePressEvent(QMouseEvent *e) {
         if (e->button() == Qt::RightButton) {
@@ -1460,6 +1468,152 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                       (avail.height() - shown.height()) / 2 + m_pan.y());
         m_shownOrigin = m_imageLabel->mapTo(this, origin);
         drawVisibleCrop(p, m_xformImg, shown, origin, avail);
+        bool plainSvg = isSvgPath(m_path) && !m_rot && !m_flipH &&
+                        !m_flipV && !m_invert;
+        if (plainSvg && !m_svgCrop.isNull() &&
+            m_svgCropFrac.isValid()) {
+            QRectF dest(origin.x() + m_svgCropFrac.x() * shown.width(),
+                        origin.y() + m_svgCropFrac.y() * shown.height(),
+                        m_svgCropFrac.width() * shown.width(),
+                        m_svgCropFrac.height() * shown.height());
+            QRectF vis = dest.intersected(QRectF(QPointF(0, 0), avail));
+            if (!vis.isEmpty() && dest.width() > 0) {
+                double kx = m_svgCrop.width() / dest.width();
+                double ky = m_svgCrop.height() / dest.height();
+                QRectF src((vis.x() - dest.x()) * kx,
+                           (vis.y() - dest.y()) * ky,
+                           vis.width() * kx, vis.height() * ky);
+                p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                p.drawImage(vis, m_svgCrop, src);
+            }
+        }
         m_imageLabel->setPixmap(canvas);
+        // Source pixels exhausted? Re-render the visible crop
+        // from the vector (debounced, async).
+        if (plainSvg && shown.width() > m_img.width() * 1.05) {
+            QRect vis = QRect(QPoint(0, 0), avail)
+                            .intersected(QRect(origin, shown));
+            if (!vis.isEmpty()) {
+                QRectF frac(double(vis.x() - origin.x()) / shown.width(),
+                            double(vis.y() - origin.y()) / shown.height(),
+                            double(vis.width()) / shown.width(),
+                            double(vis.height()) / shown.height());
+                bool covered = m_svgCropFrac.contains(frac) &&
+                    m_svgCrop.width() >= vis.width() * 0.9;
+                if (!covered) scheduleSvgCrop(frac, vis.size());
+            }
+        }
         updateSelBox();
+    }
+
+    // Re-render just the visible region of an SVG: inline the
+    // original inside a wrapper whose viewBox is the crop, so
+    // any zoom stays vector-sharp. Fallback: big full render,
+    // cropped (still far sharper than the 1600px base).
+    static QImage renderSvgCrop(const QString &path, QRectF frac,
+                                QSize out) {
+        if (!path.endsWith(".svgz", Qt::CaseInsensitive) &&
+            QFileInfo(path).size() < 16 * 1024 * 1024) {
+            QFile f(path);
+            if (f.open(QIODevice::ReadOnly)) {
+                QString text = QString::fromUtf8(f.readAll());
+                int root = text.indexOf("<svg");
+                int rootEnd = root >= 0 ? text.indexOf('>', root) : -1;
+                int close = text.lastIndexOf("</svg>");
+                if (root >= 0 && rootEnd > root && close > rootEnd) {
+                    QString tag = text.mid(root, rootEnd - root);
+                    auto attr = [&tag](const char *name) {
+                        QRegularExpression re(
+                            QString("\\b%1\\s*=\\s*\"([^\"]*)\"").arg(name));
+                        auto m = re.match(tag);
+                        return m.hasMatch() ? m.captured(1) : QString();
+                    };
+                    QRectF vb;
+                    QStringList parts = attr("viewBox")
+                        .split(QRegularExpression("[\\s,]+"),
+                               Qt::SkipEmptyParts);
+                    if (parts.size() == 4)
+                        vb = QRectF(parts[0].toDouble(),
+                                    parts[1].toDouble(),
+                                    parts[2].toDouble(),
+                                    parts[3].toDouble());
+                    if (!vb.isValid() || vb.isEmpty()) {
+                        double w = attr("width").toDouble();
+                        double h = attr("height").toDouble();
+                        if (w > 0 && h > 0) vb = QRectF(0, 0, w, h);
+                    }
+                    if (vb.isValid() && !vb.isEmpty()) {
+                        QRectF crop(vb.x() + frac.x() * vb.width(),
+                                    vb.y() + frac.y() * vb.height(),
+                                    frac.width() * vb.width(),
+                                    frac.height() * vb.height());
+                        QString inner = text.mid(rootEnd + 1,
+                                                 close - rootEnd - 1);
+                        QString wrap = QString(
+                            "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                            "xmlns:xlink=\"http://www.w3.org/1999/xlink\" "
+                            "width=\"%1\" height=\"%2\" "
+                            "viewBox=\"%3 %4 %5 %6\" "
+                            "preserveAspectRatio=\"none\">"
+                            "<svg x=\"%7\" y=\"%8\" width=\"%9\" "
+                            "height=\"%10\" viewBox=\"%7 %8 %9 %10\">"
+                            "%11</svg></svg>")
+                            .arg(out.width()).arg(out.height())
+                            .arg(crop.x()).arg(crop.y())
+                            .arg(crop.width()).arg(crop.height())
+                            .arg(vb.x()).arg(vb.y())
+                            .arg(vb.width()).arg(vb.height())
+                            .arg(inner);
+                        QTemporaryFile tmp(
+                            QDir::tempPath() + "/photon-svg-XXXXXX.svg");
+                        if (tmp.open()) {
+                            tmp.write(wrap.toUtf8());
+                            tmp.flush();
+                            QImage img = decodeSvg(tmp.fileName(), out);
+                            if (!img.isNull()) return img;
+                        }
+                    }
+                }
+            }
+        }
+        QImage full = decodeSvg(path, QSize(8192, 8192));
+        if (full.isNull()) return {};
+        QRect r(int(frac.x() * full.width()),
+                int(frac.y() * full.height()),
+                qMax(1, int(frac.width() * full.width())),
+                qMax(1, int(frac.height() * full.height())));
+        return full.copy(r.intersected(full.rect()));
+    }
+    void FocusOverlay::scheduleSvgCrop(const QRectF &frac, QSize out) {
+        m_svgWantFrac = frac;
+        m_svgWantOut = out;
+        if (!m_svgTimer) {
+            m_svgTimer = new QTimer(this);
+            m_svgTimer->setSingleShot(true);
+            connect(m_svgTimer, &QTimer::timeout, this,
+                    [this] { requestSvgCrop(); });
+        }
+        m_svgTimer->start(100); // settle after zoom/pan burst
+    }
+    void FocusOverlay::requestSvgCrop() {
+        if (!isSvgPath(m_path) || m_svgWantFrac.isEmpty()) return;
+        const quint64 gen = ++m_svgGen;
+        const quint64 loadGen = m_loadGen;
+        QString path = m_path;
+        QRectF frac = m_svgWantFrac;
+        QSize out = m_svgWantOut;
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                [this, watcher, gen, loadGen, frac] {
+                    QImage img = watcher->result();
+                    watcher->deleteLater();
+                    if (gen != m_svgGen || loadGen != m_loadGen ||
+                        img.isNull())
+                        return;
+                    m_svgCrop = std::move(img);
+                    m_svgCropFrac = frac;
+                    renderImage();
+                });
+        watcher->setFuture(QtConcurrent::run(
+            [path, frac, out] { return renderSvgCrop(path, frac, out); }));
     }

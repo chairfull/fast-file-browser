@@ -13,6 +13,7 @@
                         view()->searchByCrop(path);
                     });
             connect(m_focus, &FocusOverlay::closed, this, [this] {
+                updateChildChip(); // pills back after focus
                 if (view()) view()->setFocus();
             });
         }
@@ -1015,6 +1016,16 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         } else if (m_hiddenChip) {
             m_hiddenChip->hide();
         }
+        // Pills never over focus/preview: hiddenChanged etc. call
+        // us while they are up and raise() put pills on top.
+        if (m_focus && m_focus->isVisible()) {
+            m_childChip->hide();
+            if (m_hiddenChip) m_hiddenChip->hide();
+            m_focus->raise();
+        } else if (auto *pv = FileView::sharedPreview();
+                   pv && pv->isVisible() && pv->parentWidget() == this) {
+            pv->raise();
+        }
     }
     int MainWindow::snapZoneAt(QPoint globalPos) {
         if (!m_snap || m_snap->isHidden()) return -1;
@@ -1022,8 +1033,11 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
     }
     void MainWindow::showSnap(QPoint globalPos) {
         if (!m_snap) return;
-        QRect r(m_paneSplit->mapTo(this, QPoint(0, 0)),
-                m_paneSplit->size());
+        // Based on the current hero pane, not the whole window:
+        // with a split up, zones are halves of the hero side.
+        QWidget *heroPane = m_tabs->currentWidget();
+        if (!heroPane) heroPane = m_tabs;
+        QRect r(heroPane->mapTo(this, QPoint(0, 0)), heroPane->size());
         m_snap->setGeometry(r);
         m_snap->zone = m_snap->zoneAt(m_snap->mapFromGlobal(globalPos));
         m_snap->show();
@@ -1280,9 +1294,19 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     if (tw == m_tabs && page &&
                         (zone >= 0 || intoPane)) {
                         // Into a pane / edge: child of the hero
-                        // we were in; dragging that hero itself
-                        // nests it under the next hero, or splits
-                        // a copy when it is the only hero.
+                        // we were in. Dragging that hero into
+                        // itself splits a copy of itself as its
+                        // own child (not nested under another).
+                        if (page == prevHero) {
+                            if (auto *fv =
+                                    qobject_cast<FileView *>(page)) {
+                                addTab(fv->dir(), m_tabs2);
+                                m_tabs2->show();
+                                setSplitLayout(zone >= 0 ? zone : 1);
+                                syncChrome();
+                            }
+                            return true;
+                        }
                         QWidget *hero = nullptr;
                         if (prevHero && prevHero != page &&
                             m_tabs->indexOf(prevHero) >= 0)

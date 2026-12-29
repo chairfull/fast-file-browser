@@ -2253,6 +2253,83 @@ int runTransferTests() {
                 check(ok, "per-hero workspace children, hidden "
                           "bubble, exact snap zone");
             }
+            // Self-drag copy split, hero-based snap, pills
+            // under focus, SVG zoom uncapped.
+            {
+                QString hA = tmp.path() + "/selfA";
+                QDir().mkpath(hA);
+                write(hA + "/a.txt", "a");
+                write(hA + "/t.svg",
+                      "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                      "viewBox=\"0 0 100 100\"><rect width=\"100\" "
+                      "height=\"100\" fill=\"red\"/></svg>");
+                MainWindow swin(hA);
+                swin.resize(1200, 700);
+                swin.show();
+                QCoreApplication::processEvents();
+                auto tabs = swin.findChildren<QTabWidget *>();
+                QTabWidget *hero = tabs[0]->count() == 1
+                                       ? tabs[0] : tabs[1];
+                QTabWidget *child = hero == tabs[0] ? tabs[1]
+                                                    : tabs[0];
+                // Drag current hero into itself: copy child.
+                swin.moveTabToOtherPane(hero, 0, 1);
+                QCoreApplication::processEvents();
+                auto *cv = qobject_cast<FileView *>(
+                    child->currentWidget());
+                bool selfCopy = hero->count() == 1 &&
+                                child->count() == 1 && cv &&
+                                cv->dir() == hA;
+                // Snap rect = hero pane, not whole window.
+                SnapOverlay *snap = nullptr;
+                for (QWidget *w : swin.findChildren<QWidget *>())
+                    if (auto *so = dynamic_cast<SnapOverlay *>(w))
+                        snap = so;
+                QWidget *hp = hero->currentWidget();
+                QRect want;
+                bool heroSnap = pumpUntil([&] {
+                    swin.showSnap(
+                        swin.mapToGlobal(QPoint(100, 300)));
+                    want = QRect(hp->mapTo(&swin, QPoint(0, 0)),
+                                 hp->size());
+                    return snap && snap->geometry() == want &&
+                           snap->width() < swin.width();
+                }, 5000);
+                swin.hideSnap();
+                // Pills hide under focus, return after.
+                swin.focusFile(hA + "/t.svg");
+                QCoreApplication::processEvents();
+                swin.updateChildChip();
+                auto *cc = swin.findChild<QLabel *>("childChip");
+                bool pillsUnder = cc && !cc->isVisible() &&
+                                  swin.focusOverlay()->isVisible();
+                // SVG wheel zoom past the raster cap of 20.
+                FocusOverlay *fo = swin.focusOverlay();
+                for (int i = 0; i < 40; ++i) {
+                    QWheelEvent we(QPointF(600, 350),
+                                   QPointF(600, 350), QPoint(),
+                                   QPoint(0, 120), Qt::NoButton,
+                                   Qt::NoModifier, Qt::NoScrollPhase,
+                                   false);
+                    QCoreApplication::sendEvent(fo, &we);
+                }
+                auto zl = fo->findChildren<QLabel *>();
+                bool svgZoom = false;
+                for (QLabel *l : zl)
+                    if (l->text().endsWith('%') &&
+                        l->text().chopped(1).toInt() > 2000)
+                        svgZoom = true;
+                fo->closeFocus();
+                QCoreApplication::processEvents();
+                bool pillsBack = cc && cc->isVisible();
+                printf("[selfsplit] copy=%d heroSnap=%d pills=%d/%d "
+                       "svgZoom=%d\n", int(selfCopy), int(heroSnap),
+                       int(pillsUnder), int(pillsBack), int(svgZoom));
+                check(selfCopy && heroSnap && pillsUnder &&
+                          pillsBack && svgZoom,
+                      "self copy split, hero snap, pills under "
+                      "focus, svg infinite zoom");
+            }
             // Disabled Undo paint: dim translucent in both
             // themes, never extra dark. Grab + pixel-check.
             for (int dark = 0; dark <= 1; ++dark) {
