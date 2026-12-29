@@ -30,7 +30,7 @@ HOME=${HOME:-$(getent passwd "$(id -u)" | cut -d: -f6)}
 export HOME
 
 # --- deps (sudo only if something is actually missing) ---
-DEPS="qt6-base-dev qt6-image-formats-plugins libqt6svg6 librsvg2-bin fonts-noto-color-emoji libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr git curl unzip"
+DEPS="qt6-base-dev qt6-image-formats-plugins libqt6svg6 librsvg2-bin fonts-noto-color-emoji libmpv-dev cmake ninja-build g++ ffmpeg poppler-utils tesseract-ocr git curl unzip ccache mold"
 # Qt >= 6.8 (Kubuntu 25.04+): libqt6svg6 no longer ships the qsvg
 # plugin; qt6-svg-plugins does. On 24.04 that package does not exist
 # and naming it would fail the whole apt transaction.
