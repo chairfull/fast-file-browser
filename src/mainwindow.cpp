@@ -633,7 +633,12 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
     }
     void MainWindow::setupTabWidget(QTabWidget *tw) {
         tw->setTabsClosable(true);
-        tw->setMovable(true);
+        // NOT movable: QTabBar's native drag hides/shifts the
+        // dragged tab, and our release (consumed to split/make
+        // child) never reached it, so the parent tab stayed
+        // gone until another tab was clicked. Reorder is manual
+        // in handlePaneEvent (ghost in hand, moveTab on release).
+        tw->setMovable(false);
         tw->tabBar()->setAcceptDrops(true); // drop files onto a tab
         tw->tabBar()->setContextMenuPolicy(Qt::CustomContextMenu);
         tw->tabBar()->installEventFilter(this);
@@ -1095,6 +1100,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             if (v) m_tabs->tabBar()->setTabToolTip(i, v->dir());
         }
         ensureCloseButtons(m_tabs);
+        m_tabs->tabBar()->update();
     }
     void MainWindow::updatePills() {
         bool focusUp = m_focus && m_focus->isVisible();
@@ -1315,7 +1321,24 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                         ghost = parentLabel(pp);
                     showSnap(me->globalPosition().toPoint(), ghost);
                 } else {
-                    if (m_snap && !m_snap->isHidden()) hideSnap();
+                    // In-hand ghost while reordering/dwelling
+                    // (native movable drag is off, see setup).
+                    if ((me->pos() - m_tabDragStart)
+                            .manhattanLength() > 12 && m_snap) {
+                        m_snapTarget = nullptr;
+                        m_snap->setGeometry(rect());
+                        m_snap->zone = -1;
+                        if (auto *pp = dynamic_cast<ParentPage *>(
+                                m_tabDragPage))
+                            m_snap->ghostText = parentLabel(pp);
+                        m_snap->ghostPos =
+                            mapFromGlobal(me->globalPosition().toPoint());
+                        m_snap->show();
+                        m_snap->raise();
+                        m_snap->update();
+                    } else if (m_snap && !m_snap->isHidden()) {
+                        hideSnap();
+                    }
                     int over = tw->tabBar()->tabAt(me->pos());
                     QWidget *overPage = over >= 0
                         ? tw->widget(over) : nullptr;
@@ -1338,8 +1361,17 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             } else if (ev->type() == QEvent::MouseButtonRelease &&
                        m_tabDragSource == tw) {
                 auto *me = static_cast<QMouseEvent *>(ev);
-                int zone = snapZoneAt(me->globalPosition().toPoint());
-                ChildPane *target = m_snapTarget;
+                // Ghost overlay covers the window while dragging
+                // on the bar; its zone must not turn a bar
+                // release (reorder/dwell) into a pane split.
+                bool outsideBar =
+                    me->pos().y() > tw->tabBar()->height() + 4 ||
+                    me->pos().x() < -4 ||
+                    me->pos().x() > tw->tabBar()->width() + 4;
+                int zone = outsideBar
+                    ? snapZoneAt(me->globalPosition().toPoint()) : -1;
+                ChildPane *target = outsideBar ? m_snapTarget
+                                               : nullptr;
                 hideSnap();
                 QWidget *page = m_tabDragPage;
                 QWidget *prevParent = m_tabDragPrevParent;
@@ -1377,6 +1409,23 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     if (parent)
                         makeChild(parent, page, zone >= 0 ? zone : 1,
                                   target);
+                    return true;
+                }
+                // Dropped back on the bar, no dwell target:
+                // manual reorder (movable is off).
+                if (page && (me->pos() - m_tabDragStart)
+                                .manhattanLength() > 12) {
+                    int from = tw->indexOf(page);
+                    int to = tw->tabBar()->tabAt(me->pos());
+                    if (to < 0 && tw->count() > 0 &&
+                        me->pos().x() > tw->tabBar()
+                                            ->tabRect(tw->count() - 1)
+                                            .right())
+                        to = tw->count() - 1;
+                    if (from >= 0 && to >= 0 && to != from) {
+                        tw->tabBar()->moveTab(from, to);
+                        syncChrome();
+                    }
                     return true;
                 }
             }
@@ -1579,47 +1628,73 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         return v;
     }
     void MainWindow::applyTheme(const QString &name) {
+        // QPalette() inherits the *current* app palette, so a
+        // Light palette built from it on a dark system kept dark
+        // Midlight/ToolTip roles: black colour button in the
+        // filter bar, dark tooltip. Set every role we rely on.
+        static QPalette systemPal;
+        static bool haveSystem = false;
+        if (!haveSystem) { systemPal = qApp->palette(); haveSystem = true; }
         if (name == "System") {
-            qApp->setPalette(QPalette());
+            qApp->setPalette(systemPal);
         } else if (name == "Light") {
-            QPalette p;
+            QPalette p = systemPal;
             p.setColor(QPalette::Window, QColor(245, 245, 245));
             p.setColor(QPalette::WindowText, Qt::black);
             p.setColor(QPalette::Base, Qt::white);
+            p.setColor(QPalette::AlternateBase, QColor(238, 238, 238));
             p.setColor(QPalette::Text, Qt::black);
             p.setColor(QPalette::Button, QColor(235, 235, 235));
             p.setColor(QPalette::ButtonText, Qt::black);
+            p.setColor(QPalette::BrightText, Qt::white);
+            p.setColor(QPalette::Light, Qt::white);
+            p.setColor(QPalette::Midlight, QColor(225, 225, 225));
+            p.setColor(QPalette::Mid, QColor(190, 190, 190));
+            p.setColor(QPalette::Dark, QColor(150, 150, 150));
+            p.setColor(QPalette::Shadow, QColor(110, 110, 110));
+            p.setColor(QPalette::Highlight, QColor(60, 110, 180));
+            p.setColor(QPalette::HighlightedText, Qt::white);
+            p.setColor(QPalette::ToolTipBase, QColor(250, 250, 250));
+            p.setColor(QPalette::ToolTipText, Qt::black);
+            p.setColor(QPalette::PlaceholderText, QColor(120, 120, 120));
             for (auto role : {QPalette::WindowText, QPalette::Text,
                               QPalette::ButtonText})
                 p.setColor(QPalette::Disabled, role, QColor(0, 0, 0, 90));
             qApp->setPalette(p);
         } else {
-            QPalette p;
+            QPalette p = systemPal;
             p.setColor(QPalette::Window, QColor(32, 32, 36));
             p.setColor(QPalette::WindowText, QColor(230, 230, 230));
             p.setColor(QPalette::Base, QColor(24, 24, 28));
+            p.setColor(QPalette::AlternateBase, QColor(40, 40, 46));
             p.setColor(QPalette::Text, QColor(230, 230, 230));
             p.setColor(QPalette::Button, QColor(45, 45, 50));
             p.setColor(QPalette::ButtonText, QColor(230, 230, 230));
+            p.setColor(QPalette::BrightText, Qt::white);
+            p.setColor(QPalette::Light, QColor(70, 70, 78));
+            p.setColor(QPalette::Midlight, QColor(56, 56, 62));
+            p.setColor(QPalette::Mid, QColor(38, 38, 42));
+            p.setColor(QPalette::Dark, QColor(20, 20, 24));
+            p.setColor(QPalette::Shadow, Qt::black);
             p.setColor(QPalette::Highlight, QColor(60, 110, 180));
+            p.setColor(QPalette::HighlightedText, Qt::white);
+            p.setColor(QPalette::ToolTipBase, QColor(45, 45, 50));
+            p.setColor(QPalette::ToolTipText, QColor(230, 230, 230));
+            p.setColor(QPalette::PlaceholderText, QColor(150, 150, 150));
             for (auto role : {QPalette::WindowText, QPalette::Text,
                               QPalette::ButtonText})
                 p.setColor(QPalette::Disabled, role,
                            QColor(230, 230, 230, 90));
             qApp->setPalette(p);
         }
-        // App stylesheet repolishes every widget; tooltip style can
-        // land after first paint instead of inside the ctor.
-        QTimer::singleShot(0, this, [] {
-            // Disabled items (Undo with empty stack) drew extra
-            // dark under Breeze/custom palettes: dim translucent
-            // text instead, matching the theme's foreground.
-            bool dark = qApp->palette().color(QPalette::Window)
-                            .lightness() < 128;
-            (void)dark; // disabled text: PhotonStyle paint, not CSS
-            qApp->setStyleSheet(
-                "QToolTip{background:palette(window);color:palette(window-text);border:none;}");
-        });
+        // Explicit tooltip colours: palette() refs in the app
+        // stylesheet resolved against the tooltip's own (stale
+        // dark) palette, unreadable in light mode.
+        QPalette pal = qApp->palette();
+        qApp->setStyleSheet(QString(
+            "QToolTip{background:%1;color:%2;border:none;}")
+            .arg(pal.color(QPalette::ToolTipBase).name(),
+                 pal.color(QPalette::ToolTipText).name()));
         update();
     }
     void MainWindow::showSearchPopup() {

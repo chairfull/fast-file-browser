@@ -1609,6 +1609,9 @@ public:
     public:
         explicit ColorPopup(QWidget *p = nullptr)
             : QWidget(p, Qt::Popup | Qt::FramelessWindowHint) {
+            setAttribute(Qt::WA_StyledBackground);
+            setStyleSheet("ColorPopup{background:palette(window);"
+                          "color:palette(window-text);}");
             auto *lay = new QVBoxLayout(this);
             lay->setContentsMargins(8, 8, 8, 8);
             lay->setSpacing(6);

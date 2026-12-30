@@ -499,13 +499,20 @@ void MultiFocusCanvas::layout() {
             p.setPen(Qt::white);
             p.drawText(r, Qt::AlignCenter, it.e.name);
         }
-        if (it.e.kind == Kind::Video &&
+        // Poster badge only in grid. Overlap paints live frames
+        // with the mpv widget hidden, so appliedVisible is false
+        // there and the badge sat on playing video. Drawn as a
+        // triangle: "▶" rendered as a yellow emoji glyph.
+        if (!m_overlap && it.e.kind == Kind::Video &&
             !(it.mpv && it.appliedVisible)) {
-            p.setPen(Qt::white);
-            QFont f = p.font();
-            f.setPixelSize(qBound(14, int(r.height() / 6), 64));
-            p.setFont(f);
-            p.drawText(r, Qt::AlignCenter, "▶");
+            double s = qBound(14.0, r.height() / 6, 64.0);
+            QPointF c = r.center();
+            QPolygonF tri({c + QPointF(-s * 0.35, -s * 0.5),
+                           c + QPointF(-s * 0.35, s * 0.5),
+                           c + QPointF(s * 0.55, 0)});
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(255, 255, 255, 220));
+            p.drawPolygon(tri);
         }
         p.setOpacity(1.0);
     }

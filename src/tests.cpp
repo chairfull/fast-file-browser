@@ -2197,6 +2197,45 @@ int runTransferTests() {
                         parent->widget(0));
                     ok = parent->count() == 2 && ppA &&
                          ppA->visibleLeaves().size() == 2;
+                    // Parent tab must stay in the strip after a
+                    // split (native movable drag hid it until a
+                    // tab switch) and manual reorder must work.
+                    QCoreApplication::processEvents();
+                    bool tabAlive = !parent->tabBar()->isMovable() &&
+                        parent->tabBar()->tabRect(0).width() > 0 &&
+                        !parent->tabText(0).isEmpty();
+                    auto dragTab = [&](int from, int to) {
+                        QPoint a = parent->tabBar()
+                                       ->tabRect(from).center();
+                        QPoint b = parent->tabBar()
+                                       ->tabRect(to).center();
+                        QMouseEvent pr(QEvent::MouseButtonPress,
+                                       QPointF(a), QPointF(a),
+                                       Qt::LeftButton, Qt::LeftButton,
+                                       Qt::NoModifier);
+                        wwin.handlePaneEvent(parent->tabBar(), &pr);
+                        QMouseEvent mv(QEvent::MouseMove, QPointF(b),
+                                       QPointF(b), Qt::NoButton,
+                                       Qt::LeftButton, Qt::NoModifier);
+                        wwin.handlePaneEvent(parent->tabBar(), &mv);
+                        QMouseEvent rl(QEvent::MouseButtonRelease,
+                                       QPointF(b), QPointF(b),
+                                       Qt::LeftButton, Qt::NoButton,
+                                       Qt::NoModifier);
+                        wwin.handlePaneEvent(parent->tabBar(), &rl);
+                        QCoreApplication::processEvents();
+                    };
+                    QWidget *pageB = parent->widget(1);
+                    dragTab(1, 0);
+                    bool reordered = parent->widget(0) == pageB &&
+                                     parent->widget(1) == pageA;
+                    dragTab(0, 1); // restore A,B order
+                    reordered = reordered &&
+                                parent->widget(0) == pageA &&
+                                parent->tabBar()->tabRect(0).width() > 0;
+                    printf("[parent-tab] alive=%d reorder=%d\n",
+                           int(tabAlive), int(reordered));
+                    ok = ok && tabAlive && reordered;
                     // Parent B: one child, F3 splits copy.
                     parent->setCurrentIndex(1);
                     QCoreApplication::processEvents();
@@ -2426,6 +2465,41 @@ int runTransferTests() {
                           pillsBack && svgZoom,
                       "self copy split, leaf snap, pills under "
                       "focus, svg infinite zoom");
+            }
+            // Light theme on a dark system palette: every role
+            // light (black colour button / dark tooltip bug).
+            {
+                QVariant savedTheme = appSettings().value("theme");
+                QPalette before = qApp->palette();
+                QPalette darkSys = before;
+                darkSys.setColor(QPalette::Window, QColor(30, 30, 30));
+                darkSys.setColor(QPalette::Midlight, QColor(20, 20, 20));
+                darkSys.setColor(QPalette::ToolTipBase,
+                                 QColor(20, 20, 20));
+                darkSys.setColor(QPalette::ToolTipText,
+                                 QColor(230, 230, 230));
+                qApp->setPalette(darkSys);
+                appSettings().setValue("theme", "Light");
+                MainWindow twin(tmp.path());
+                QPalette pal = qApp->palette();
+                bool lightOk =
+                    pal.color(QPalette::Midlight).lightness() > 200 &&
+                    pal.color(QPalette::ToolTipBase).lightness() > 200 &&
+                    pal.color(QPalette::ToolTipText).lightness() < 60 &&
+                    qApp->styleSheet().contains(
+                        pal.color(QPalette::ToolTipBase).name());
+                printf("[light-theme] midlight=%s tooltip=%s/%s ok=%d\n",
+                       qPrintable(pal.color(QPalette::Midlight).name()),
+                       qPrintable(pal.color(QPalette::ToolTipBase).name()),
+                       qPrintable(pal.color(QPalette::ToolTipText).name()),
+                       int(lightOk));
+                check(lightOk, "light theme complete palette, tooltip");
+                if (savedTheme.isValid())
+                    appSettings().setValue("theme", savedTheme);
+                else
+                    appSettings().remove("theme");
+                qApp->setPalette(before);
+                qApp->setStyleSheet(QString());
             }
             // Disabled Undo paint: dim translucent in both
             // themes, never extra dark. Grab + pixel-check.
