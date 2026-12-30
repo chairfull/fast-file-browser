@@ -483,12 +483,17 @@ QElapsedTimer g_bootClock;
     bool PhotonApp::notify(QObject *o, QEvent *e) {
         static const bool debug = qEnvironmentVariableIsSet("PHOTON_DEBUG");
         if (!debug) return QApplication::notify(o, e);
+        // Capture before notify: handler may delete o (watchers
+        // deleteLater + deferred delete inside the same event),
+        // dereferencing after was the PHOTON_DEBUG segfault.
+        const char *cls = o->metaObject()->className();
+        QString objName = o->objectName();
+        int type = int(e->type());
         QElapsedTimer t; t.start();
         bool r = QApplication::notify(o, e);
         if (t.elapsed() >= 4)
             qWarning() << "[gui]" << g_bootClock.elapsed() << t.elapsed()
-                       << "ms event" << int(e->type())
-                       << o->metaObject()->className() << o->objectName();
+                       << "ms event" << type << cls << objName;
         return r;
     }
 void dbgBoot(const char *what, const QString &extra) {

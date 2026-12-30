@@ -814,6 +814,7 @@ struct Entry {
     QString name, path;
     bool isDir = false;
     qint64 size = 0, mtime = 0;
+    bool statKnown = true; // false: names-first, size/mtime pending
     Kind kind = Kind::Other;
     QPixmap thumb;
     bool thumbRequested = false;
@@ -1119,6 +1120,12 @@ class FileView : public QWidget {
             qint64 cacheAgeMs = 0;
             qint64 submitMs = 0, workerStartMs = 0, workerDoneMs = 0;
             qint64 readdirMs = 0, sortMs = 0;
+            // Names-first (big folders): entries shown from readdir
+            // d_type alone; allEntries carries the filtered-out
+            // names (hidden/category) for backfill + cache.
+            bool namesOnly = false;
+            QVector<Entry> allEntries;
+            qint64 dirMtimeMs = 0;
         };
 public:
     explicit FileView(QWidget *p = nullptr);
@@ -1149,6 +1156,8 @@ public:
     bool scrollBarsVisible() const;
     int scrollBarWidth() const;
     int entryCount() const;
+    bool statPending() const { return m_statToken != 0; }
+    void setSortModeForTest(int mode, bool dirsFirst);
     int loadedThumbCount() const;
     int thumbPoolActive() const;
     bool packReady() const;
@@ -1296,6 +1305,16 @@ protected:
     static void finishThumbJob(const QString &key, const QImage &img,
                                    const QByteArray &jpeg, bool generated);
     void requestVisibleThumbs();
+    // Names-first stat backfill: visible window first, then rest
+    // in chunks; merge updates entries/base/all in place.
+    struct StatResult { QString name; qint64 size = 0, mtime = 0;
+                        bool isDir = false, ok = false; };
+    void startStatBackfill(int token, const QString &path,
+                           bool showHiddenFiles, bool showHiddenFolders);
+    void mergeStats(const QVector<StatResult> &batch, bool finalBatch,
+                    int token, const QString &path,
+                    bool showHiddenFiles, bool showHiddenFolders);
+    void statVisibleNow(const QStringList &names);
     static FileView *&previewOwner();
     static HoverPreview *&sharedPreview();
     void closeOwnPreview();
@@ -1368,6 +1387,11 @@ private:
     QString m_dir;
     QVector<Entry> m_entries;
     QVector<Entry> m_baseEntries;
+    QVector<Entry> m_statAll; // names-first: all names awaiting stat
+    int m_statToken = 0;
+    qint64 m_statDirMtimeMs = 0;
+    std::shared_ptr<std::atomic<bool>> m_statCancel;
+    QSet<QString> m_statInFlight;
     QString m_filterQuery;
     QString m_filterForceSem;
     int m_preserveFilterScroll = -1;

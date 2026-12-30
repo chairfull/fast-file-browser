@@ -3384,6 +3384,46 @@ int runTransferTests() {
             g_hiddenFilesDefault = savedDef;
         }
 
+        // Names-first listing: big folder paints from readdir,
+        // stat backfill merges, size sort + filter + hidden exact.
+        {
+            QString nd = tmp.path() + "/namesfirst";
+            QDir().mkpath(nd + "/subdir");
+            for (int i = 0; i < 300; ++i)
+                write(nd + QString("/f%1.zzq").arg(i, 3, 10, QChar('0')),
+                      QByteArray(i + 1, 'x'));
+            write(nd + "/.secret.zzq", "s");
+            QFile::link(nd + "/subdir", nd + "/linkdir");
+            qputenv("PHOTON_NAMES_FIRST_MIN", "50");
+            v.setSortModeForTest(4, true); // SizeBig
+            v.navigate(nd);
+            bool landed = pumpUntil(
+                [&] { return v.dir() == nd && v.entryCount() == 302; },
+                5000);
+            bool backfilled = pumpUntil(
+                [&] { return !v.statPending() &&
+                             v.entrySize(nd + "/f299.zzq") == 300; },
+                10000);
+            const auto &snap = v.entriesSnapshot();
+            bool sorted = snap.size() == 302 && snap[0].isDir &&
+                snap[1].isDir && snap[2].name == "f299.zzq" &&
+                snap[2].statKnown;
+            bool hiddenOk = v.hiddenDotCount() >= 1;
+            v.setFilter("f299");
+            bool filtered = pumpUntil(
+                [&] { return v.entryCount() == 1; }, 5000);
+            v.setFilter("");
+            pumpUntil([&] { return v.entryCount() == 302; }, 5000);
+            printf("[names-first] landed=%d backfilled=%d sorted=%d "
+                   "hidden=%d filtered=%d\n",
+                   int(landed), int(backfilled), int(sorted),
+                   int(hiddenOk), int(filtered));
+            check(landed && backfilled && sorted && hiddenOk && filtered,
+                  "names-first: backfill, size sort, hidden, filter");
+            qputenv("PHOTON_NAMES_FIRST_MIN", "2000");
+            v.setSortModeForTest(0, true); // Name
+        }
+
         // Pinboard with a missing item: opens (async stat), no hang,
         // relink is one bounded walk on its own pool.
         {

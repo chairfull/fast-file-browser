@@ -184,6 +184,7 @@
     }
     void FileView::prepareClose() {
         m_closing.store(true);
+        if (m_statCancel) m_statCancel->store(true);
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
         m_embPool.clear(); m_facePool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
@@ -488,6 +489,10 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             m_dirsFirst = sortVal % 2;
         }
         int token = ++m_loadToken;
+        if (m_statCancel) m_statCancel->store(true);
+        m_statToken = 0;
+        m_statAll.clear();
+        m_statInFlight.clear();
         m_loadingDir = path;
         if (!sameDir) m_reloadTimer.stop();
         bool showHiddenFiles = m_showHiddenFiles;
@@ -506,7 +511,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             qWarning() << "[load] start" << g_bootClock.elapsed() << "ms" << path << "token" << token;
         auto *watcher = new QFutureWatcher<ListedFolder>(this);
         connect(watcher, &QFutureWatcher<ListedFolder>::finished,
-                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token, freshMode, loadT0] {
+                this, [this, watcher, path, resetScroll, sameDir, wasSearch, token, freshMode, loadT0, showHiddenFiles, showHiddenFolders] {
             ListedFolder lr = watcher->result();
             watcher->deleteLater();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -575,18 +580,28 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                                QChar(0x1f) + QString::number(e.size);
                     };
                     QSet<QString> oldSet, newSet;
-                    for (const Entry &e : m_baseEntries) oldSet.insert(keyOf(e));
-                    for (const Entry &e : fresh) newSet.insert(keyOf(e));
+                    for (const Entry &e : m_baseEntries)
+                        oldSet.insert(lr.namesOnly ? e.name : keyOf(e));
+                    for (const Entry &e : fresh)
+                        newSet.insert(lr.namesOnly ? e.name : keyOf(e));
                     entriesChanged = oldSet != newSet;
                     if (entriesChanged) invalidateIndex();
                     // Carry cached per-entry data across the reload so
                     // dots/embeddings/thumbs survive a watcher refresh.
                     QHash<QString, const Entry *> oldByKey;
-                    for (const Entry &e : m_baseEntries) oldByKey.insert(keyOf(e), &e);
+                    for (const Entry &e : m_baseEntries) {
+                        oldByKey.insert(keyOf(e), &e);
+                        oldByKey.insert(e.name, &e); // names-first key
+                    }
                     for (Entry &e : fresh) {
-                        auto it = oldByKey.constFind(keyOf(e));
+                        auto it = oldByKey.constFind(
+                            e.statKnown ? keyOf(e) : e.name);
                         if (it == oldByKey.constEnd()) continue;
                         const Entry &o = *it.value();
+                        if (!e.statKnown && o.statKnown) {
+                            e.size = o.size; e.mtime = o.mtime;
+                            e.statKnown = true;
+                        }
                         e.thumb = o.thumb; e.colorHist = o.colorHist;
                         e.colorKnown = o.colorKnown; e.stats = o.stats;
                         e.dirCount = o.dirCount; e.dinoEmb = o.dinoEmb;
@@ -767,6 +782,12 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 }
                 if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                     qWarning() << "[load] handler" << t.elapsed() << "ms" << path;
+                if (lr.namesOnly) {
+                    m_statAll = lr.allEntries;
+                    m_statDirMtimeMs = lr.dirMtimeMs;
+                    startStatBackfill(token, path, showHiddenFiles,
+                                      showHiddenFolders);
+                }
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
                     emit status(loadError);
@@ -812,10 +833,17 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 // mismatches on next hit and relists.
                 qint64 dirMtimeMs =
                     QFileInfo(path).lastModified().toMSecsSinceEpoch();
-                // Raw readdir+fstatat, not entryInfoList: measured
-                // 30k files 500ms -> 111ms (VM). Blodo's names-first
-                // split would be ~30ms but size/mtime feed pack
-                // keys everywhere; this keeps semantics identical.
+                // Raw readdir, not entryInfoList: measured 30k
+                // files 500ms -> 111ms with fstatat per entry (VM).
+                // Names-first for big folders (Blodo): d_type gives
+                // dir/file + kind from extension, so names paint
+                // after readdir alone (~30ms/30k); size/mtime are
+                // statted visible-first by the GUI backfill and
+                // merged before pack keys / embeddings / size sort
+                // are trusted (Entry::statKnown). Links and
+                // DT_UNKNOWN stat inline: isDir must be exact for
+                // hidden/category filtering. Small folders stat
+                // inline as before -- no churn where it buys ~0.
                 // Always list dotfiles so they can be counted and
                 // announced instead of the folder looking fake-empty;
                 // they are filtered out below when hidden are off.
@@ -830,17 +858,27 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     QString base = path.endsWith('/') && path.size() > 1
                                        ? path.left(path.size() - 1) : path;
                     if (base == "/") base.clear();
+                    struct RawName { QByteArray name; unsigned char type; };
+                    QVector<RawName> raw;
                     while (const dirent *de = ::readdir(d)) {
                         const char *name = de->d_name;
                         if (name[0] == '.' &&
                             (!name[1] || (name[1] == '.' && !name[2])))
                             continue;
                         if (isPackFile(name)) continue;
-                        struct stat st;
-                        if (::fstatat(dfd, name, &st, 0) != 0 &&
-                            ::fstatat(dfd, name, &st,
-                                      AT_SYMLINK_NOFOLLOW) != 0)
-                            continue; // vanished mid-listing
+                        raw.push_back({QByteArray(name), de->d_type});
+                    }
+                    const int kNamesFirstMin = [] {
+                        bool ok = false;
+                        int v = qEnvironmentVariableIntValue(
+                            "PHOTON_NAMES_FIRST_MIN", &ok);
+                        return ok && v > 0 ? v : 2000;
+                    }();
+                    res.namesOnly = raw.size() >= kNamesFirstMin;
+                    res.dirMtimeMs = dirMtimeMs;
+                    fresh.reserve(raw.size());
+                    for (const RawName &rn : raw) {
+                        const char *name = rn.name.constData();
                         QString qname = QFile::decodeName(name);
                         for (const char *p = name; *p; ++p)
                             if (uchar(*p) >= 128) {
@@ -852,9 +890,21 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                         Entry e;
                         e.name = qname;
                         e.path = base + '/' + qname;
-                        e.isDir = S_ISDIR(st.st_mode);
-                        e.size = qint64(st.st_size);
-                        e.mtime = qint64(st.st_mtime);
+                        const bool needStat = !res.namesOnly ||
+                            rn.type == DT_LNK || rn.type == DT_UNKNOWN;
+                        if (needStat) {
+                            struct stat st;
+                            if (::fstatat(dfd, name, &st, 0) != 0 &&
+                                ::fstatat(dfd, name, &st,
+                                          AT_SYMLINK_NOFOLLOW) != 0)
+                                continue; // vanished mid-listing
+                            e.isDir = S_ISDIR(st.st_mode);
+                            e.size = qint64(st.st_size);
+                            e.mtime = qint64(st.st_mtime);
+                        } else {
+                            e.isDir = rn.type == DT_DIR;
+                            e.statKnown = false;
+                        }
                         e.kind = kindOf(e.name, e.isDir);
                         e.filterNameLower = lowerFast(e.name);
                         e.filterPathLower = e.filterNameLower;
@@ -866,7 +916,9 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     }
                     ::closedir(d);
                 }
-                if (res.error.isEmpty()) {
+                if (res.error.isEmpty() && !res.namesOnly) {
+                    // Names-only listings cache after backfill merge,
+                    // never with placeholder size/mtime.
                     QMutexLocker lock(&g_listingMutex);
                     g_listingCache[listingCacheKey(path, showHiddenFiles, showHiddenFolders)] =
                         {QDateTime::currentMSecsSinceEpoch(), dirMtimeMs, fresh};
@@ -881,14 +933,25 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 if (e.name.startsWith('.') &&
                     !(e.isDir ? showHiddenFolders : showHiddenFiles)) {
                     if (e.isDir) res.hiddenDotFolders++; else res.hiddenDotFiles++;
+                    if (res.namesOnly) res.allEntries.push_back(std::move(e));
                     continue;
                 }
                 int cat = e.kind == Kind::Dir ? 0 : e.kind == Kind::Image ? 1
                         : e.kind == Kind::Video ? 2 : e.kind == Kind::Audio ? 3 : 4;
-                if (!(catMask & (1 << cat))) { res.hiddenCounts[cat]++; continue; }
+                if (!(catMask & (1 << cat))) {
+                    res.hiddenCounts[cat]++;
+                    if (res.namesOnly) res.allEntries.push_back(std::move(e));
+                    continue;
+                }
                 visible.push_back(std::move(e));
             }
-            sortEntries(visible, sortMode, dirsFirst);
+            sortEntries(visible,
+                        res.namesOnly && (sortMode == SortMode::SizeBig ||
+                                          sortMode == SortMode::SizeSmall ||
+                                          sortMode == SortMode::ModifiedNew ||
+                                          sortMode == SortMode::ModifiedOld)
+                            ? SortMode::Name : sortMode,
+                        dirsFirst);
             res.sortMs = stage.elapsed();
             res.entries = std::move(visible);
             res.workerDoneMs = g_bootClock.elapsed();
@@ -900,6 +963,223 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 qWarning() << "[load] pack deferred" << path;
             return res;
         }));
+    }
+    // Names-first backfill: stat visible window first (thumbs/pack
+    // keys unblock immediately), then the rest in chunks. Merge is
+    // in place by name so selection/scroll/thumbs survive; final
+    // chunk resorts size/mtime order, caches the full listing, and
+    // re-runs filter/embeddings that were deferred on statKnown.
+    void FileView::startStatBackfill(int token, const QString &path,
+                                     bool showHiddenFiles,
+                                     bool showHiddenFolders) {
+        m_statToken = token;
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        m_statCancel = cancel;
+        QStringList order;
+        QSet<QString> queued;
+        auto pushUnknown = [&](const Entry &e) {
+            if (!e.statKnown && !queued.contains(e.name)) {
+                queued.insert(e.name);
+                order.push_back(e.name);
+            }
+        };
+        int vFirst = 0, vLast = 0;
+        visibleRange(400, &vFirst, &vLast);
+        const int visibleCount = qMax(0, vLast - vFirst);
+        for (int i = vFirst; i < vLast && i < m_entries.size(); ++i)
+            pushUnknown(m_entries[i]);
+        const int firstChunk = order.size();
+        for (const Entry &e : m_entries) pushUnknown(e);
+        for (const Entry &e : m_statAll) pushUnknown(e);
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+            qWarning() << "[names-first]" << path << "unknown" << order.size()
+                       << "visible" << visibleCount;
+        if (order.isEmpty()) {
+            mergeStats({}, true, token, path, showHiddenFiles,
+                       showHiddenFolders);
+            return;
+        }
+        for (const QString &n : order) m_statInFlight.insert(n);
+        auto self = QPointer<FileView>(this);
+        runGlobal([self, cancel, token, path, order, firstChunk,
+                   showHiddenFiles, showHiddenFolders] {
+            QString base = path.endsWith('/') && path.size() > 1
+                               ? path.left(path.size() - 1) : path;
+            if (base == "/") base.clear();
+            int i = 0;
+            while (i < order.size()) {
+                if (cancel->load()) return;
+                int chunk = i == 0 && firstChunk > 0
+                                ? qMin(firstChunk, 512) : 4096;
+                int end = qMin(int(order.size()), i + chunk);
+                QVector<StatResult> batch;
+                batch.reserve(end - i);
+                for (; i < end; ++i) {
+                    StatResult r;
+                    r.name = order[i];
+                    QByteArray p = QFile::encodeName(base + '/' + r.name);
+                    struct stat st;
+                    if (::stat(p.constData(), &st) == 0 ||
+                        ::lstat(p.constData(), &st) == 0) {
+                        r.ok = true;
+                        r.isDir = S_ISDIR(st.st_mode);
+                        r.size = qint64(st.st_size);
+                        r.mtime = qint64(st.st_mtime);
+                    }
+                    batch.push_back(std::move(r));
+                }
+                const bool finalBatch = i >= order.size();
+                if (!self) return;
+                QMetaObject::invokeMethod(self.data(),
+                    [self, batch, finalBatch, token, path,
+                     showHiddenFiles, showHiddenFolders] {
+                        if (self)
+                            self->mergeStats(batch, finalBatch, token, path,
+                                             showHiddenFiles,
+                                             showHiddenFolders);
+                    }, Qt::QueuedConnection);
+            }
+        });
+    }
+    void FileView::statVisibleNow(const QStringList &names) {
+        QStringList todo;
+        for (const QString &n : names)
+            if (!m_statInFlight.contains(n)) {
+                m_statInFlight.insert(n);
+                todo.push_back(n);
+            }
+        if (todo.isEmpty() || m_dir.isEmpty()) return;
+        const int token = m_loadToken;
+        const QString path = m_dir;
+        auto self = QPointer<FileView>(this);
+        runGlobal([self, token, path, todo] {
+            QString base = path.endsWith('/') && path.size() > 1
+                               ? path.left(path.size() - 1) : path;
+            if (base == "/") base.clear();
+            QVector<StatResult> batch;
+            for (const QString &name : todo) {
+                StatResult r;
+                r.name = name;
+                QByteArray p = QFile::encodeName(base + '/' + name);
+                struct stat st;
+                if (::stat(p.constData(), &st) == 0 ||
+                    ::lstat(p.constData(), &st) == 0) {
+                    r.ok = true;
+                    r.isDir = S_ISDIR(st.st_mode);
+                    r.size = qint64(st.st_size);
+                    r.mtime = qint64(st.st_mtime);
+                }
+                batch.push_back(std::move(r));
+            }
+            if (!self) return;
+            QMetaObject::invokeMethod(self.data(),
+                [self, batch, token, path] {
+                    if (self)
+                        self->mergeStats(batch, false, token, path,
+                                         false, false);
+                }, Qt::QueuedConnection);
+        });
+    }
+    void FileView::mergeStats(const QVector<StatResult> &batch,
+                              bool finalBatch, int token,
+                              const QString &path, bool showHiddenFiles,
+                              bool showHiddenFolders) {
+        if (token != m_loadToken || m_dir != path) return;
+        QHash<QString, StatResult> byName;
+        byName.reserve(batch.size() * 2);
+        for (const StatResult &r : batch) {
+            byName.insert(r.name, r);
+            m_statInFlight.remove(r.name);
+        }
+        auto apply = [&](QVector<Entry> &list) {
+            for (int i = list.size() - 1; i >= 0; --i) {
+                Entry &e = list[i];
+                if (e.statKnown) continue;
+                auto it = byName.constFind(e.name);
+                if (it == byName.constEnd()) continue;
+                if (!it->ok) { list.removeAt(i); continue; } // vanished
+                e.size = it->size;
+                e.mtime = it->mtime;
+                e.isDir = it->isDir;
+                e.kind = kindOf(e.name, e.isDir);
+                e.statKnown = true;
+                e.sizeCache.clear();
+                e.dateCache.clear();
+                e.cellCache = QPixmap();
+                e.labelCache = QPixmap();
+                e.cellCacheKey = e.labelCacheKey = 0;
+            }
+        };
+        apply(m_entries);
+        apply(m_baseEntries);
+        apply(m_statAll);
+        if (!finalBatch) {
+            update();
+            requestVisibleThumbs();
+            return;
+        }
+        m_statToken = 0;
+        m_statInFlight.clear();
+        // Cache the completed listing (base + filtered-out =
+        // pre-filter). Over the 20k cache cap: skip, a 30k-entry
+        // copy on the GUI thread costs more than it saves.
+        if (m_baseEntries.size() + m_statAll.size() <= 20000) {
+            QVector<Entry> all = m_baseEntries;
+            all += m_statAll;
+            QMutexLocker lock(&g_listingMutex);
+            g_listingCache[listingCacheKey(path, showHiddenFiles,
+                                           showHiddenFolders)] =
+                {QDateTime::currentMSecsSinceEpoch(), m_statDirMtimeMs,
+                 std::move(all)};
+            pruneListingCacheLocked();
+        }
+        m_statAll.clear();
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+            qWarning() << "[names-first] backfill done" << path
+                       << m_loadClock.elapsed() << "ms since load";
+        const bool resort = m_sortMode == SortMode::SizeBig ||
+                            m_sortMode == SortMode::SizeSmall ||
+                            m_sortMode == SortMode::ModifiedNew ||
+                            m_sortMode == SortMode::ModifiedOld;
+        if (resort) {
+            QStringList keepSelected = selectedPaths();
+            QString keepCurrent, anchorPath;
+            if (m_selected >= 0 && m_selected < m_entries.size())
+                keepCurrent = m_entries[m_selected].path;
+            int vFirst = 0, vLast = 0;
+            visibleRange(0, &vFirst, &vLast);
+            if (vFirst < m_entries.size()) anchorPath = m_entries[vFirst].path;
+            const int anchorRow = m_grid && cols() > 0 ? vFirst / cols()
+                                                       : vFirst;
+            const int intra = m_offset - anchorRow * cellH();
+            sortEntries(m_baseEntries, m_sortMode, m_dirsFirst);
+            if (m_filterQuery.isEmpty() && m_colorBucket < 0 &&
+                !m_simActive)
+                m_entries = m_baseEntries;
+            else
+                sortEntries(m_entries, m_sortMode, m_dirsFirst);
+            m_selection.clear();
+            for (int i = 0; i < m_entries.size(); ++i) {
+                if (keepSelected.contains(m_entries[i].path))
+                    m_selection.insert(i);
+                if (m_entries[i].path == keepCurrent) {
+                    m_selected = i; m_anchor = i;
+                }
+                if (m_entries[i].path == anchorPath) {
+                    int row = m_grid && cols() > 0 ? i / cols() : i;
+                    m_offset = qMax(0, row * cellH() + intra);
+                }
+            }
+            if (m_selection.isEmpty() && m_selected >= 0 &&
+                m_selected < m_entries.size())
+                m_selection.insert(m_selected);
+            updateScroll();
+        }
+        update();
+        requestVisibleThumbs();
+        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0 || m_simActive)
+            applyFilters(); // colour/sem/size tokens now exact
+        queueEmbeddings();
     }
     // Text query embeddings are computed on a worker and cached, so typing
     // never blocks the UI thread on ONNX inference.
@@ -1280,6 +1560,7 @@ bool FileView::ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbIm
             }
             return it.value();
         };
+        if (!e.statKnown) return false; // pack key needs mtime/size
         // hist: record (16 floats, +5 stats when known) beats decoding
         // the pack thumb + histogram on every restart's colour-first.
         if (!imgOut && !e.colorKnown) {
@@ -1682,6 +1963,7 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
     }
     void FileView::queueEmbeddings(bool background) {
         if (m_closing.load()) return; // deferred retry after tab close
+        if (statPending()) return; // merge final re-queues
         if (m_searchMode || isInTrash(m_dir) ||
             (!background && !isVisible())) return; // never index Trash
         // Visible cached thumbs first: embedding scan (pack parse +
@@ -2143,6 +2425,9 @@ double FileView::cellScale() const {
         if (i < 0 || i >= m_entries.size()) return -1;
         return cellRect(i).contains(pos) ? i : -1;
     }
+    void FileView::setSortModeForTest(int mode, bool dirsFirst) {
+        setSortMode(SortMode(mode), dirsFirst);
+    }
     void FileView::setSortMode(SortMode mode, bool dirsFirst) {
         m_sortMode = mode;
         m_dirsFirst = dirsFirst;
@@ -2159,12 +2444,58 @@ double FileView::cellScale() const {
     
 void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirst) {
         if (entries.size() < 2) return;
-        QCollator coll;
-        coll.setNumericMode(true);
-        coll.setCaseSensitivity(Qt::CaseInsensitive);
+        // ASCII names (the 30k-folder case): natural compare on
+        // lowercased names. QCollator sort keys cost ~100ms/30k
+        // and dominated names-first paint. Non-ASCII keeps the
+        // locale collator exactly as before.
+        bool ascii = true;
+        for (const Entry &e : entries) {
+            for (QChar c : e.name)
+                if (c.unicode() >= 128) { ascii = false; break; }
+            if (!ascii) break;
+        }
+        QVector<QString> natKeys;
         QVector<QCollatorSortKey> keys;
-        keys.reserve(entries.size());
-        for (const Entry &e : entries) keys.push_back(coll.sortKey(e.name));
+        if (ascii) {
+            natKeys.reserve(entries.size());
+            for (const Entry &e : entries)
+                natKeys.push_back(e.filterMetaReady ? e.filterNameLower
+                                                    : lowerFast(e.name));
+        } else {
+            QCollator coll;
+            coll.setNumericMode(true);
+            coll.setCaseSensitivity(Qt::CaseInsensitive);
+            keys.reserve(entries.size());
+            for (const Entry &e : entries) keys.push_back(coll.sortKey(e.name));
+        }
+        auto natCmp = [](const QString &a, const QString &b) {
+            int i = 0, j = 0;
+            while (i < a.size() && j < b.size()) {
+                QChar ca = a[i], cb = b[j];
+                if (ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9') {
+                    int i0 = i, j0 = j;
+                    while (i < a.size() && a[i] >= '0' && a[i] <= '9') ++i;
+                    while (j < b.size() && b[j] >= '0' && b[j] <= '9') ++j;
+                    int ia = i0, jb = j0;
+                    while (ia < i - 1 && a[ia] == '0') ++ia;
+                    while (jb < j - 1 && b[jb] == '0') ++jb;
+                    if (i - ia != j - jb) return i - ia < j - jb ? -1 : 1;
+                    for (int k = 0; k < i - ia; ++k)
+                        if (a[ia + k] != b[jb + k])
+                            return a[ia + k] < b[jb + k] ? -1 : 1;
+                    continue;
+                }
+                if (ca != cb) return ca < cb ? -1 : 1;
+                ++i; ++j;
+            }
+            if (i < a.size()) return 1;
+            if (j < b.size()) return -1;
+            return a.compare(b);
+        };
+        auto nameCmp = [&](int ia, int ib) {
+            return ascii ? natCmp(natKeys[ia], natKeys[ib])
+                         : keys[ia].compare(keys[ib]);
+        };
         QVector<QString> exts;
         if (mode == SortMode::Type) {
             exts.reserve(entries.size());
@@ -2177,26 +2508,36 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             const Entry &a = entries[ia], &b = entries[ib];
             if (dirsFirst && a.isDir != b.isDir) return a.isDir;
             switch (mode) {
-            case SortMode::Name: return keys[ia].compare(keys[ib]) < 0;
-            case SortMode::NameDesc: return keys[ia].compare(keys[ib]) > 0;
+            case SortMode::Name: return nameCmp(ia, ib) < 0;
+            case SortMode::NameDesc: return nameCmp(ia, ib) > 0;
             case SortMode::ModifiedNew: return a.mtime != b.mtime ? a.mtime > b.mtime
-                                                                   : keys[ia].compare(keys[ib]) < 0;
+                                                                   : nameCmp(ia, ib) < 0;
             case SortMode::ModifiedOld: return a.mtime != b.mtime ? a.mtime < b.mtime
-                                                                   : keys[ia].compare(keys[ib]) < 0;
+                                                                   : nameCmp(ia, ib) < 0;
             case SortMode::SizeBig: return a.size != b.size ? a.size > b.size
-                                                             : keys[ia].compare(keys[ib]) < 0;
+                                                             : nameCmp(ia, ib) < 0;
             case SortMode::SizeSmall: return a.size != b.size ? a.size < b.size
-                                                               : keys[ia].compare(keys[ib]) < 0;
+                                                               : nameCmp(ia, ib) < 0;
             case SortMode::Type:
                 return exts[ia] != exts[ib] ? exts[ia] < exts[ib]
-                                             : keys[ia].compare(keys[ib]) < 0;
+                                             : nameCmp(ia, ib) < 0;
             }
             return false;
         });
-        QVector<Entry> sorted;
-        sorted.reserve(entries.size());
-        for (int i : order) sorted.push_back(std::move(entries[i]));
-        entries = std::move(sorted);
+        // In-place permute: a sorted copy is 30k Entry copies.
+        QVector<char> done(entries.size(), 0);
+        for (int i = 0; i < entries.size(); ++i) {
+            if (done[i] || order[i] == i) { done[i] = 1; continue; }
+            Entry tmp = std::move(entries[i]);
+            int cur = i;
+            while (order[cur] != i) {
+                entries[cur] = std::move(entries[order[cur]]);
+                done[cur] = 1;
+                cur = order[cur];
+            }
+            entries[cur] = std::move(tmp);
+            done[cur] = 1;
+        }
     }
     void FileView::paintEvent(QPaintEvent *ev) {
         struct PaintGuard {
@@ -2829,6 +3170,7 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
              g_thumbPending.load() == 0 &&
              m_pool.activeThreadCount() == 0);
         bool folderWorkWaiting = false;
+        QStringList unknownVisible;
         // path -> (ms, count, dirMtimeMs): dir mtime moves on
         // direct add/remove, so external changes recount on
         // re-enter instead of showing a 2-min-stale count.
@@ -2928,6 +3270,12 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                             if (b.path == path) b.dirCount = count;
                     }, Qt::QueuedConnection);
                 });
+            }
+            if (!e.statKnown) {
+                // Names-first: no pack key yet. Priority-stat the
+                // visible window; merge re-calls requestVisibleThumbs.
+                unknownVisible.push_back(e.name);
+                continue;
             }
             if (!g_iconsEnabled) continue;
             if (e.isDir && !folderWorkReady) continue; // montage after files
@@ -3108,6 +3456,7 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                 finish(img, jpeg, generated);
             });
         }
+        if (!unknownVisible.isEmpty()) statVisibleNow(unknownVisible);
         if (folderWorkWaiting && !m_folderWorkDeferred) {
             m_folderWorkDeferred = true;
             QTimer::singleShot(2600, this, [this] {

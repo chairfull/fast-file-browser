@@ -145,10 +145,12 @@ float tagScore(const ImageStats &st, const QString &tag) {
     return -1; // unknown tag
 }
 QString entrySizeText(const Entry &e) {
+    if (!e.statKnown) return QString();
     if (e.sizeCache.isEmpty()) e.sizeCache = humanSize(e.size);
     return e.sizeCache;
 }
 QString entryDateText(const Entry &e) {
+    if (!e.statKnown) return QString();
     if (e.dateCache.isEmpty())
         e.dateCache = QDateTime::fromSecsSinceEpoch(e.mtime).toString("yyyy-MM-dd");
     return e.dateCache;
