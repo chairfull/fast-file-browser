@@ -1508,6 +1508,17 @@ private:
     // duplicate children must not overwrite each other.
     QHash<QString, ScrollAnchor> m_scrollByDir;
     int m_lastCols = 0, m_lastCellH = 0;
+    // Exact per-child scroll anchor: captured on user scroll /
+    // explicit restore only, never recaptured from a resize-
+    // derived offset (row-start quantisation at intermediate
+    // column counts drifted scrolls on minimise/restore,
+    // worst with several children on the same folder).
+    ScrollAnchor m_scrollAnchor;
+    QString m_scrollAnchorDir;
+    int m_scrollAnchorCellH = 0;
+    bool m_scrollAnchorValid = false, m_restoringScroll = false;
+    void captureScrollAnchor();
+    void applyScrollAnchor();
     bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
@@ -1799,6 +1810,9 @@ private:
             bool appliedPaused = true;
             bool want = false;
             qint64 lastWantMs = 0;
+            bool decodeReq = false;
+            int decodedDim = 0; // 0 = not decoded (lazy, huge sets)
+            quint64 lastUsed = 0;
         };
     static QThreadPool *loadPool();
     double aspect(const Item &it) const;
@@ -1809,6 +1823,10 @@ private:
                    const QRect &clip);
     MpvWidget *ensureVideo(Item &it);
     void layoutMpv();
+    void decodeItem(int i, int maxDim);
+    void queueDecodeCheck();
+    void requestVisibleDecodes();
+    void evictDecoded();
     // Pan/zoom: snapshot the view (+margin) into one pixmap and
     // blit it while moving. No per-item repaint, no child-widget
     // geometry churn, videos hidden (and paused) until settle.
@@ -1831,6 +1849,9 @@ private:
     qint64 m_startWindowMs = 0;
     int m_startsInWindow = 0;
     bool m_startQueued = false;
+    int m_decodeInFlight = 0;
+    bool m_decodeQueued = false;
+    quint64 m_useSeq = 0;
 };
 
 class FocusOverlay : public QWidget {
@@ -1882,6 +1903,8 @@ class FocusOverlay : public QWidget {
             m_zoomLabel = new QLabel(this);
             m_zoomLabel->setStyleSheet("color:white;background:rgba(0,0,0,140);"
                                         "border-radius:6px;padding:2px 8px;");
+            m_zoomLabel->setCursor(Qt::PointingHandCursor);
+            m_zoomLabel->installEventFilter(this); // click = 100%
             m_zoomLabel->hide();
             m_hint = new QLabel(this);
             m_hint->setStyleSheet("color: #aaa;");

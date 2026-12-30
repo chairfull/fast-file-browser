@@ -3958,6 +3958,172 @@ int runTransferTests() {
                   "common folders emoji names");
         }
         {
+            // Minimise/restore: 5 children, same folder, distinct
+            // scrolls. Intermediate column counts / clamped range
+            // must not quantise or clamp any child's anchor;
+            // original geometry restores every offset exact.
+            // Narrow 1-col fill: cell fills width past old 1.5 cap.
+            QString sd = tmp.path() + "/scrolldir";
+            bool savedFill = g_fillWidth; g_fillWidth = true;
+            QVector<FileView *> kids;
+            QVector<int> wantOff, wantIdx;
+            for (int k = 0; k < 5; ++k) {
+                auto *v = new FileView;
+                v->resize(760, 420); v->show(); v->navigate(sd);
+                kids << v;
+            }
+            for (int i = 0; i < 500; ++i) {
+                bool ready = true;
+                for (auto *v : kids)
+                    if (v->entryCount() < 90) ready = false;
+                if (ready) break;
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+            }
+            for (int k = 0; k < 5; ++k) {
+                if (auto *sb = kids[k]->findChild<QScrollBar *>())
+                    sb->setValue(1200 + k * 733);
+                QCoreApplication::processEvents();
+                wantOff << kids[k]->scrollOffset();
+                wantIdx << kids[k]->scrollAnchor().index;
+            }
+            for (QSize sz : {QSize(460, 420), QSize(300, 420),
+                             QSize(760, 20000), QSize(200, 300),
+                             QSize(760, 420)}) {
+                for (auto *v : kids) v->resize(sz);
+                QCoreApplication::processEvents();
+            }
+            for (auto *v : kids) { v->hide(); v->show(); }
+            QCoreApplication::processEvents();
+            bool exact = true;
+            for (int k = 0; k < 5; ++k) {
+                exact = exact &&
+                    kids[k]->scrollOffset() == wantOff[k] &&
+                    kids[k]->scrollAnchor().index == wantIdx[k];
+                printf("[minrestore] kid=%d off=%d want=%d idx=%d "
+                       "wantIdx=%d size=%dx%d entries=%d dir=%s\n",
+                       k, kids[k]->scrollOffset(), wantOff[k],
+                       kids[k]->scrollAnchor().index, wantIdx[k],
+                       kids[k]->width(), kids[k]->height(),
+                       kids[k]->entryCount(),
+                       qPrintable(kids[k]->dir()));
+            }
+            check(exact, "5 same-folder children scroll exact "
+                         "through resize/minimise geometry");
+            FileView nv; nv.resize(300, 420); nv.show();
+            nv.navigate(sd);
+            for (int i = 0; i < 500 && nv.entryCount() < 90; ++i)
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+            QMouseEvent press(QEvent::MouseButtonPress,
+                              QPointF(280, 60), QPointF(280, 60),
+                              Qt::LeftButton, Qt::LeftButton,
+                              Qt::NoModifier);
+            QCoreApplication::sendEvent(&nv, &press);
+            QMouseEvent rel(QEvent::MouseButtonRelease,
+                            QPointF(280, 60), QPointF(280, 60),
+                            Qt::LeftButton, Qt::NoButton,
+                            Qt::NoModifier);
+            QCoreApplication::sendEvent(&nv, &rel);
+            bool filled = nv.selectedPathsForTest().size() == 1;
+            printf("[narrow-fill] selected=%d\n", int(filled));
+            check(filled, "1-column fill-width past 1.5 cap");
+            if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
+                QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(dir);
+                nv.grab().save(dir + "/narrow-fill.png");
+            }
+            for (auto *v : kids) delete v;
+            g_fillWidth = savedFill;
+        }
+        {
+            // Focus displays ALL selected: 2264, no 256 cap.
+            // Zoom pill click resets 100%.
+            QString md = tmp.path() + "/multi2264";
+            QDir().mkpath(md);
+            QImage im(QSize(64, 48), QImage::Format_RGB32);
+            im.fill(Qt::red);
+            QString fp = md + "/one.png";
+            im.save(fp);
+            QVector<Entry> many;
+            for (int i = 0; i < 2264; ++i) {
+                Entry e; e.path = fp;
+                e.name = QString("f%1.png").arg(i);
+                e.kind = Kind::Image;
+                many.push_back(e);
+            }
+            QWidget host; host.resize(1200, 800); host.show();
+            FocusOverlay fo(&host);
+            fo.openMulti(many);
+            for (int i = 0; i < 100; ++i)
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+            auto *canvas = fo.multiCanvas();
+            QString title;
+            for (QLabel *l : fo.findChildren<QLabel *>())
+                if (l->text().contains("2264")) title = l->text();
+            bool all = canvas && canvas->count() == 2264 &&
+                       canvas->itemRect(2263).width() > 0 &&
+                       title.contains("2264");
+            QImage shot;
+            int redPx = 0;
+            for (int wait = 0; wait < 200 && redPx <= 50; ++wait) {
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 50);
+                shot = fo.grab().toImage();
+                redPx = 0;
+                for (int y = 0; y < shot.height(); y += 4)
+                    for (int x = 0; x < shot.width(); x += 4)
+                        if (shot.pixelColor(x, y).red() > 180 &&
+                            shot.pixelColor(x, y).green() < 80)
+                            ++redPx;
+            }
+            printf("[multi2264] count=%d title=%s redPx=%d\n",
+                   canvas ? canvas->count() : -1,
+                   qPrintable(title), redPx);
+            check(all && redPx > 50,
+                  "multi focus displays all 2264");
+            if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
+                QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(dir);
+                shot.save(dir + "/multi-2264.png");
+            }
+            fo.closeFocus();
+            Entry e; e.path = fp; e.name = "one.png";
+            e.kind = Kind::Image;
+            fo.openFocus(e);
+            for (int i = 0; i < 100; ++i)
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+            for (int i = 0; i < 3; ++i) {
+                QWheelEvent we(QPointF(600, 400), QPointF(600, 400),
+                               QPoint(), QPoint(0, 120),
+                               Qt::NoButton, Qt::NoModifier,
+                               Qt::NoScrollPhase, false);
+                QApplication::sendEvent(&fo, &we);
+            }
+            QCoreApplication::processEvents();
+            QLabel *pill = nullptr;
+            for (QLabel *l : fo.findChildren<QLabel *>())
+                if (l->isVisible() && l->text().contains("%"))
+                    pill = l;
+            QString before = pill ? pill->text() : QString();
+            if (pill) {
+                QMouseEvent click(QEvent::MouseButtonPress,
+                                  QPointF(5, 5), QPointF(5, 5),
+                                  Qt::LeftButton, Qt::LeftButton,
+                                  Qt::NoModifier);
+                QApplication::sendEvent(pill, &click);
+            }
+            QCoreApplication::processEvents();
+            QString after = pill ? pill->text() : QString();
+            printf("[zoom-pill] before=%s after=%s\n",
+                   qPrintable(before), qPrintable(after));
+            check(before != "100%" && after == "100%",
+                  "zoom pill click resets 100%");
+            fo.closeFocus();
+        }
+        {
             // Audit: preview host death must not segfault the
             // surviving pane (QPointer null + unguarded deref).
             FileView pv2; pv2.resize(620, 420); pv2.show();

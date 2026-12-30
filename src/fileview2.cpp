@@ -1048,24 +1048,16 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
             m_filterBar->setGeometry(width() - 18 - w, height() - 42, w, 32);
             m_filterBar->raise();
         }
-        // Cols changed (splitter/parent switch): keep top item,
-        // not pixel offset -- same pixels, different row = pop.
+        // Geometry changed (splitter/minimise/restore): reapply
+        // this child's stored anchor exactly. Recapturing from
+        // the derived offset quantised index to each
+        // intermediate row start (50 -> 48 -> 45) and scrolls
+        // rearranged, esp. same-folder sibling children.
         int newCols = m_grid ? cols() : 1;
-        if (m_grid && m_lastCols > 0 &&
-            (newCols != m_lastCols || cellH() != m_lastCellH) &&
-            m_offset > 0 && !m_entries.isEmpty() && m_lastCellH > 0) {
-            int row = qMax(0, (m_offset - barHeight() - 2) /
-                                  m_lastCellH);
-            int intra = m_offset - (barHeight() + 2 +
-                                    row * m_lastCellH);
-            ScrollAnchor a;
-            a.index = row * m_lastCols;
-            a.intra = cellH() > 0
-                ? intra * cellH() / m_lastCellH : intra;
-            a.offset = m_offset;
-            updateScroll();
-            restoreScrollAnchor(a);
-        } else
+        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir &&
+            !m_entries.isEmpty())
+            applyScrollAnchor();
+        else
             updateScroll();
         m_lastCols = newCols;
         m_lastCellH = cellH();
@@ -1073,6 +1065,9 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
     }
     void FileView::showEvent(QShowEvent *e) {
         QWidget::showEvent(e);
+        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir &&
+            !m_entries.isEmpty())
+            applyScrollAnchor();
         dbgBoot("view shown", m_dir);
         requestVisibleThumbs(); // deferred while hidden (session restore)
         queueEmbeddings();
@@ -1259,7 +1254,8 @@ void FileView::revalidate() {
             setSingleSelection(found);
             int row = m_grid ? found / cols() : found;
             m_offset = qMax(0, row * cellH());
-            updateScroll(); update(); requestVisibleThumbs();
+            updateScroll(); captureScrollAnchor(); update();
+            requestVisibleThumbs();
         }
     }
     // ---- file ops (careful, boring, tested paths only)
@@ -2357,7 +2353,7 @@ void FileView::deepFaceScanVideos() {
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(0);
         m_offset = 0;
-        updateScroll(); update();
+        updateScroll(); captureScrollAnchor(); update();
         requestVisibleThumbs();
         emit pathChanged(label);
     }
@@ -2372,6 +2368,7 @@ void FileView::deepFaceScanVideos() {
         m_selected = -1;
         m_selection.clear();
         m_offset = 0;
+        m_scrollAnchorValid = false;
         updateScroll(); update();
         emit status("Pinboard: loading " + name + " …");
         struct Loaded { QVector<Entry> entries; int missing = 0; };
@@ -2388,7 +2385,7 @@ void FileView::deepFaceScanVideos() {
             m_selection.clear();
             if (m_selected >= 0) m_selection.insert(0);
             m_offset = 0;
-            updateScroll(); update();
+            updateScroll(); captureScrollAnchor(); update();
             requestVisibleThumbs();
             if (loaded.missing > 0 && allowRelink) relinkPinboard(name);
             emit status(QString("Pinboard: %1 items%2 — %3")
@@ -2532,6 +2529,13 @@ bool FileView::selectPath(const QString &path) {
         return false;
     }
     FileView::ScrollAnchor FileView::scrollAnchor() const {
+        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir) {
+            ScrollAnchor a = m_scrollAnchor;
+            if (m_scrollAnchorCellH > 0)
+                a.intra = a.intra * cellH() / m_scrollAnchorCellH;
+            a.offset = m_offset;
+            return a;
+        }
         ScrollAnchor a;
         a.offset = m_offset;
         int colsN = m_grid ? cols() : 1;
@@ -2540,22 +2544,65 @@ bool FileView::selectPath(const QString &path) {
         a.intra = m_offset - (barHeight() + 2 + row * cellH());
         return a;
     }
-    int FileView::scrollOffset() const { return m_offset; }
-    void FileView::restoreScrollAnchor(const ScrollAnchor &a) {
-        if (m_entries.isEmpty()) { // listing not landed yet
-            m_pendingAnchor = a;
-            m_hasPendingAnchor = true;
-            m_pendingAnchorDir = !m_loadingDir.isEmpty() ? m_loadingDir
-                                                         : m_dir;
-            m_offset = a.offset;
+    void FileView::captureScrollAnchor() {
+        if (m_entries.isEmpty() || cellH() <= 0) return;
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG_SCROLL"))
+            qWarning() << "[scrollcap]" << m_dir << "off" << m_offset
+                       << "size" << size() << "entries"
+                       << m_entries.size();
+        int colsN = m_grid ? cols() : 1;
+        int row = qMax(0, (m_offset - barHeight() - 2) / cellH());
+        m_scrollAnchor = {row * colsN,
+                          m_offset - (barHeight() + 2 + row * cellH()),
+                          m_offset};
+        m_scrollAnchorDir = m_dir;
+        m_scrollAnchorCellH = cellH();
+        m_scrollAnchorValid = true;
+    }
+    void FileView::applyScrollAnchor() {
+        if (!m_scrollAnchorValid || m_entries.isEmpty()) {
+            updateScroll();
             return;
         }
         int colsN = m_grid ? cols() : 1;
-        int row = qBound(0, a.index, int(m_entries.size()) - 1) / colsN;
-        updateScroll();
-        m_scroll->setValue(qBound(0, barHeight() + 2 + row * cellH() +
-                                         a.intra,
-                                  m_scroll->maximum()));
+        int row = qBound(0, m_scrollAnchor.index,
+                         int(m_entries.size()) - 1) / colsN;
+        int intra = m_scrollAnchorCellH > 0
+            ? m_scrollAnchor.intra * cellH() / m_scrollAnchorCellH
+            : m_scrollAnchor.intra;
+        updateScroll(); // range for current geometry first
+        m_restoringScroll = true;
+        // Clamped only for display at transient geometry; the
+        // stored anchor survives and reapplies exact on the
+        // next resize/show when the range fits again.
+        // Assign m_offset directly: setValue(target) is a no-op
+        // (no valueChanged) when setRange already clamped the
+        // thumb to that same target, stranding the old offset.
+        m_offset = qBound(0, barHeight() + 2 + row * cellH() + intra,
+                          m_scroll->maximum());
+        m_scroll->setValue(m_offset);
+        m_restoringScroll = false;
+        if (qEnvironmentVariableIsSet("PHOTON_DEBUG_SCROLL"))
+            qWarning() << "[scrollapply]" << m_dir << "idx"
+                       << m_scrollAnchor.index << "off" << m_offset
+                       << "size" << size() << "max"
+                       << m_scroll->maximum();
+    }
+    int FileView::scrollOffset() const { return m_offset; }
+    void FileView::restoreScrollAnchor(const ScrollAnchor &a) {
+        m_scrollAnchor = a;
+        m_scrollAnchorDir = !m_loadingDir.isEmpty() ? m_loadingDir
+                                                    : m_dir;
+        m_scrollAnchorCellH = cellH();
+        m_scrollAnchorValid = true;
+        if (m_entries.isEmpty()) { // listing not landed yet
+            m_pendingAnchor = a;
+            m_hasPendingAnchor = true;
+            m_pendingAnchorDir = m_scrollAnchorDir;
+            m_offset = a.offset;
+            return;
+        }
+        applyScrollAnchor();
     }
     qint64 FileView::entryDirCount(const QString &path) const {
         for (const Entry &e : m_entries)

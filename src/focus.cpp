@@ -186,53 +186,175 @@ void PlacesPanel::queueRefresh() {
     }
     void MultiFocusCanvas::setItems(const QVector<Entry> &entries) {
         clearItems();
-        const quint64 gen = ++m_gen;
-        int n = qMin(int(entries.size()), 256);
-        int maxDim = n <= 12 ? 1280 : n <= 48 ? 640 : 256;
+        ++m_gen;
+        // No count cap: 2264 selected = 2264 shown. Eager decode
+        // only for small sets; huge sets decode visible-first,
+        // bounded in flight + bounded cache (evictDecoded).
+        const int n = int(entries.size());
+        const int maxDim = n <= 12 ? 1280 : n <= 48 ? 640 : 256;
+        m_items.reserve(n);
         for (int i = 0; i < n; ++i) {
             Item it;
             it.e = entries[i];
-            if (!it.e.thumb.isNull()) it.img = it.e.thumb.toImage();
+            if (!it.e.thumb.isNull()) {
+                it.img = it.e.thumb.toImage();
+                it.decodedDim = qMax(it.img.width(), it.img.height());
+            }
+            // Canvas needs path/name/kind only; copied thumbs,
+            // embeddings, cell pixmaps x2264 are pure RAM.
+            it.e.thumb = QPixmap();
+            it.e.cellCache = QPixmap();
+            it.e.labelCache = QPixmap();
+            it.e.dinoEmb.clear(); it.e.clipEmb.clear();
+            it.e.faceEmbs.clear(); it.e.colorHist.clear();
+            it.e.ocrText.clear();
             m_items.push_back(it);
-            const QString path = it.e.path;
-            const Kind kind = it.e.kind;
-            auto *w = new QFutureWatcher<QImage>(this);
-            connect(w, &QFutureWatcher<QImage>::finished, this,
-                    [this, w, gen, i] {
-                QImage img = w->result(); w->deleteLater();
-                if (gen != m_gen || i >= m_items.size()) return;
-                if (!img.isNull()) {
-                    m_items[i].img = img;
-                    m_items[i].cache = QPixmap();
-                    layout();
-                    if (!m_userMoved) fit();
-                    layoutMpv();
-                    update();
-                }
-            });
-            w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim] {
-                if (kind == Kind::Image) return decodeImage(path, maxDim);
-                if (kind == Kind::Video || kind == Kind::Audio)
-                    return makeVideoPoster(path);
-                if (kind == Kind::Pdf) return makePdfThumb(path, 768);
-                QImage img = decodeImage(path, maxDim);
-                if (img.isNull()) img = makeArchiveThumb(path, QSize(768, 576));
-                return img;
-            }));
         }
         m_overlap = false;
         m_fade = 0;
         m_userMoved = false;
         layout();
         fit();
+        if (n <= 256)
+            for (int i = 0; i < n; ++i) decodeItem(i, maxDim);
+        else
+            queueDecodeCheck();
         layoutMpv();
         update();
+    }
+    void MultiFocusCanvas::decodeItem(int i, int maxDim) {
+        if (i < 0 || i >= m_items.size() || m_items[i].decodeReq)
+            return;
+        m_items[i].decodeReq = true;
+        ++m_decodeInFlight;
+        const quint64 gen = m_gen;
+        const QString path = m_items[i].e.path;
+        const Kind kind = m_items[i].e.kind;
+        auto *w = new QFutureWatcher<QImage>(this);
+        connect(w, &QFutureWatcher<QImage>::finished, this,
+                [this, w, gen, i, maxDim] {
+            QImage img = w->result(); w->deleteLater();
+            --m_decodeInFlight;
+            if (gen != m_gen || i >= m_items.size()) return;
+            m_items[i].decodeReq = false;
+            // Mark attempted dim even on failure: no retry loop.
+            m_items[i].decodedDim = qMax(m_items[i].decodedDim,
+                                         maxDim);
+            if (!img.isNull()) {
+                double oldA = aspect(m_items[i]);
+                m_items[i].img = img;
+                m_items[i].cache = QPixmap();
+                m_items[i].lastUsed = ++m_useSeq;
+                // Aspect learned: repack only before user moves
+                // (mosaic settles), never yank tiles mid-pan.
+                if (!m_userMoved &&
+                    qAbs(aspect(m_items[i]) - oldA) > oldA * 0.02) {
+                    layout();
+                    fit();
+                }
+                evictDecoded();
+                layoutMpv();
+                update();
+            }
+            queueDecodeCheck(); // next visible batch
+        });
+        w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim] {
+            if (kind == Kind::Image) return decodeImage(path, maxDim);
+            if (kind == Kind::Video || kind == Kind::Audio)
+                return makeVideoPoster(path);
+            if (kind == Kind::Pdf) return makePdfThumb(path, 768);
+            QImage img = decodeImage(path, maxDim);
+            if (img.isNull()) img = makeArchiveThumb(path, QSize(768, 576));
+            return img;
+        }));
+    }
+    void MultiFocusCanvas::queueDecodeCheck() {
+        if (m_decodeQueued) return;
+        m_decodeQueued = true;
+        QTimer::singleShot(0, this, [this] {
+            m_decodeQueued = false;
+            requestVisibleDecodes();
+        });
+    }
+    void MultiFocusCanvas::requestVisibleDecodes() {
+        if (!isVisible() || m_items.isEmpty()) return;
+        QVector<QPair<double, int>> cand; // area, index
+        QVector<int> dims;
+        auto want = [&](int i, int dim) {
+            if (!m_items[i].decodeReq &&
+                m_items[i].decodedDim < dim) {
+                cand.push_back({0, i});
+                dims.push_back(dim);
+            }
+        };
+        if (m_overlap) {
+            int cur = qBound(0, int(m_fade),
+                             qMax(0, int(m_items.size()) - 1));
+            want(cur, 1280);
+            if (cur + 1 < m_items.size()) want(cur + 1, 1280);
+        } else {
+            QRect view = rect().adjusted(-200, -200, 200, 200);
+            for (int i = 0; i < m_items.size(); ++i) {
+                QRectF r = screenRect(m_items[i]);
+                if (!r.intersects(QRectF(view))) continue;
+                double m = qMax(r.width(), r.height());
+                int dim = m <= 96 ? 128 : m <= 224 ? 256
+                          : m <= 448 ? 512 : 1280;
+                if (!m_items[i].decodeReq &&
+                    m_items[i].decodedDim < dim) {
+                    cand.push_back({r.width() * r.height(), i});
+                    dims.push_back(dim);
+                }
+            }
+            QVector<int> order(cand.size());
+            std::iota(order.begin(), order.end(), 0);
+            std::sort(order.begin(), order.end(),
+                      [&](int a, int b) {
+                          return cand[a].first > cand[b].first;
+                      });
+            QVector<QPair<double, int>> c2;
+            QVector<int> d2;
+            for (int o : order) { c2 << cand[o]; d2 << dims[o]; }
+            cand = c2; dims = d2;
+        }
+        for (int k = 0; k < cand.size() && m_decodeInFlight < 32; ++k)
+            decodeItem(cand[k].second, dims[k]);
+    }
+    void MultiFocusCanvas::evictDecoded() {
+        const qint64 cap = 192LL * 1024 * 1024;
+        qint64 bytes = 0;
+        for (auto &it : m_items)
+            if (!it.img.isNull()) bytes += it.img.sizeInBytes();
+        if (bytes <= cap) return;
+        QVector<int> old;
+        int cur = qBound(0, int(m_fade),
+                         qMax(0, int(m_items.size()) - 1));
+        for (int i = 0; i < m_items.size(); ++i) {
+            if (m_items[i].img.isNull() || m_items[i].decodeReq)
+                continue;
+            if (m_overlap && (i == cur || i == cur + 1)) continue;
+            if (!m_overlap &&
+                screenRect(m_items[i]).intersects(QRectF(rect())))
+                continue;
+            old.push_back(i);
+        }
+        std::sort(old.begin(), old.end(), [this](int a, int b) {
+            return m_items[a].lastUsed < m_items[b].lastUsed;
+        });
+        for (int i : old) {
+            if (bytes <= cap) break;
+            bytes -= m_items[i].img.sizeInBytes();
+            m_items[i].img = QImage();
+            m_items[i].cache = QPixmap();
+            m_items[i].decodedDim = 0;
+        }
     }
     void MultiFocusCanvas::clearItems() {
         m_cacheMode = false;
         m_viewCache = QPixmap();
         m_settleTimer.stop();
         m_playingCount = 0;
+        m_decodeInFlight = 0;
         ++m_gen;
         m_timer.stop();
         for (auto &it : m_items)
@@ -252,12 +374,14 @@ void PlacesPanel::queueRefresh() {
         m_overlap = on;
         m_userMoved = false;
         fit();
+        queueDecodeCheck();
         layoutMpv();
         if (on) m_timer.start(); else m_timer.stop();
         update();
     }
     void MultiFocusCanvas::setFade(double pos) {
         m_fade = qBound(0.0, pos, double(qMax(0, int(m_items.size()) - 1)));
+        queueDecodeCheck();
         layoutMpv();
         update();
     }
@@ -272,6 +396,7 @@ void PlacesPanel::queueRefresh() {
     void MultiFocusCanvas::resizeEvent(QResizeEvent *) {
         endViewCache();
         if (!m_userMoved) fit();
+        queueDecodeCheck();
         layoutMpv();
     }
     void MultiFocusCanvas::wheelEvent(QWheelEvent *e) {
@@ -283,7 +408,7 @@ void PlacesPanel::queueRefresh() {
         m_pan = cur - (cur - m_pan) * (m_zoom / old); // cursor anchored
         m_userMoved = true;
         if (m_cacheMode) m_settleTimer.start(); // crisp on settle
-        else layoutMpv();
+        else { queueDecodeCheck(); layoutMpv(); }
         update();
         e->accept();
     }
@@ -374,6 +499,7 @@ void PlacesPanel::queueRefresh() {
         m_cacheMode = false;
         m_viewCache = QPixmap();
         m_settleTimer.stop();
+        queueDecodeCheck(); // newly exposed tiles decode
         layoutMpv(); // reposition, show, resume
         update();
     }
@@ -394,17 +520,19 @@ void PlacesPanel::queueRefresh() {
     // row to exactly the layout width (rect-packed, no gaps).
     
 void MultiFocusCanvas::layout() {
-        const double W = 1600.0, gap = 8.0;
+        const double W = 1600.0;
+        double gap = 8.0;
         double totalArea = 0;
         for (const auto &it : m_items) totalArea += aspect(it);
         // Row height so packed bounds aspect ~= canvas aspect:
         // a tall narrow stack wastes both sides of the window.
         double viewAspect = height() > 0 ? double(width()) / height() : 1.6;
         double targetH = m_items.isEmpty() ? 400
-            : qBound(80.0,
+            : qBound(8.0,
                      std::sqrt(W * (W / qMax(0.5, viewAspect)) /
                                qMax(1.0, totalArea)),
                      700.0);
+        if (targetH < 40) gap = 2.0; // 2264 tiles: gap is area
         double x = 0, y = 0;
         int rowStart = 0;
         double rowAspect = 0;
@@ -461,6 +589,18 @@ void MultiFocusCanvas::layout() {
                          it.mpv->hasFrame();
         QImage img = itemImage(it);
         if (!img.isNull()) {
+            it.lastUsed = ++m_useSeq;
+            // Contain: provisional 4/3 rects (huge lazy sets)
+            // must not stretch the real image.
+            if (!liveFrame && img.height() > 0) {
+                double a = double(img.width()) / img.height();
+                QSizeF s = a > r.width() / qMax(1.0, r.height())
+                    ? QSizeF(r.width(), r.width() / a)
+                    : QSizeF(r.height() * a, r.height());
+                r = QRectF(r.center().x() - s.width() / 2,
+                           r.center().y() - s.height() / 2,
+                           s.width(), s.height());
+            }
             QRectF vis = r.intersected(QRectF(clip));
             if (!liveFrame && opacity == 1.0) {
                 // Cached pre-scaled pixmap: repaint = 1:1 blit,
@@ -496,8 +636,10 @@ void MultiFocusCanvas::layout() {
             }
         } else {
             p.fillRect(r, QColor(40, 40, 46));
-            p.setPen(Qt::white);
-            p.drawText(r, Qt::AlignCenter, it.e.name);
+            if (r.height() >= 24) { // 2264 mosaic: text is noise
+                p.setPen(Qt::white);
+                p.drawText(r, Qt::AlignCenter, it.e.name);
+            }
         }
         // Poster badge only in grid. Overlap paints live frames
         // with the mpv widget hidden, so appliedVisible is false
@@ -910,6 +1052,18 @@ void MultiFocusCanvas::layout() {
         updateZoomLabel(); // video path: renderImage bails
     }
     bool FocusOverlay::eventFilter(QObject *o, QEvent *e) {
+        if (o == m_zoomLabel &&
+            e->type() == QEvent::MouseButtonPress &&
+            static_cast<QMouseEvent *>(e)->button() ==
+                Qt::LeftButton) {
+            m_zoom = 1.0;
+            m_pan = QPoint();
+            if (m_stack->currentIndex() == 0) renderImage();
+            m_mpv->setZoomPan(1.0, QPoint());
+            if (m_hasSel) updateSelBox();
+            updateZoomLabel(); // reads 100%
+            return true;
+        }
         if (o == m_pdfLabel) {
             if (e->type() == QEvent::Wheel) {
                 auto *we = static_cast<QWheelEvent *>(e);
