@@ -854,10 +854,10 @@ void HoverPreview::showIcon(const QString &path, const QPoint &cursor) {
         if (!m_isVideo) return;
         bool unmute = ensureMpv()->muted();
         m_mpv->setMuted(!unmute, m_isAudio);
-        if (unmute) { // Alt+M turns sound on, persist like 🔊
-            g_soundEnabled = true;
-            appSettings().setValue("sound", true);
-        }
+        // Persist both ways like 🔊: muting only the preview left
+        // g_soundEnabled on, so the next hover was loud again.
+        g_soundEnabled = unmute;
+        appSettings().setValue("sound", unmute);
     }
     void HoverPreview::showVideo(const QString &path, const QPoint &cursor, const QPixmap &thumb) {
         // Re-hover/dwell re-fire on the same video: never restart

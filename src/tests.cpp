@@ -748,7 +748,7 @@ int runTransferTests() {
             for (int i = 0; i < 20000; ++i) {
                 Entry e;
                 e.name = QString("file%1.jpg").arg(i);
-                e.path = gui + "/" + e.name;
+                e.path = tmp.path() + "/" + e.name;
                 e.kind = Kind::Image;
                 e.thumb = thumb;
                 e.dinoEmb = {1.0f, 0.0f};
@@ -3509,6 +3509,254 @@ int runTransferTests() {
                    qPrintable(expect));
             check(ds.contains(expect),
                   "Ctrl+T with zero tabs opens Documents");
+        }
+        // ===== AUDIT Dec30 regression checks =====
+        {
+            // Hidden label merges dot + category: was
+            // "Hidden: 1 files, 1 files".
+            QString hd = tmp.path() + "/hiddenDup";
+            QDir().mkpath(hd);
+            write(hd + "/.dot", "x"); write(hd + "/note.txt", "x");
+            write(hd + "/pic.png", "x");
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(hd);
+            pumpUntil([&] { return v.dir() == hd; }, 5000);
+            v.setCategory(4, false);
+            pumpUntil([&] {
+                return v.hiddenLabel() == "Hidden: 2 files";
+            }, 5000);
+            check(v.hiddenLabel() == "Hidden: 2 files",
+                  "hidden label merges dot+category files");
+            v.setCategory(4, true);
+            pumpUntil([] { return false; }, 400);
+            // Filter bubble bottom-right, clear of scrollbar,
+            // paint button fires.
+            QWidget *bub = v.findChild<QWidget *>("filterBubble");
+            auto *sb = v.findChild<QScrollBar *>();
+            bool paintFired = false;
+            QObject::connect(&v, &FileView::colorFilterRequested,
+                             [&] { paintFired = true; });
+            v.paneColorBtn()->click();
+            bool bubOk = bub && sb &&
+                bub->x() + bub->width() <= sb->x() &&
+                bub->y() > v.height() / 2 && paintFired;
+            printf("[audit30] bubble geo=%d,%d %dx%d sbx=%d paint=%d\n",
+                   bub ? bub->x() : -1, bub ? bub->y() : -1,
+                   bub ? bub->width() : -1, bub ? bub->height() : -1,
+                   sb ? sb->x() : -1, int(paintFired));
+            check(bubOk, "filter bubble bottom-right, paint fires");
+        }
+        {
+            // Alt+M persists both ways + 🔊 button syncs.
+            QString ad = tmp.path() + "/audioProbe";
+            QDir().mkpath(ad);
+            QByteArray wav;
+            {
+                int rate = 22050, n = rate * 2;
+                QByteArray pcm; pcm.resize(n * 2);
+                for (int i = 0; i < n; ++i) {
+                    qint16 s = qint16(8000 * sin(2 * M_PI * 440 * i / rate));
+                    memcpy(pcm.data() + i * 2, &s, 2);
+                }
+                QBuffer buf(&wav); buf.open(QIODevice::WriteOnly);
+                QDataStream ds(&buf);
+                ds.setByteOrder(QDataStream::LittleEndian);
+                ds.writeRawData("RIFF", 4); ds << quint32(36 + pcm.size());
+                ds.writeRawData("WAVEfmt ", 8); ds << quint32(16)
+                    << quint16(1) << quint16(1) << quint32(rate)
+                    << quint32(rate * 2) << quint16(2) << quint16(16);
+                ds.writeRawData("data", 4); ds << quint32(pcm.size());
+                ds.writeRawData(pcm.constData(), pcm.size());
+            }
+            write(ad + "/tone.wav", wav);
+            bool savedSound = g_soundEnabled;
+            g_soundEnabled = true;
+            appSettings().setValue("sound", true);
+            MainWindow awin(ad); awin.resize(1000, 650); awin.show();
+            pumpUntil([] { return false; }, 400);
+            auto *sbtn = awin.findChild<QPushButton *>("soundBtn");
+            HoverPreview hp;
+            hp.showAudio(ad + "/tone.wav", QPixmap(), QPoint(200, 200));
+            pumpUntil([] { return false; }, 400);
+            hp.toggleMute(); // Alt+M mute
+            awin.refreshMemory();
+            bool muteOk = hp.mpv()->muted() && !g_soundEnabled &&
+                !appSettings().value("sound").toBool() && sbtn &&
+                !sbtn->isChecked();
+            hp.toggleMute(); // Alt+M unmute
+            awin.refreshMemory();
+            bool unmuteOk = !hp.mpv()->muted() && g_soundEnabled &&
+                appSettings().value("sound").toBool() && sbtn &&
+                sbtn->isChecked();
+            printf("[audit30] altM mute=%d unmute=%d btn=%s\n",
+                   int(muteOk), int(unmuteOk),
+                   sbtn ? qPrintable(sbtn->text()) : "?");
+            check(muteOk && unmuteOk,
+                  "Alt+M persists both ways, sound button syncs");
+            hp.closePreview();
+            g_soundEnabled = savedSound;
+            appSettings().setValue("sound", savedSound);
+        }
+        {
+            // Eviction final state: throttled request retries.
+            QVector<Entry> fake;
+            QPixmap th(150, 118); th.fill(Qt::red);
+            for (int i = 0; i < 1000; ++i) {
+                Entry e; e.name = QString("e%1.zzq").arg(i);
+                e.path = tmp.path() + "/" + e.name; e.kind = Kind::Other;
+                e.thumb = th; fake.push_back(e);
+            }
+            FileView v; v.resize(900, 600); v.show();
+            v.setVirtualEntries(fake, "audit30");
+            bool evicted = pumpUntil([&] {
+                return v.loadedThumbCount() <= 120;
+            }, 3000);
+            printf("[audit30] evict loaded=%d\n", v.loadedThumbCount());
+            check(evicted, "offscreen eviction lands without scroll");
+            // Duplicate-child memory accounting dedupes.
+            FileView v2; v2.resize(900, 600); v2.show();
+            v2.setVirtualEntries(fake, "audit30b");
+            pumpUntil([] { return false; }, 400);
+            QSet<qint64> sp; QSet<const void *> sv;
+            qint64 first = v.memoryBytes(sp, sv);
+            qint64 second = v2.memoryBytes(sp, sv);
+            printf("[audit30] memBytes first=%lld second=%lld\n",
+                   (long long)first, (long long)second);
+            check(second < first, "duplicate child memory deduped");
+        }
+        {
+            // Emb sharing: duplicate child shares owner's vectors.
+            QString ed = tmp.path() + "/embShare";
+            QDir().mkpath(ed);
+            QImage pim(64, 64, QImage::Format_RGB32);
+            pim.fill(Qt::green);
+            for (int i = 0; i < 3; ++i) {
+                QString name = QString("p%1.png").arg(i);
+                pim.save(ed + "/" + name);
+                QFileInfo fi(ed + "/" + name);
+                PreviewPack::appendAsyncPrefix(
+                    ed, PreviewPack::prefixFor(".embeddings-dino.pack"),
+                    name, fi.lastModified().toSecsSinceEpoch(), fi.size(),
+                    embToBytesFwd(QVector<float>(768, 0.05f)));
+            }
+            pumpUntil([] { return false; }, 600);
+            FileView owner; owner.resize(900, 600); owner.show();
+            owner.navigate(ed);
+            pumpUntil([&] { return owner.entryCount() == 3; }, 5000);
+            owner.queueEmbeddings();
+            pumpUntil([&] {
+                return owner.embTotal() == 3 && owner.embDone() == 3;
+            }, 8000);
+            FileView dup; dup.resize(900, 600); dup.show();
+            dup.navigate(ed);
+            pumpUntil([&] { return dup.entryCount() == 3; }, 5000);
+            dup.queueEmbeddings();
+            pumpUntil([] { return false; }, 2000);
+            const void *oPtr = nullptr, *dPtr = nullptr;
+            for (auto &e : owner.entriesSnapshot())
+                if (e.name == "p0.png") oPtr = e.dinoEmb.constData();
+            for (auto &e : dup.entriesSnapshot())
+                if (e.name == "p0.png") dPtr = e.dinoEmb.constData();
+            printf("[audit30] emb share ptr=%d dupDone=%d/%d\n",
+                   int(oPtr && oPtr == dPtr), dup.embDone(),
+                   dup.embTotal());
+            check(oPtr && oPtr == dPtr,
+                  "duplicate child shares embedding vectors");
+        }
+        {
+            // Counts: scroll clearing queued validations must not
+            // strand stale counts.
+            QString cd = tmp.path() + "/countProbe";
+            QDir().mkpath(cd);
+            const int kSubs = 16, kFiles = 6000;
+            for (int s = 0; s < kSubs; ++s) {
+                QString sd = cd + QString("/sub%1")
+                                 .arg(s, 2, 10, QChar('0'));
+                QDir().mkpath(sd);
+                write(sd + "/seed.txt", "x");
+                for (int i = 0; i < kFiles; ++i) {
+                    int linkRc = ::link(
+                        QFile::encodeName(sd + "/seed.txt").constData(),
+                        QFile::encodeName(sd + QString("/f%1.txt").arg(i))
+                            .constData());
+                    (void)linkRc;
+                }
+            }
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(cd);
+            bool seeded = pumpUntil([&] {
+                if (v.entryCount() != kSubs) return false;
+                for (auto &e : v.entriesSnapshot())
+                    if (e.dirCount != kFiles + 1) return false;
+                return true;
+            }, 30000);
+            for (int s = 0; s < kSubs; ++s)
+                write(cd + QString("/sub%1/new.txt")
+                          .arg(s, 2, 10, QChar('0')), "y");
+            v.navigate(tmp.path());
+            pumpUntil([&] { return v.dir() == tmp.path(); }, 5000);
+            v.navigate(cd);
+            pumpUntil([&] { return v.entryCount() == kSubs; }, 5000);
+            // Scroll as soon as validation starts (queue full).
+            pumpUntil([&] {
+                for (auto &e : v.entriesSnapshot())
+                    if (e.dirCount == kFiles + 2) return true;
+                return false;
+            }, 10000);
+            auto *sb = v.findChild<QScrollBar *>();
+            if (sb) sb->setValue(sb->maximum());
+            pumpUntil([] { return false; }, 300);
+            if (sb) sb->setValue(0);
+            bool updated = pumpUntil([&] {
+                for (auto &e : v.entriesSnapshot())
+                    if (e.dirCount != kFiles + 2) return false;
+                return true;
+            }, 15000);
+            int stale = 0;
+            for (auto &e : v.entriesSnapshot())
+                if (e.dirCount != kFiles + 2) ++stale;
+            printf("[audit30] count seeded=%d updated=%d stale=%d\n",
+                   int(seeded), int(updated), stale);
+            check(seeded && updated,
+                  "counts requeue after scroll clears queue");
+        }
+        {
+            // Thumbs: scroll away fast and back; cancelled jobs
+            // must not negative-cache icons blank for 30s.
+            QString td = tmp.path() + "/thumbProbe";
+            QDir().mkpath(td);
+            QImage big(800, 600, QImage::Format_RGB32);
+            for (int y = 0; y < big.height(); ++y) {
+                auto *row = reinterpret_cast<QRgb *>(big.scanLine(y));
+                for (int x = 0; x < big.width(); ++x)
+                    row[x] = qRgb(x & 255, y & 255, (x * y) & 255);
+            }
+            big.save(td + "/seed.png");
+            const int kImgs = 240;
+            for (int i = 0; i < kImgs; ++i) {
+                int linkRc = ::link(
+                    QFile::encodeName(td + "/seed.png").constData(),
+                    QFile::encodeName(td + QString("/im%1.png")
+                                          .arg(i, 3, 10, QChar('0')))
+                        .constData());
+                (void)linkRc;
+            }
+            QFile::remove(td + "/seed.png");
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(td);
+            pumpUntil([&] { return v.entryCount() == kImgs; }, 8000);
+            pumpUntil([] { return false; }, 60);
+            auto *sb = v.findChild<QScrollBar *>();
+            if (sb) sb->setValue(sb->maximum());
+            pumpUntil([] { return false; }, 600);
+            if (sb) sb->setValue(0);
+            bool topLoaded = pumpUntil([&] {
+                return v.loadedThumbCount() >= 25;
+            }, 10000);
+            printf("[audit30] thumb back loaded=%d\n",
+                   v.loadedThumbCount());
+            check(topLoaded,
+                  "cancelled thumbs not negative-cached blank");
         }
     }
 

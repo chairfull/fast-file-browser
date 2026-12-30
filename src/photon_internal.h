@@ -1261,7 +1261,7 @@ protected:
     void setIconsEnabled(bool on);
     void drawGeneric(QPainter &p, const QRect &box, const Entry &e);
     void evictOffscreenThumbs();
-    void trimInactiveCaches();
+    bool trimInactiveCaches(); // true if anything freed
     struct ThumbWaiter {
             QPointer<FileView> view;
             quint64 gen = 0;
@@ -1382,6 +1382,8 @@ public:
     QElapsedTimer m_loadClock;
     bool m_folderWorkDeferred = false;
     bool m_packThumbDeferred = false;
+    bool m_evictDeferred = false;
+    std::atomic<bool> m_closing{false};
     QString m_loadingDir;
     int m_hiddenDotFiles = 0;
     int m_hiddenDotFolders = 0;
@@ -1393,6 +1395,7 @@ public:
     qint64 memoryBytes(QSet<qint64> &seenPix,
                        QSet<const void *> &seenVec) const;
     static qint64 sharedThumbBytes();
+    static void seedSharedThumbKeys(QSet<qint64> &seenPix);
     void setPersonEmb(const QVector<float> &e);
     QVector<float> personEmb() const;
     void forceRescan();

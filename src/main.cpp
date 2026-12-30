@@ -27,6 +27,13 @@ static void crashHandler(int sig) {
     raise(sig);
 }
 static void installCrashHandler() {
+    // Fresh install: crash.log's dir may not exist yet, and the
+    // handler cannot mkdir safely. Create it now.
+    if (const char *home = getenv("HOME")) {
+        char dir[1024];
+        snprintf(dir, sizeof(dir), "%s/.local/share/photon", home);
+        QDir().mkpath(QString::fromLocal8Bit(dir));
+    }
     struct sigaction sa{};
     sa.sa_handler = crashHandler;
     sigemptyset(&sa.sa_mask);

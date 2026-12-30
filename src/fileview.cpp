@@ -93,7 +93,11 @@
             m_countPool.clear(); // queued counts for old viewport: drop
             for (auto &e : m_entries) {
                 if (e.thumb.isNull()) e.thumbRequested = false;
-                if (e.dirCount < 0) e.countRequested = false;
+                // Stale-cache counts too: queued validations just
+                // cleared above would otherwise stay requested
+                // forever and never requeue.
+                if (e.dirCount < 0 || e.countStale)
+                    e.countRequested = false;
             }
             requestVisibleThumbs();
         });
@@ -179,6 +183,7 @@
                m_countPool.activeThreadCount() == 0;
     }
     void FileView::prepareClose() {
+        m_closing.store(true);
         if (m_indexCancel) m_indexCancel->store(true);
         ++m_embGen; ++m_generation;
         m_embPool.clear(); m_facePool.clear(); m_textPool.clear(); m_pool.clear(); m_countPool.clear(); m_queryPool.clear();
@@ -366,14 +371,16 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
     QString FileView::hiddenLabel() const {
         if (m_searchMode) return QString();
         const char *names[5] = {"folders", "images", "videos", "audio", "files"};
+        // Dotfiles merge into files/folders: separate parts read
+        // "Hidden: 1 files, 1 files".
+        int counts[5];
+        for (int i = 0; i < 5; ++i) counts[i] = m_hiddenCounts[i];
+        counts[0] += m_hiddenDotFolders;
+        counts[4] += m_hiddenDotFiles;
         QStringList parts;
         for (int i = 0; i < 5; ++i)
-            if (m_hiddenCounts[i] > 0)
-                parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
-        if (m_hiddenDotFiles > 0)
-            parts << QString("%1 files").arg(m_hiddenDotFiles);
-        if (m_hiddenDotFolders > 0)
-            parts << QString("%1 folders").arg(m_hiddenDotFolders);
+            if (counts[i] > 0)
+                parts << QString("%1 %2").arg(counts[i]).arg(names[i]);
         return parts.isEmpty() ? QString()
                                : "Hidden: " + parts.join(", ");
     }
@@ -1646,6 +1653,7 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
                m_embScanDir == m_dir;
     }
     void FileView::queueEmbeddings(bool background) {
+        if (m_closing.load()) return; // deferred retry after tab close
         if (m_searchMode || isInTrash(m_dir) ||
             (!background && !isVisible())) return; // never index Trash
         // Visible cached thumbs first: embedding scan (pack parse +
@@ -1749,7 +1757,12 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
             pack.load(dir);
             const QString dinoPfx = PreviewPack::prefixFor(".embeddings-dino.pack");
             const QString clipPfx = PreviewPack::prefixFor(".embeddings-clip.pack");
+            int scanned = 0;
             for (auto &it : items) {
+                // Tab closed / navigated: stop parsing the pack
+                // instead of holding the view alive to the end.
+                if ((++scanned & 255) == 0 && gen != m_embGen.load())
+                    return;
                 it.dino = embFromBytes(pack.readRawAs(dinoPfx, it.name, it.mtime, it.size));
                 it.clip = embFromBytes(pack.readRawAs(clipPfx, it.name, it.mtime, it.size));
                 if (it.dino.size() < 16) it.dino.clear(); // garbage record: re-index
@@ -2575,7 +2588,19 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
 void FileView::evictOffscreenThumbs() {
         // Keep visible+margin only: duplicate children each
         // retaining 256 thumbs/cells was GBs for ~50 visible.
-        if (m_evictClock.isValid() && m_evictClock.elapsed() < 250) return;
+        if (m_evictClock.isValid() && m_evictClock.elapsed() < 250) {
+            // Final scroll state must still evict: without a retry
+            // the last (throttled) request retained everything
+            // loaded along the way until the next scroll.
+            if (!m_evictDeferred) {
+                m_evictDeferred = true;
+                QTimer::singleShot(260, this, [this] {
+                    m_evictDeferred = false;
+                    evictOffscreenThumbs();
+                });
+            }
+            return;
+        }
         m_evictClock.restart();
         int vFirst = 0, vLast = 0;
         visibleRange(400, &vFirst, &vLast);
@@ -2605,9 +2630,13 @@ void FileView::evictOffscreenThumbs() {
     // Inactive parent: drop pixmaps + embeddings/OCR/faces.
     // They reload from pack/shared cache on return; retaining
     // them per tab was GBs across many tabs/children.
-    void FileView::trimInactiveCaches() {
-        auto trim = [](QVector<Entry> &entries) {
+    bool FileView::trimInactiveCaches() {
+        bool freed = false;
+        auto trim = [&freed](QVector<Entry> &entries) {
             for (Entry &e : entries) {
+                if (!e.thumb.isNull() || !e.dinoEmb.isEmpty() ||
+                    !e.clipEmb.isEmpty() || !e.ocrText.isEmpty())
+                    freed = true;
                 e.thumb = QPixmap();
                 e.cellCache = QPixmap();
                 e.labelCache = QPixmap();
@@ -2632,6 +2661,7 @@ void FileView::evictOffscreenThumbs() {
             m_embScanComplete = false;
             m_embDone = m_embTotal = 0;
         }
+        return freed;
     }
     FileView::SharedThumbs &FileView::sharedThumbs() { static SharedThumbs s; return s; }
     bool FileView::sharedThumbsOff() {
@@ -2695,7 +2725,12 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                 for (auto &e : v->m_entries)
                     if (e.path == w.path && e.mtime == w.mtime)
                         e.thumbRequested = false;
-                if (!w.searchMode) {
+                // Cancelled by scroll/navigation is not a decode
+                // failure: negative-caching it blanked icons for
+                // 30s after scrolling away and back (montages
+                // queued behind the seed semaphore hit this most).
+                if (!w.searchMode &&
+                    w.gen == v->m_generation.load()) {
                     const QString failKey = w.path + QChar(0x1f) +
                         QString::number(w.mtime) + QChar(0x1f) +
                         QString::number(w.size);
@@ -2835,7 +2870,15 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                         countCache.insert(path,
                             {QDateTime::currentMSecsSinceEpoch(), count,
                              dirMtimeMs});
-                        if (gen != m_generation) return;
+                        if (gen != m_generation) {
+                            // Scrolled mid-count: clear flags or the
+                            // entry stays requested (stuck …) forever.
+                            for (auto &en : m_entries)
+                                if (en.path == path)
+                                    en.countRequested = false;
+                            requestVisibleThumbs();
+                            return;
+                        }
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
                                 m_entries[j].dirCount = count;
@@ -3261,9 +3304,10 @@ void FileView::refreshFolderFiles() {
     }
     void FileView::refreshHoverAtCursor() {
         // Filter focus alone must not kill previews while scrolling
-        // icons; only cursor actually over the filter bar does.
-        if (m_paneFilter &&
-            m_paneFilter->geometry().contains(mapFromGlobal(QCursor::pos()))) {
+        // icons; only cursor actually over the filter bubble does.
+        // (m_paneFilter geometry is bubble-relative, not view coords.)
+        if (m_filterBar &&
+            m_filterBar->geometry().contains(mapFromGlobal(QCursor::pos()))) {
             closePreviewNow(); return;
         }
         if (!window()->geometry().contains(QCursor::pos())) {
@@ -4707,6 +4751,11 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
     qint64 FileView::sharedThumbBytes() {
         return sharedThumbsOff() ? 0 : sharedThumbs().bytes;
     }
+    void FileView::seedSharedThumbKeys(QSet<qint64> &seenPix) {
+        if (sharedThumbsOff()) return;
+        for (const QPixmap &p : sharedThumbs().cache)
+            seenPix.insert(p.cacheKey());
+    }
     qint64 FileView::memoryBytes(QSet<qint64> &seenPix,
                                  QSet<const void *> &seenVec) const {
         qint64 bytes = 0;
@@ -4731,7 +4780,13 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
                     seenVec.insert(e.colorHist.constData());
                     bytes += e.colorHist.size() * 4;
                 }
-                bytes += e.ocrText.size() * 2;
+                // OCR QStrings are implicit-shared across the
+                // two lists and duplicate children: count once.
+                if (!e.ocrText.isEmpty() &&
+                    !seenVec.contains(e.ocrText.constData())) {
+                    seenVec.insert(e.ocrText.constData());
+                    bytes += e.ocrText.size() * 2;
+                }
             }
         return bytes;
     }
@@ -4751,6 +4806,10 @@ void FileView::deepFaceScanVideos() {
         runGlobal([this, dir, videos] {
             int done = 0;
             for (const Entry &e : videos) {
+                // Tab closed: stop instead of scanning hidden
+                // for minutes (scroll bumps generation, so key
+                // on m_closing, not generation).
+                if (m_closing.load()) return;
                 QByteArray jpg = runCapture("ffmpeg",
                     {"-v","quiet","-threads","1","-i",e.path,
                      "-vf","fps=1/5,scale=640:-2","-f","image2pipe",

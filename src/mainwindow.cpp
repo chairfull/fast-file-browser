@@ -777,13 +777,16 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         });
         connect(tw, &QTabWidget::currentChanged, this, [this] {
             // Inactive parents retain no pixmaps/embeddings.
+            bool freed = false;
             for (int i = 0; i < m_tabs->count(); ++i) {
                 auto *pp = dynamic_cast<ParentPage *>(m_tabs->widget(i));
                 if (pp && pp != currentParent())
                     for (ChildPane *leaf : pp->leaves())
-                        leaf->view->trimInactiveCaches();
+                        freed |= leaf->view->trimInactiveCaches();
             }
-            malloc_trim(0); // freed pixmaps/vectors back to OS
+            // Only when something freed: malloc_trim on a big
+            // heap stalls the tab switch it is meant to speed.
+            if (freed) malloc_trim(0);
             if (auto *pp = currentParent()) {
                 if (!m_activeView || !pp->contains(m_activeView))
                     m_activeView = pp->firstView();
@@ -1096,6 +1099,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             for (ChildPane *leaf : pp->visibleLeaves())
                 if (leaf->view != v && !leaf->view->dir().isEmpty())
                     dirs << leaf->view->dir();
+            dirs.removeDuplicates(); // 5 children, same folder
             m_tabs->tabBar()->setTabToolTip(i, dirs.join("\n"));
         }
         ensureCloseButtons(m_tabs);
@@ -1174,11 +1178,18 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 if (line.startsWith("VmRSS:"))
                     rss = QString::fromLatin1(line).split(QChar(' '), Qt::SkipEmptyParts).value(1).toLongLong() * 1024;
         QString ram = humanSize(rss);
-        if (ram != m_ramText) { m_ramText = ram; syncChrome(); }
+        auto *sbtn = findChild<QPushButton *>("soundBtn");
+        if (ram != m_ramText ||
+            (sbtn && sbtn->isChecked() != g_soundEnabled)) {
+            m_ramText = ram; syncChrome();
+        }
         // Deduped accounting: duplicate children share pixmaps /
         // vectors, counting them per child inflated tab data 5x.
         QSet<qint64> seenPix;
         QSet<const void *> seenVec;
+        // Shared thumbs counted on their own line: seed so tab
+        // data excludes them and the breakdown sums to total.
+        FileView::seedSharedThumbKeys(seenPix);
         QVector<qint64> tabBytes;
         qint64 allTabs = 0;
         for (int i = 0; m_tabs && i < m_tabs->count(); ++i) {
@@ -1192,7 +1203,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             allTabs += bytes;
         }
         qint64 shared = FileView::sharedThumbBytes();
-        qint64 other = qMax<qint64>(0, rss - allTabs);
+        qint64 other = qMax<qint64>(0, rss - allTabs - shared);
         // Retained-but-freed heap (decodes, models, mpv) shows as
         // "other": hand it back periodically when it dominates.
         static qint64 lastTrim = 0;
@@ -1213,6 +1224,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 if (leaf->view && leaf->view != m_activeView &&
                     !leaf->view->dir().isEmpty())
                     dirs << leaf->view->dir();
+            dirs.removeDuplicates();
             m_tabs->tabBar()->setTabToolTip(i,
                 QString("%1\nTab data ~%2 · all tabs ~%3 · shared "
                         "thumbs %4 · models %5 · other/retained ~%6 "
@@ -1767,8 +1779,18 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             for (ChildPane *leaf : pp->visibleLeaves())
                 if (!leaf->view->dir().isEmpty())
                     dirs << leaf->view->dir();
+        dirs.removeDuplicates();
         QString title = composeTitle(dirs, m_ramText);
         if (title != windowTitle()) setWindowTitle(title);
+        // Alt+M flips g_soundEnabled behind the button's back.
+        if (auto *sb = findChild<QPushButton *>("soundBtn");
+            sb && sb->isChecked() != g_soundEnabled) {
+            QSignalBlocker block(sb);
+            sb->setChecked(g_soundEnabled);
+            sb->setText(g_soundEnabled ? "🔊" : "🔇");
+            sb->setToolTip(g_soundEnabled ? "Sound — preview audio on"
+                                          : "Muted — preview audio off");
+        }
         if (dirs.isEmpty() && m_embLabel) m_embLabel->clear();
     }
     void MainWindow::refreshEmbTooltip() {
