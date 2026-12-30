@@ -61,7 +61,9 @@ public:
     }
     void togglePause();
     void setPaused(bool paused);
-    void setMuted(bool muted);
+    // keepAudio: load the track even while muted (audio files:
+    // aid=no meant nothing played at all).
+    void setMuted(bool muted, bool keepAudio = false);
     bool muted() const { return m_muted; }
     double position() const { return m_pos; }
     double duration() const { return m_dur; }

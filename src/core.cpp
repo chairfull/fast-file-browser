@@ -1789,9 +1789,18 @@ QImage makeFolderThumb(const QString &path, int cells, QSize size, const std::at
     // Runs on thumb pool after file thumbs (dirs queued last).
     if (thumbs.size() < cells * cells && cells == 2 && g_sidecarEnabled &&
         !isInTrashPath(path)) {
+        // One seeding folder at a time: 4 thumb workers decoding
+        // 8 images each in parallel saturated HDD/CPU on enter.
+        static QSemaphore seedSem(1);
+        while (!seedSem.tryAcquire(1, 50))
+            if (cancelGen && cancelGen->load() != gen) return {};
+        struct SeedGuard {
+            QSemaphore *s;
+            ~SeedGuard() { s->release(); }
+        } seedGuard{&seedSem};
         QDirIterator it(path, QDir::Files | QDir::NoDotAndDotDot);
         int scanned = 0, seeded = 0;
-        while (it.hasNext() && seeded < 8 && scanned < 2000) {
+        while (it.hasNext() && seeded < 4 && scanned < 2000) {
             ++scanned;
             if (cancelGen && cancelGen->load() != gen) return {};
             const QString fp = it.next();

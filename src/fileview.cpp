@@ -4,17 +4,23 @@
         setMouseTracking(true);
         setFocusPolicy(Qt::StrongFocus);
         setAcceptDrops(true);
+        // Filter is a translucent bubble bottom-right, same style
+        // as the folder/hidden pills top-left. No index button.
         m_filterBar = new QWidget(this);
-        m_filterBar->setAutoFillBackground(true);
-        m_filterBar->setStyleSheet("background:palette(window);border:none;");
+        m_filterBar->setObjectName("filterBubble");
+        m_filterBar->setStyleSheet(
+            "QWidget#filterBubble{border:none;border-radius:4px;"
+            "background:rgba(40,40,40,175);}"
+            "QLineEdit{border:none;background:transparent;"
+            "color:rgba(255,255,255,235);}"
+            "QPushButton{border:none;background:transparent;"
+            "color:rgba(255,255,255,235);padding:0;}");
         auto *barLay = new QHBoxLayout(m_filterBar);
-        barLay->setContentsMargins(4, 2, 4, 2);
+        barLay->setContentsMargins(8, 2, 4, 2);
         barLay->setSpacing(4);
-        m_brainLabel = new QLabel("🧠", m_filterBar);
-        m_brainLabel->setToolTip("Indexing state for this pane's folder");
         m_paneColorBtn = new QPushButton("🎨", m_filterBar);
         m_paneColorBtn->setFixedWidth(34);
-        m_paneColorBtn->setStyleSheet("background:palette(midlight);border:none;border-radius:4px;padding:0;");
+        m_paneColorBtn->setStyleSheet("background:rgba(255,255,255,40);border:none;border-radius:4px;padding:0;");
         m_paneColorBtn->setCheckable(true);
         m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
         m_paneColorBtn->setToolTip("Colour filter for this pane");
@@ -22,6 +28,10 @@
                 [this] { emit colorFilterRequested(); });
         m_paneFilter = new QLineEdit(m_filterBar);
         m_paneFilter->setPlaceholderText("Filter…");
+        { QPalette fp = m_paneFilter->palette();
+          fp.setColor(QPalette::PlaceholderText,
+                      QColor(255, 255, 255, 160));
+          m_paneFilter->setPalette(fp); }
         m_paneFilter->setClearButtonEnabled(false); // explicit ✕ beside it
         connect(m_paneFilter, &QLineEdit::textChanged, this,
                 [this](const QString &t) { setFilter(t); });
@@ -38,7 +48,6 @@
         });
         barLay->addWidget(clearBtn);
         barLay->addWidget(m_paneColorBtn);
-        barLay->addWidget(m_brainLabel);
         m_filterBar->installEventFilter(this);
         for (QWidget *w : m_filterBar->findChildren<QWidget *>())
             w->installEventFilter(this);
@@ -268,7 +277,7 @@
         // the actual colour; it must not overwrite the border.)
         m_paneColorBtn->setStyleSheet(on
             ? css + "border:none;border-radius:4px;padding:0;"
-            : "background:palette(midlight);border:none;border-radius:4px;padding:0;");
+            : "background:rgba(255,255,255,40);border:none;border-radius:4px;padding:0;");
     }
     QPushButton *FileView::paneColorBtn() const { return m_paneColorBtn; }
     void FileView::setScrollBarsVisible(bool on) { g_scrollBars = on; updateScroll(); }
@@ -362,11 +371,11 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
             if (m_hiddenCounts[i] > 0)
                 parts << QString("%1 %2").arg(m_hiddenCounts[i]).arg(names[i]);
         if (m_hiddenDotFiles > 0)
-            parts << QString("%1 hidden files").arg(m_hiddenDotFiles);
+            parts << QString("%1 files").arg(m_hiddenDotFiles);
         if (m_hiddenDotFolders > 0)
-            parts << QString("%1 hidden folders").arg(m_hiddenDotFolders);
+            parts << QString("%1 folders").arg(m_hiddenDotFolders);
         return parts.isEmpty() ? QString()
-                               : "⚠ Hidden: " + parts.join(", ");
+                               : "Hidden: " + parts.join(", ");
     }
     void FileView::showEverything() {
         for (int i = 0; i < 5; ++i) m_cats[i] = true;
@@ -1671,6 +1680,32 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
                 }
                 return;
             }
+            // Duplicate child, same folder: share owner's vectors
+            // (implicit-shared, no copy) instead of rescanning the
+            // pack and retaining a second set per child.
+            if (owner && owner != this && owner->dir() == m_dir &&
+                owner->m_embLoadedDir == m_dir &&
+                owner->m_embScanComplete) {
+                QHash<QString, const Entry *> byPath;
+                for (const Entry &e : owner->m_baseEntries)
+                    byPath.insert(e.path, &e);
+                for (Entry &e : m_baseEntries) {
+                    auto it = byPath.constFind(e.path);
+                    if (it == byPath.constEnd()) continue;
+                    const Entry &o = *it.value();
+                    if (e.dinoEmb.isEmpty()) e.dinoEmb = o.dinoEmb;
+                    if (e.clipEmb.isEmpty()) e.clipEmb = o.clipEmb;
+                    if (e.faceEmbs.isEmpty()) e.faceEmbs = o.faceEmbs;
+                    if (e.ocrText.isEmpty()) e.ocrText = o.ocrText;
+                    e.faceChecked = e.faceChecked || o.faceChecked;
+                }
+                m_embLoadedDir = m_dir;
+                m_embScanComplete = true;
+                m_embDone = owner->m_embDone;
+                m_embTotal = owner->m_embTotal;
+                emit embedProgress(m_embDone, m_embTotal);
+                return;
+            }
             owners.insert(m_dir, this);
         }
         // Cached embeddings always load (sem:/labels/similarity work with
@@ -2018,7 +2053,7 @@ double FileView::cellScale() const {
     int FileView::contentHeight() const {
         int rows = m_grid ? int((m_entries.size() + cols() - 1) / cols()) * cellH()
                           : int(m_entries.size()) * 25;
-        return rows + barHeight() + 20 + 32; // filter bar reserve
+        return rows + barHeight() + 20 + 42; // filter bubble reserve
     }
     void FileView::visibleRange(int margin, int *first, int *last) const {
         const int n = m_entries.size();
@@ -2036,9 +2071,9 @@ double FileView::cellScale() const {
     }
     void FileView::updateScroll() {
         m_scroll->setVisible(g_scrollBars);
-        m_scroll->setGeometry(width() - 8, 0, 8, qMax(0, height() - 32));
+        m_scroll->setGeometry(width() - 8, 0, 8, height());
         m_scroll->setRange(0, qMax(0, contentHeight() - height()));
-        m_scroll->setPageStep(qMax(1, height() - 32));
+        m_scroll->setPageStep(qMax(1, height()));
         m_scroll->setSingleStep(cellH());
         m_scroll->setValue(m_offset);
     }
@@ -2538,17 +2573,19 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
     // ---- thumbnails: visible only, cancellable by generation
     
 void FileView::evictOffscreenThumbs() {
-        const int kCap = 256;
-        if (m_entries.size() <= kCap) return;
-        if (m_evictClock.isValid() && m_evictClock.elapsed() < 500) return;
+        // Keep visible+margin only: duplicate children each
+        // retaining 256 thumbs/cells was GBs for ~50 visible.
+        if (m_evictClock.isValid() && m_evictClock.elapsed() < 250) return;
         m_evictClock.restart();
+        int vFirst = 0, vLast = 0;
+        visibleRange(400, &vFirst, &vLast);
+        const int kCap = qMax(96, (vLast - vFirst) + 64);
+        if (m_entries.size() <= kCap) return;
         int loaded = 0;
         for (const auto &e : m_entries)
             if (!e.thumb.isNull() || !e.cellCache.isNull() ||
                 !e.labelCache.isNull()) ++loaded;
         if (loaded <= kCap) return;
-        int vFirst = 0, vLast = 0;
-        visibleRange(400, &vFirst, &vLast);
         QSet<QString> keep;
         keep.reserve(qMax(0, vLast - vFirst));
         for (int i = vFirst; i < vLast; ++i) keep.insert(m_entries[i].path);
@@ -2716,7 +2753,10 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
         // listing + file thumbs. Files first; folder work after a
         // settle delay (scrolling later is past it, so immediate).
         const bool folderWorkReady = !m_loadClock.isValid() ||
-                                     m_loadClock.elapsed() > 700;
+            m_loadClock.elapsed() > 2500 ||
+            (m_loadClock.elapsed() > 700 &&
+             g_thumbPending.load() == 0 &&
+             m_pool.activeThreadCount() == 0);
         bool folderWorkWaiting = false;
         // path -> (ms, count, dirMtimeMs): dir mtime moves on
         // direct add/remove, so external changes recount on
@@ -2726,28 +2766,56 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
             Entry &e = m_entries[i];
             if (e.isDir && e.dirCount < 0) {
                 auto cit = countCache.constFind(e.path);
+                // No GUI-thread stat per folder (HDD hang with many
+                // folders): show cache, validate mtime in worker.
                 if (cit != countCache.constEnd() &&
-                    QDateTime::currentMSecsSinceEpoch() - std::get<0>(*cit) < 120000 &&
-                    QFileInfo(e.path).lastModified().toMSecsSinceEpoch() ==
-                        std::get<2>(*cit))
+                    QDateTime::currentMSecsSinceEpoch() - std::get<0>(*cit) < 600000) {
                     e.dirCount = std::get<1>(*cit);
+                    e.countStale = true;
+                    e.countCachedMtime = std::get<2>(*cit);
+                }
             }
+            qint64 cachedCountMtime =
+                e.countStale ? e.countCachedMtime : -1;
             if (e.isDir && !folderWorkReady &&
-                (e.dirCount < 0 || (g_iconsEnabled && e.thumb.isNull() &&
-                                    !e.thumbRequested)))
+                (e.dirCount < 0 || cachedCountMtime >= 0 ||
+                 (g_iconsEnabled && e.thumb.isNull() &&
+                  !e.thumbRequested)))
                 folderWorkWaiting = true;
-            if (e.isDir && folderWorkReady && e.dirCount < 0 && !e.countRequested) {
+            if (e.isDir && folderWorkReady &&
+                (e.dirCount < 0 || cachedCountMtime >= 0) &&
+                !e.countRequested) {
                 e.countRequested = true;
                 QString path = e.path;
-                qint64 dirMtimeMs =
-                    QFileInfo(path).lastModified().toMSecsSinceEpoch();
-                m_countPool.start([this, gen, path, dirMtimeMs] {
+                m_countPool.start([this, gen, path, cachedCountMtime] {
+                    qint64 dirMtimeMs =
+                        QFileInfo(path).lastModified().toMSecsSinceEpoch();
+                    if (cachedCountMtime >= 0 &&
+                        dirMtimeMs == cachedCountMtime) {
+                        QMetaObject::invokeMethod(this, [this, path] {
+                            for (auto &en : m_entries)
+                                if (en.path == path) {
+                                    en.countRequested = false;
+                                    en.countStale = false;
+                                }
+                            requestVisibleThumbs();
+                        }, Qt::QueuedConnection);
+                        return;
+                    }
                     // Cancellable + bounded: a recursive count is a
                     // nice-to-have label, never a reason to hog CPU/IO
                     // after the user scrolled/navigated away. Stale
                     // walks abort within 512 entries; queued stale
                     // walks are cleared on scroll/load (see below).
-                    if (gen != m_generation) return;
+                    auto clearReq = [this, path] {
+                        QMetaObject::invokeMethod(this, [this, path] {
+                            for (auto &en : m_entries)
+                                if (en.path == path)
+                                    en.countRequested = false;
+                            requestVisibleThumbs(); // requeue if still needed
+                        }, Qt::QueuedConnection);
+                    };
+                    if (gen != m_generation) { clearReq(); return; }
                     qint64 count = 0;
                     qint64 visited = 0;
                     QDirIterator it(path, QDir::Files | QDir::Dirs |
@@ -2756,7 +2824,9 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                     while (it.hasNext() && count < 100000 && visited < 250000) {
                         it.next();
                         ++visited;
-                        if ((visited & 511) == 0 && gen != m_generation) return;
+                        if ((visited & 511) == 0 && gen != m_generation) {
+                            clearReq(); return;
+                        }
                         if (it.fileInfo().isFile()) ++count;
                     }
                     if (visited >= 250000 && count < 100000) count = 100000;
@@ -2769,6 +2839,8 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
                         for (int j = 0; j < m_entries.size(); ++j)
                             if (m_entries[j].path == path) {
                                 m_entries[j].dirCount = count;
+                                m_entries[j].countRequested = false;
+                                m_entries[j].countStale = false;
                                 QRect r = cellRect(j).adjusted(-2, -2, 2, 2).intersected(rect());
                                 if (!r.isEmpty()) update(r);
                                 break;
@@ -2959,7 +3031,7 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
         }
         if (folderWorkWaiting && !m_folderWorkDeferred) {
             m_folderWorkDeferred = true;
-            QTimer::singleShot(750, this, [this] {
+            QTimer::singleShot(2600, this, [this] {
                 m_folderWorkDeferred = false;
                 requestVisibleThumbs();
             });
@@ -3473,7 +3545,11 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         update();
     }
     void FileView::resizeEvent(QResizeEvent *) {
-        if (m_filterBar) { m_filterBar->setGeometry(0, height()-32, width(), 32); m_filterBar->raise(); }
+        if (m_filterBar) { // bubble bottom-right, clear of scrollbar
+            int w = qMin(340, qMax(0, width() - 28));
+            m_filterBar->setGeometry(width() - 18 - w, height() - 42, w, 32);
+            m_filterBar->raise();
+        }
         updateScroll(); requestVisibleThumbs();
     }
     void FileView::showEvent(QShowEvent *e) {
@@ -3582,8 +3658,10 @@ void FileView::revalidate() {
         if (m_preview->isActive()) {
             if (ev->key() == Qt::Key_Escape) { closeOwnPreview(); return; }
             // Space always focuses (video controls live there), even mid-preview
-            if (ev->key() == Qt::Key_M && m_preview->isVideo()) {
-                m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return;
+            if (ev->key() == Qt::Key_M &&
+                (ev->modifiers() & Qt::AltModifier) &&
+                m_preview->isVideo()) {
+                m_preview->toggleMute(); return;
             }
             if (ev->key() == Qt::Key_Right) { stepHover(1); return; }
             if (ev->key() == Qt::Key_Left) { stepHover(-1); return; }
@@ -4626,6 +4704,37 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
     }
     QString FileView::pinboardName() const { return m_pinboardName; }
     const QVector<Entry> &FileView::entriesSnapshot() const { return m_baseEntries; }
+    qint64 FileView::sharedThumbBytes() {
+        return sharedThumbsOff() ? 0 : sharedThumbs().bytes;
+    }
+    qint64 FileView::memoryBytes(QSet<qint64> &seenPix,
+                                 QSet<const void *> &seenVec) const {
+        qint64 bytes = 0;
+        auto pix = [&](const QPixmap &p) {
+            if (p.isNull() || seenPix.contains(p.cacheKey())) return;
+            seenPix.insert(p.cacheKey());
+            bytes += qint64(p.width()) * p.height() * 4;
+        };
+        auto vec = [&](const QVector<float> &v) {
+            if (v.isEmpty() || seenVec.contains(v.constData())) return;
+            seenVec.insert(v.constData());
+            bytes += qint64(v.size()) * 4;
+        };
+        for (const QVector<Entry> *list : {&m_entries, &m_baseEntries})
+            for (const Entry &e : *list) {
+                bytes += 512;
+                pix(e.thumb); pix(e.cellCache); pix(e.labelCache);
+                vec(e.dinoEmb); vec(e.clipEmb);
+                for (const auto &f : e.faceEmbs) vec(f);
+                if (!e.colorHist.isEmpty() &&
+                    !seenVec.contains(e.colorHist.constData())) {
+                    seenVec.insert(e.colorHist.constData());
+                    bytes += e.colorHist.size() * 4;
+                }
+                bytes += e.ocrText.size() * 2;
+            }
+        return bytes;
+    }
     void FileView::setPersonEmb(const QVector<float> &e) { m_personEmb = e; }
     QVector<float> FileView::personEmb() const { return m_personEmb; }
     void FileView::forceRescan() { m_embLoadedDir.clear(); m_embScanComplete = false; m_embIndexing = false; queueEmbeddings(); }
@@ -5006,8 +5115,9 @@ bool FileView::selectPath(const QString &path) {
         if (key == Qt::Key_Q || key == Qt::Key_W || key == Qt::Key_E || key == Qt::Key_I) {
             m_preview->transformPreview(key); return true;
         }
-        if (key == Qt::Key_M && m_preview->isVideo()) {
-            m_preview->mpv()->setMuted(!m_preview->mpv()->muted()); return true;
+        if (key == Qt::Key_M && (mods & Qt::AltModifier) &&
+            m_preview->isVideo()) {
+            m_preview->toggleMute(); return true;
         }
         // [ ] scrub fallback (KWin eats Alt+wheel for opacity on
         // some setups); { } = Shift, bigger step.

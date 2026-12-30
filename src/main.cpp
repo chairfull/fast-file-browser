@@ -76,6 +76,8 @@ int main(int argc, char **argv) {
         if (std::strcmp(argv[i], "--verbose") == 0)
             qputenv("PHOTON_DEBUG", "1");
     mallopt(M_ARENA_MAX, 2); // many pools: cap glibc arena retention
+    mallopt(M_MMAP_THRESHOLD, 64 * 1024); // big decodes return to OS
+    mallopt(M_TRIM_THRESHOLD, 64 * 1024);
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--test-pack-lock-child") == 0)
             return runPackLockChild(argc, argv, i);

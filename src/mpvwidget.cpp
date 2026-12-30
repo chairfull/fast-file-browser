@@ -521,10 +521,11 @@ void MpvWidget::togglePause() {
     const char *args[] = {"cycle", "pause", nullptr};
     api()->command_async(m_mpv, 0, args);
 }
-void MpvWidget::setMuted(bool muted) {
+void MpvWidget::setMuted(bool muted, bool keepAudio) {
     m_muted = muted;
     if (!m_mpv) return;
-    api()->set_property_string(m_mpv, "aid", muted ? "no" : "auto");
+    api()->set_property_string(m_mpv, "aid",
+                               muted && !keepAudio ? "no" : "auto");
     api()->set_property_string(m_mpv, "mute", muted ? "yes" : "no");
 }
 

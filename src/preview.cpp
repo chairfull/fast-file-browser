@@ -847,8 +847,17 @@ void HoverPreview::showIcon(const QString &path, const QPoint &cursor) {
         placeAt(cursor);
         show(); raise();
         endSwap();
-        ensureMpv()->setMuted(!g_soundEnabled);
+        ensureMpv()->setMuted(!g_soundEnabled, true);
         m_mpv->playFile(path);
+    }
+    void HoverPreview::toggleMute() {
+        if (!m_isVideo) return;
+        bool unmute = ensureMpv()->muted();
+        m_mpv->setMuted(!unmute, m_isAudio);
+        if (unmute) { // Alt+M turns sound on, persist like 🔊
+            g_soundEnabled = true;
+            appSettings().setValue("sound", true);
+        }
     }
     void HoverPreview::showVideo(const QString &path, const QPoint &cursor, const QPixmap &thumb) {
         // Re-hover/dwell re-fire on the same video: never restart
@@ -1077,7 +1086,8 @@ bool HoverPreview::isActive() const { return isVisible() || m_videoAwaiting; }
     }
     void HoverPreview::keyPressEvent(QKeyEvent *e) {
         // Space opens focus (handled by view), never pauses preview.
-        if (e->key() == Qt::Key_M && m_isVideo && m_mpv) m_mpv->setMuted(!m_mpv->muted());
+        if (e->key() == Qt::Key_M &&
+            (e->modifiers() & Qt::AltModifier)) toggleMute();
         else if (e->key() == Qt::Key_Escape) closePreview();
         else if (e->key() == Qt::Key_Right) emit stepFile(1);
         else if (e->key() == Qt::Key_Left) emit stepFile(-1);

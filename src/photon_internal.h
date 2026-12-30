@@ -43,6 +43,7 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QThreadPool>
+#include <QSemaphore>
 #include <QThread>
 #include <QSpinBox>
 #include <QComboBox>
@@ -708,6 +709,7 @@ public:
     void altWheel(int deltaY, bool shift);
     QString path() const;
     MpvWidget *mpv();
+    void toggleMute(); // Alt+M; plain M type-selects
     double scrubStep(bool shift) const;
 signals:
     void stepFile(int delta);
@@ -811,6 +813,8 @@ struct Entry {
     ImageStats stats;
     qint64 dirCount = -1;
     bool countRequested = false;
+    bool countStale = false; // cached count, mtime unvalidated
+    qint64 countCachedMtime = -1;
     QVector<float> dinoEmb, clipEmb;
     QVector<QVector<float>> faceEmbs;
     bool faceChecked = false;
@@ -1384,6 +1388,11 @@ public:
     QString m_embLoadedDir, m_embScanDir;
     QString pinboardName() const;
     const QVector<Entry> &entriesSnapshot() const;
+    // Approx retained bytes; seen sets dedupe shared pixmaps /
+    // vectors across duplicate children of the same folder.
+    qint64 memoryBytes(QSet<qint64> &seenPix,
+                       QSet<const void *> &seenVec) const;
+    static qint64 sharedThumbBytes();
     void setPersonEmb(const QVector<float> &e);
     QVector<float> personEmb() const;
     void forceRescan();

@@ -1547,6 +1547,10 @@ int runTransferTests() {
             int li = win.parentIndexOf(left);
             bool tip = li >= 0 && tabs[0]->tabBar()->tabToolTip(li)
                                       .startsWith(ui + "/left");
+            printf("[path] shape=%d split=%d nav=%d tip=%d '%s'\n",
+                   int(shape), int(splitPath), int(nav), int(tip),
+                   li >= 0 ? qPrintable(tabs[0]->tabBar()
+                                            ->tabToolTip(li)) : "");
             pathOk = shape && splitPath && nav && tip;
             delete lp; delete rp;
             left->navigate(ui + "/left/inner", false);
@@ -2275,18 +2279,31 @@ int runTransferTests() {
                                       .contains("border:none");
                             if (leaf->view->dir() == hC)
                                 hidden = leaf->hiddenPill->isVisible() &&
-                                    leaf->hiddenPill->text()
-                                        .contains("hidden") &&
+                                    leaf->hiddenPill->text() ==
+                                        "Hidden: 1 files" &&
                                     leaf->hiddenPill->x() >=
                                         leaf->folderPill->x() +
                                         leaf->folderPill->width();
                         }
                         return all && hidden;
                     }, 5000);
-                    // Parent label chopped folder/folder.
+                    // Parent label: first chopped +n rest.
                     QString label = parent->tabText(0);
-                    bool labelOk = label.contains("/") &&
-                                   label.contains("…");
+                    bool labelOk = label == "par… +1";
+                    // Filter bubble bottom-right, paint btn, no 🧠.
+                    FileView *fv = ppA->visibleLeaves()[0]->view;
+                    QWidget *bubble = fv->findChild<QWidget *>(
+                        "filterBubble");
+                    bool bubbleOk = bubble && bubble->isVisible() &&
+                        bubble->x() + bubble->width() >= fv->width() - 20 &&
+                        bubble->y() > fv->height() / 2 &&
+                        bubble->width() < fv->width() &&
+                        bubble->styleSheet().contains("rgba(40,40,40,175)") &&
+                        !bubble->findChildren<QLabel *>().size() &&
+                        fv->paneColorBtn()->parentWidget() == bubble;
+                    printf("[filter-bubble] ok=%d label=%s\n",
+                           int(bubbleOk), qPrintable(label));
+                    ok = ok && bubbleOk;
                     // Selected child highlights parent tab.
                     wwin.activateView(ppA->visibleLeaves()[1]->view);
                     bool highlightOk = parent->currentIndex() == 0 &&

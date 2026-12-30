@@ -783,6 +783,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     for (ChildPane *leaf : pp->leaves())
                         leaf->view->trimInactiveCaches();
             }
+            malloc_trim(0); // freed pixmaps/vectors back to OS
             if (auto *pp = currentParent()) {
                 if (!m_activeView || !pp->contains(m_activeView))
                     m_activeView = pp->firstView();
@@ -1063,17 +1064,10 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         if (leaves.isEmpty()) return QString();
         if (leaves.size() == 1)
             return leaves.first()->view->displayLabel();
-        QStringList parts;
-        for (ChildPane *leaf : leaves) {
-            QString n = leaf->view->displayLabel();
-            if (n.size() > 4) n = n.left(3) + "…";
-            parts << n;
-            if (parts.size() == 4) break;
-        }
-        QString label = parts.join("/");
-        if (leaves.size() > 4)
-            label += QString("+%1").arg(leaves.size() - 4);
-        return label;
+        // First folder chopped + count of the rest: "Dow… +4".
+        QString n = leaves.first()->view->displayLabel();
+        if (n.size() > 4) n = n.left(3) + "…";
+        return QString("%1 +%2").arg(n).arg(leaves.size() - 1);
     }
     void MainWindow::refreshParentTabs() {
         if (!m_tabs) return;
@@ -1097,7 +1091,12 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 m_tabs->tabBar()->setTabTextColor(i, c);
             else
                 m_dragGlowSaved = c;
-            if (v) m_tabs->tabBar()->setTabToolTip(i, v->dir());
+            QStringList dirs;
+            if (v && !v->dir().isEmpty()) dirs << v->dir();
+            for (ChildPane *leaf : pp->visibleLeaves())
+                if (leaf->view != v && !leaf->view->dir().isEmpty())
+                    dirs << leaf->view->dir();
+            m_tabs->tabBar()->setTabToolTip(i, dirs.join("\n"));
         }
         ensureCloseButtons(m_tabs);
         m_tabs->tabBar()->update();
@@ -1176,26 +1175,52 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     rss = QString::fromLatin1(line).split(QChar(' '), Qt::SkipEmptyParts).value(1).toLongLong() * 1024;
         QString ram = humanSize(rss);
         if (ram != m_ramText) { m_ramText = ram; syncChrome(); }
+        // Deduped accounting: duplicate children share pixmaps /
+        // vectors, counting them per child inflated tab data 5x.
+        QSet<qint64> seenPix;
+        QSet<const void *> seenVec;
+        QVector<qint64> tabBytes;
+        qint64 allTabs = 0;
+        for (int i = 0; m_tabs && i < m_tabs->count(); ++i) {
+            auto *pp = dynamic_cast<ParentPage *>(m_tabs->widget(i));
+            qint64 bytes = 0;
+            if (pp)
+                for (ChildPane *leaf : pp->leaves())
+                    if (leaf->view)
+                        bytes += leaf->view->memoryBytes(seenPix, seenVec);
+            tabBytes << bytes;
+            allTabs += bytes;
+        }
+        qint64 shared = FileView::sharedThumbBytes();
+        qint64 other = qMax<qint64>(0, rss - allTabs);
+        // Retained-but-freed heap (decodes, models, mpv) shows as
+        // "other": hand it back periodically when it dominates.
+        static qint64 lastTrim = 0;
+        qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (rss > 1500LL * 1024 * 1024 && other > rss / 2 &&
+            now - lastTrim > 30000) {
+            lastTrim = now;
+            malloc_trim(0);
+        }
         for (int i = 0; m_tabs && i < m_tabs->count(); ++i) {
             auto *pp = dynamic_cast<ParentPage *>(m_tabs->widget(i));
             if (!pp) continue;
-            qint64 bytes = 0;
             QStringList dirs;
-            for (ChildPane *leaf : pp->leaves()) {
-                FileView *v = leaf->view;
-                if (!v) continue;
-                dirs << v->dir();
-                for (const Entry &e : v->entriesSnapshot()) {
-                    bytes += 512 + e.dinoEmb.size()*4 + e.clipEmb.size()*4;
-                    if (!e.thumb.isNull())
-                        bytes += qint64(e.thumb.width()) *
-                                 e.thumb.height() * 4;
-                }
-            }
+            if (m_activeView && pp->contains(m_activeView) &&
+                !m_activeView->dir().isEmpty())
+                dirs << m_activeView->dir();
+            for (ChildPane *leaf : pp->visibleLeaves())
+                if (leaf->view && leaf->view != m_activeView &&
+                    !leaf->view->dir().isEmpty())
+                    dirs << leaf->view->dir();
             m_tabs->tabBar()->setTabToolTip(i,
-                QString("%1\nTab data ~%2 · Photon total %3")
-                    .arg(dirs.join("\n")).arg(humanSize(bytes))
-                    .arg(humanSize(rss)));
+                QString("%1\nTab data ~%2 · all tabs ~%3 · shared "
+                        "thumbs %4 · models %5 · other/retained ~%6 "
+                        "· Photon total %7")
+                    .arg(dirs.join("\n")).arg(humanSize(tabBytes[i]))
+                    .arg(humanSize(allTabs)).arg(humanSize(shared))
+                    .arg(Embed::sessionsLoaded() ? "loaded" : "off")
+                    .arg(humanSize(other)).arg(humanSize(rss)));
         }
     }
     void MainWindow::setSplitLayout(int zone) {
