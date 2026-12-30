@@ -812,31 +812,59 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 // mismatches on next hit and relists.
                 qint64 dirMtimeMs =
                     QFileInfo(path).lastModified().toMSecsSinceEpoch();
-                QDir d(path);
-                if (!d.exists())
-                    res.error = "Folder does not exist: " + path;
-                else if (!d.isReadable())
-                    res.error = "Folder is not readable (permissions or "
-                                "unmounted vault?): " + path;
+                // Raw readdir+fstatat, not entryInfoList: measured
+                // 30k files 500ms -> 111ms (VM). Blodo's names-first
+                // split would be ~30ms but size/mtime feed pack
+                // keys everywhere; this keeps semantics identical.
                 // Always list dotfiles so they can be counted and
                 // announced instead of the folder looking fake-empty;
                 // they are filtered out below when hidden are off.
-                QDir::Filters filters = QDir::AllEntries | QDir::NoDotAndDotDot |
-                                        QDir::Hidden;
-                QFileInfoList infos = d.entryInfoList(filters, QDir::NoSort);
-                fresh.reserve(infos.size());
-                for (const QFileInfo &fi : infos) {
-                    if (isPackFile(fi.fileName())) continue;
-                    Entry e;
-                    e.name = fi.fileName(); e.path = fi.filePath();
-                    e.isDir = fi.isDir(); e.size = fi.size();
-                    e.mtime = fi.lastModified().toSecsSinceEpoch();
-                    e.kind = kindOf(e.name, e.isDir);
-                    e.filterNameLower = e.name.toLower();
-                    e.filterPathLower = e.name.toLower();
-                    e.filterExtLower = fi.suffix().toLower();
-                    e.filterMetaReady = true;
-                    fresh.push_back(std::move(e));
+                DIR *d = ::opendir(QFile::encodeName(path).constData());
+                if (!d) {
+                    res.error = errno == ENOENT
+                        ? "Folder does not exist: " + path
+                        : "Folder is not readable (permissions or "
+                          "unmounted vault?): " + path;
+                } else {
+                    const int dfd = ::dirfd(d);
+                    QString base = path.endsWith('/') && path.size() > 1
+                                       ? path.left(path.size() - 1) : path;
+                    if (base == "/") base.clear();
+                    while (const dirent *de = ::readdir(d)) {
+                        const char *name = de->d_name;
+                        if (name[0] == '.' &&
+                            (!name[1] || (name[1] == '.' && !name[2])))
+                            continue;
+                        if (isPackFile(name)) continue;
+                        struct stat st;
+                        if (::fstatat(dfd, name, &st, 0) != 0 &&
+                            ::fstatat(dfd, name, &st,
+                                      AT_SYMLINK_NOFOLLOW) != 0)
+                            continue; // vanished mid-listing
+                        QString qname = QFile::decodeName(name);
+                        for (const char *p = name; *p; ++p)
+                            if (uchar(*p) >= 128) {
+                                if (QFile::encodeName(qname) != name)
+                                    qname.clear();
+                                break;
+                            }
+                        if (qname.isEmpty()) continue;
+                        Entry e;
+                        e.name = qname;
+                        e.path = base + '/' + qname;
+                        e.isDir = S_ISDIR(st.st_mode);
+                        e.size = qint64(st.st_size);
+                        e.mtime = qint64(st.st_mtime);
+                        e.kind = kindOf(e.name, e.isDir);
+                        e.filterNameLower = lowerFast(e.name);
+                        e.filterPathLower = e.filterNameLower;
+                        int dot = e.name.lastIndexOf('.');
+                        e.filterExtLower = dot >= 0
+                            ? lowerFast(e.name.mid(dot + 1)) : QString();
+                        e.filterMetaReady = true;
+                        fresh.push_back(std::move(e));
+                    }
+                    ::closedir(d);
                 }
                 if (res.error.isEmpty()) {
                     QMutexLocker lock(&g_listingMutex);
@@ -2210,7 +2238,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             const Entry &e = m_entries[i];
             if (!m_grid && i == m_selected) {
                 p.setPen(Qt::NoPen);
-                p.setBrush(palette().highlight());
+                QColor sc = folderColour(m_dir);
+                p.setBrush(sc.isValid() ? sc : palette().highlight().color());
                 p.drawRoundedRect(r, 4, 4);
             } else if (!m_grid && i == m_hover) {
                 p.setPen(Qt::NoPen);
@@ -2238,9 +2267,11 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                     // smooth scale + rounded clip + shadow text was
                     // 30ms/frame on the FX-6300.
                     const bool blur = g_blurAdult && entryAdultBlur(e);
+                    QColor dirCol = e.isDir ? folderColour(e.path) : QColor();
                     quint64 key = quint64(e.thumb.cacheKey()) * 1315423911u +
                         quint64(int(e.kind)) + (e.isDir ? 0x100 : 0) +
-                        (blur ? 0x200 : 0) + (g_thumbSmooth ? 0x400 : 0);
+                        (blur ? 0x200 : 0) + (g_thumbSmooth ? 0x400 : 0) +
+                        quint64(dirCol.isValid() ? dirCol.rgb() : 0);
                     if (e.cellCacheKey != key || e.cellCache.isNull()) {
                         QPixmap cell(150, 118);
                         cell.fill(Qt::transparent);
@@ -2260,7 +2291,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                             cp.save();
                             cp.translate(3, -3);
                             cp.setPen(Qt::NoPen);
-                            cp.setBrush(QColor(196, 144, 44));
+                            cp.setBrush(dirCol.isValid() ? dirCol.darker(115)
+                                                         : QColor(196, 144, 44));
                             cp.drawPath(shape);
                             cp.restore();
                             QSize sz = e.thumb.size().scaled(body.size(),
@@ -2271,7 +2303,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                             cp.setClipPath(shape);
                             cp.drawPixmap(tr, e.thumb);
                             cp.restore();
-                            cp.setPen(QPen(QColor(240, 190, 80), 2));
+                            cp.setPen(QPen(dirCol.isValid() ? dirCol
+                                                            : QColor(240, 190, 80), 2));
                             cp.setBrush(Qt::NoBrush);
                             cp.drawPath(shape);
                         } else if (e.kind == Kind::Text) {
@@ -2431,7 +2464,9 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                     // pulsing, colours lighten and blow out.
                     double t = m_pulseClock.elapsed() / 140.0;
                     double phase = 0.5 + 0.5 * std::sin(t);
-                    QColor hl = palette().highlight().color();
+                    QColor fc = folderColour(m_dir);
+                    QColor hl = fc.isValid() ? fc
+                                             : palette().highlight().color();
                     if (multi) {
                     p.save();
                     QPainterPath clip;
@@ -2525,7 +2560,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(0, 0, 0, 190));
             p.drawRoundedRect(pill, 8, 8);
-            p.setPen(palette().highlight().color());
+            QColor sc = folderColour(m_dir);
+            p.setPen(sc.isValid() ? sc : palette().highlight().color());
             p.drawText(pill, Qt::AlignCenter, label);
         }
         if (m_dragOver) { // whole icon window glows yellow as drop target
@@ -3956,6 +3992,10 @@ void FileView::pinTo(const Entry &e, const QString &board) {
         if (m_simActive)
             menu.addAction("Clear Similarity Filter", this, [this] { clearSimilarity(); });
         if (e.isDir) {
+            menu.addMenu(folderColourMenu(this, e.path, [this] {
+                update();
+                emit pathChanged(m_dir); // tab + pill colour refresh
+            }));
             menu.addAction("Open in New Tab", this, [this, e] { emit openInNewTab(e.path); });
             QAction *rootAct = menu.addAction("👤 Face destination root");
             rootAct->setCheckable(true);

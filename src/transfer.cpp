@@ -552,14 +552,42 @@ bool copyRecursiveSafe(const QString &src, const QString &dst, TransferProgress 
     if (prog) prog->setCurrent(src);
     QFile in(src), out(dst);
     if (!in.open(QIODevice::ReadOnly) || !out.open(QIODevice::WriteOnly)) return false;
-    char buf[1024 * 1024];
-    while (true) {
+    // Kernel copy (Blodo does the same): reflink/server-side where
+    // the fs supports it, no user-space bounce otherwise. Chunked
+    // so progress/cancel stay live; any refusal falls back to the
+    // buffered loop at the current offset.
+    qint64 remaining = qint64(st.st_size);
+    bool kernel = true;
+    while (kernel && remaining > 0) {
         if (prog && prog->cancelled) return false;
-        qint64 n = in.read(buf, sizeof(buf));
-        if (n < 0) return false;
-        if (n == 0) break;
-        if (out.write(buf, n) != n) return false;
-        if (prog) prog->doneBytes += n;
+        ssize_t n = ::copy_file_range(int(in.handle()), nullptr,
+                                      int(out.handle()), nullptr,
+                                      size_t(qMin<qint64>(remaining,
+                                                          64 * 1024 * 1024)),
+                                      0);
+        if (n > 0) {
+            remaining -= n;
+            if (prog) prog->doneBytes += n;
+        } else if (n == 0) {
+            break; // source shrank mid-copy
+        } else if (errno == EINTR) {
+            continue;
+        } else {
+            kernel = false;
+            in.seek(qint64(st.st_size) - remaining);
+            out.seek(qint64(st.st_size) - remaining);
+        }
+    }
+    if (!kernel) {
+        char buf[1024 * 1024];
+        while (true) {
+            if (prog && prog->cancelled) return false;
+            qint64 n = in.read(buf, sizeof(buf));
+            if (n < 0) return false;
+            if (n == 0) break;
+            if (out.write(buf, n) != n) return false;
+            if (prog) prog->doneBytes += n;
+        }
     }
     out.close();
     if (prog) ++prog->doneFiles;

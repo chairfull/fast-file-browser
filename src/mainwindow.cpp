@@ -586,9 +586,7 @@ void MainWindow::maybeUnloadModels() {
         g_embedWarmStarted = false; // warmup reloads on demand
     }
     QColor MainWindow::tabColorFor(const QString &path) {
-        if (path.startsWith("📌")) return QColor(255, 80, 180);
-        if (FileView::isInTrash(path)) return QColor(230, 40, 40);
-        return QColor();
+        return folderColour(path); // Trash red, pinboard pink, user pick
     }
     void MainWindow::setDragTabGlow(QTabWidget *tw, int idx) {
         if (m_dragGlowTabs == tw && m_dragGlowIndex == idx) return;
@@ -737,6 +735,11 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 a->setChecked(v->categoryVisible(c));
                 connect(a, &QAction::toggled, this, [v, c](bool on) { v->setCategory(c, on); });
             }
+            menu.addMenu(folderColourMenu(this, v->dir(), [this, v] {
+                v->update();
+                refreshParentTabs();
+                updatePills();
+            }));
             menu.addSeparator();
             if (FileView::isInTrash(v->dir())) {
                 // No indexing Trash (packs/orphans); Empty instead.
@@ -812,6 +815,12 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                            [this, l] { splitCopy(l, 1); });
             menu.addAction("Split bottom", this,
                            [this, l] { splitCopy(l, 3); });
+            menu.addMenu(folderColourMenu(this, l->view->dir(),
+                                          [this, l] {
+                                              l->view->update();
+                                              refreshParentTabs();
+                                              updatePills();
+                                          }));
             menu.addSeparator();
             menu.addAction("Move to top bar", this,
                            [this, l] { promoteLeaf(l); });

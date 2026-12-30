@@ -3760,6 +3760,37 @@ int runTransferTests() {
         }
     }
 
+    {
+        // Folder colour: shared, persisted, red reserved for Trash.
+        QString cd = tmp.path() + "/colourdir";
+        QDir().mkpath(cd);
+        setFolderColour(cd, QColor(50, 90, 230));
+        check(folderColour(cd) == QColor(50, 90, 230),
+              "folder colour set/read");
+        check(folderColour(photonTrashFilesDir()) == QColor(230, 40, 40),
+              "trash colour red reserved");
+        setFolderColour(cd, QColor());
+        check(!folderColour(cd).isValid(), "folder colour cleared");
+        check(!folderColour("").isValid() &&
+                  !folderColour("Documents").isValid(),
+              "folder colour empty/relative safe");
+        // Raw listing: broken symlink + dotfile still listed.
+        QString ld = tmp.path() + "/listdir";
+        QDir().mkpath(ld);
+        write(ld + "/real.txt", "x");
+        write(ld + "/.hidden", "x");
+        QFile::link(ld + "/gone.txt", ld + "/broken.txt");
+        FileView v; v.resize(900, 600); v.show();
+        v.navigate(ld);
+        bool listed = false;
+        for (int i = 0; i < 200 && !listed; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            listed = v.entryCount() >= 2;
+        }
+        printf("[blodo] listed=%d\n", v.entryCount());
+        check(listed, "raw listing keeps broken symlink");
+    }
+
     printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
     return fails ? 1 : 0;
 }

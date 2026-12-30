@@ -19,6 +19,8 @@
 #include <QLabel>
 #include <QStatusBar>
 #include <QMenuBar>
+#include <QMenu>
+#include <QWidgetAction>
 #include <QProxyStyle>
 #include <QStyleOption>
 #include <QWidget>
@@ -791,6 +793,13 @@ QVector<float> colorHistogram(const QImage &img);
 float colorMatchScore(const QVector<float> &hist, int bucket);
 const QVector<QPair<QString, QColor>> &colorPalette();
 int bucketForColor(const QColor &c);
+// One folder-colour system: tab text, folder pill, selection.
+// Red is reserved for Trash, pink for pinboards, so neither is
+// in the pickable palette. Invalid colour = no colour set.
+QColor folderColour(const QString &path);
+void setFolderColour(const QString &path, const QColor &c);
+QMenu *folderColourMenu(QWidget *parent, const QString &path,
+                        std::function<void()> onPicked);
 // Cheap content stats from the thumbnail: no model, just colour/texture
 // heuristics. skin=face-ish, green=plants, sky=blue upper half,
 // edge=busy/detailed (buildings, crowds), bright/dark overall.
@@ -2121,7 +2130,16 @@ public:
             "QLabel{border:none;border-radius:4px;padding:1px 8px;"
             "background:rgba(40,40,40,%1);color:rgba(255,255,255,%2);}")
             .arg(hot ? 225 : 175).arg(hot ? 255 : 235);
-        folderPill->setStyleSheet(style);
+        QColor fc = folderColour(view->dir().isEmpty()
+                                     ? view->displayLabel() : view->dir());
+        if (fc.isValid())
+            folderPill->setStyleSheet(QString(
+                "QLabel{border:none;border-radius:4px;padding:1px 8px;"
+                "background:rgba(%1,%2,%3,%4);color:rgba(255,255,255,255);}")
+                .arg(fc.red()).arg(fc.green()).arg(fc.blue())
+                .arg(hot ? 235 : 200));
+        else
+            folderPill->setStyleSheet(style);
         hiddenPill->setStyleSheet(style);
         layoutPills();
         folderPill->setVisible(!pillsSuppressed && !name.isEmpty());

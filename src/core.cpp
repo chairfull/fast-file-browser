@@ -235,6 +235,95 @@ QString folderSettingsKey(const QString &path) {
     return QString::fromLatin1(QCryptographicHash::hash(
         QDir::cleanPath(path).toUtf8(), QCryptographicHash::Sha1).toHex());
 }
+// Folder colour, shared by tab text, folder pill and selection.
+// Trash is always red and pinboards pink; neither colour is
+// pickable, so red/pink can never mean anything else.
+static QHash<QString, QColor> &folderColourCache() {
+    static QHash<QString, QColor> cache;
+    return cache;
+}
+QColor folderColour(const QString &path) {
+    if (!path.startsWith('/') && !path.startsWith("📌"))
+        return QColor(); // empty/relative label: no colour, and
+                         // canonicalPrefixPath would spin on it
+    // Paint calls this per selected cell; Trash check canonicalises
+    // paths, so cache by path (setFolderColour invalidates).
+    auto &cache = folderColourCache();
+    auto it = cache.find(path);
+    if (it != cache.end()) return it.value();
+    QColor c;
+    if (path.startsWith("📌")) c = QColor(255, 80, 180);
+    else if (isInTrashPath(path)) c = QColor(230, 40, 40);
+    else {
+        QString hex = appSettings()
+                          .value("folderColour/" + folderSettingsKey(path))
+                          .toString();
+        if (!hex.isEmpty()) c = QColor(hex);
+    }
+    if (cache.size() > 512) cache.clear();
+    cache.insert(path, c);
+    return c;
+}
+void setFolderColour(const QString &path, const QColor &c) {
+    QString key = "folderColour/" + folderSettingsKey(path);
+    if (c.isValid()) appSettings().setValue(key, c.name());
+    else appSettings().remove(key);
+    folderColourCache().remove(path);
+}
+QMenu *folderColourMenu(QWidget *parent, const QString &path,
+                        std::function<void()> onPicked) {
+    auto *menu = new QMenu("Colour", parent);
+    if (isInTrashPath(path)) { // red is Trash, not a choice
+        menu->addAction("Red (Trash)")->setEnabled(false);
+        return menu;
+    }
+    auto *grid = new QWidget(menu);
+    auto *lay = new QGridLayout(grid);
+    lay->setContentsMargins(6, 6, 6, 6);
+    lay->setSpacing(4);
+    QColor cur = folderColour(path);
+    int i = 0;
+    for (const auto &entry : colorPalette()) {
+        // No Red (Trash), Magenta/Pink (pinboard), Black/White/
+        // Transparent (invisible as tab/selection colour).
+        if (entry.first == "Red" || entry.first == "Magenta" ||
+            entry.first == "Pink" || entry.first == "Black" ||
+            entry.first == "White" || entry.first == "Transparent")
+            continue;
+        auto *b = new QPushButton(grid);
+        b->setFixedSize(26, 26);
+        b->setToolTip(entry.first);
+        b->setStyleSheet(QString("QPushButton{border:none;border-radius:4px;"
+                                 "background:%1;}"
+                                 "QPushButton:hover{background:%2;}")
+                             .arg(entry.second.name(),
+                                  entry.second.lighter(125).name()));
+        if (cur.isValid() && cur == entry.second)
+            b->setText("✓");
+        QColor c = entry.second;
+        QObject::connect(b, &QPushButton::clicked, menu,
+                         [path, c, onPicked, menu] {
+                             setFolderColour(path, c);
+                             if (onPicked) onPicked();
+                             menu->close();
+                         });
+        lay->addWidget(b, i / 5, i % 5);
+        ++i;
+    }
+    auto *act = new QWidgetAction(menu);
+    act->setDefaultWidget(grid);
+    menu->addAction(act);
+    menu->addSeparator();
+    QAction *none = menu->addAction("None");
+    none->setCheckable(true);
+    none->setChecked(!cur.isValid());
+    QObject::connect(none, &QAction::triggered, menu,
+                     [path, onPicked] {
+                         setFolderColour(path, QColor());
+                         if (onPicked) onPicked();
+                     });
+    return menu;
+}
 // Per-folder indexing opt-out (tab right-click). Default: index.
 // Stored as indexOptOut/<sha1>=true only when the user opts out. The old
 // indexOptIn/<qHash> key defaulted to false, so folders never indexed
