@@ -30,6 +30,10 @@ target_include_directories(photon PRIVATE ${MPV_INCLUDE_DIRS})
 target_link_libraries(photon PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::DBus ${CMAKE_DL_LIBS})
 target_compile_options(photon PRIVATE -Wall -Wextra -Wno-unused-parameter -pipe
     $<$<CONFIG:Release>:-O2> $<$<CONFIG:Release>:-g0>)
+# Crash backtrace symbols (main.cpp crashHandler).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_link_options(photon PRIVATE -rdynamic)
+endif()
 if(PHOTON_LTO)
     set_property(TARGET photon PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
 endif()

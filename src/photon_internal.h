@@ -1019,7 +1019,7 @@ struct HashCacheState {
 };
 HashCacheState &hashCacheState();
 QJsonObject hashCacheSanitize(QJsonObject rec);
-void hashCacheTouchLocked(HashCacheState &st, const QString &key);
+void hashCacheTouchLocked(HashCacheState &st, QString key);
 void hashCacheLoadLocked(HashCacheState &st);
 void hashCacheAppendLocked(HashCacheState &st, const QString &key,
                                   const QJsonObject *rec, const QString &meta);
@@ -1113,6 +1113,18 @@ public:
     bool m_transferActive = false;
     bool poolsIdle();
     void prepareClose();
+    // Global-pool jobs capturing `this` must go through here:
+    // closeViewAsync waits poolsIdle(), which counts these.
+    // Untracked, a closed tab's view was deleted while its
+    // embedding scan still called invokeMethod(this) -> segfault.
+    template <typename F> void runGlobal(F fn) {
+        auto jobs = m_globalJobs;
+        ++(*jobs);
+        (void)QtConcurrent::run([jobs, fn]() mutable {
+            fn();
+            --(*jobs);
+        });
+    }
     ~FileView() override;
     QString dir() const;
     void autoFaceSort();
@@ -1414,6 +1426,8 @@ private:
     PreviewPack m_pack;
     QMutex m_packMutex;
     std::atomic<bool> m_packReady{false};
+    std::shared_ptr<std::atomic<int>> m_globalJobs =
+        std::make_shared<std::atomic<int>>(0);
     QThreadPool m_pool;
     QThreadPool m_countPool;
     QThreadPool m_embPool;

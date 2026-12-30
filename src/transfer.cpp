@@ -1200,7 +1200,9 @@ QJsonObject hashCacheSanitize(QJsonObject rec) {
     rec.remove("ocr"); rec.remove("faces");
     return rec;
 }
-void hashCacheTouchLocked(HashCacheState &st, const QString &key) {
+// By value: callers pass st.order.last(); removeAll would free
+// the referenced QString's data before append reads it (UAF).
+void hashCacheTouchLocked(HashCacheState &st, QString key) {
     st.order.removeAll(key);
     st.order.append(key);
     const int kMaxRecords = 8000;

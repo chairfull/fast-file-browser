@@ -790,6 +790,9 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
 
     ChildPane *MainWindow::wrapLeaf(FileView *v) {
         auto *leaf = new ChildPane(v);
+        connect(leaf, &QObject::destroyed, this, [this, leaf] {
+            if (m_snapTarget == leaf) m_snapTarget = nullptr;
+        });
         leaf->onActivate = [this](ChildPane *l) {
             activateView(l->view);
         };
@@ -1409,6 +1412,11 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         v->setShowSize(m_showSize);
         v->setHideExt(m_hideExt);
         v->installEventFilter(this);
+        connect(v, &QObject::destroyed, this, [this, v] {
+            if (m_activeView == v) m_activeView = nullptr;
+            if (m_colorTarget == v) m_colorTarget = nullptr;
+            if (m_dummyView == v) m_dummyView = nullptr;
+        });
         if (!dir.isEmpty())
             v->setDisplayLabel(FileView::dirDisplayName(dir));
         connect(v, &FileView::hiddenChanged, this,

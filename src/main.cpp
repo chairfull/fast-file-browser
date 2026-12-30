@@ -1,4 +1,38 @@
 #include "photon_internal.h"
+#include <execinfo.h>
+#include <csignal>
+#include <fcntl.h>
+
+// Segfaults must say where: backtrace to stderr + crash.log,
+// then re-raise so the exit status stays honest.
+static void crashHandler(int sig) {
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    const char *hdr = "\n[crash] signal, backtrace:\n";
+    (void)!write(STDERR_FILENO, hdr, strlen(hdr));
+    backtrace_symbols_fd(frames, n, STDERR_FILENO);
+    const char *home = getenv("HOME");
+    if (home) {
+        char path[1024];
+        snprintf(path, sizeof(path),
+                 "%s/.local/share/photon/crash.log", home);
+        int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            (void)!write(fd, hdr, strlen(hdr));
+            backtrace_symbols_fd(frames, n, fd);
+            close(fd);
+        }
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void installCrashHandler() {
+    struct sigaction sa{};
+    sa.sa_handler = crashHandler;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE})
+        sigaction(sig, &sa, nullptr);
+}
 
 int runPackLockChild(int argc, char **argv, int i) {
     if (i + 1 >= argc) return 2;
@@ -36,6 +70,7 @@ void benchWatchdog(int secs, const char *what) {
     }).detach();
 }
 int main(int argc, char **argv) {
+    installCrashHandler();
     g_bootClock.start();
     for (int i = 1; i < argc; ++i) // --verbose == PHOTON_DEBUG=1
         if (std::strcmp(argv[i], "--verbose") == 0)

@@ -3339,6 +3339,53 @@ int runTransferTests() {
         check(pumpUntil([&] { return v.loadedThumbCount() > 0; }, 10000),
               "deferred montage lands after hide/show past deferral");
 
+        // Close tab while a global-pool job (embedding scan)
+        // still captures the view: deletion must wait for it.
+        // Untracked, this was the boot/new-tab segfault.
+        {
+            QString docs = tmp.path() + "/docsBig";
+            QDir().mkpath(docs);
+            for (int i = 0; i < 300; ++i)
+                write(docs + QString("/f%1.txt").arg(i), "x");
+            MainWindow dwin(tmp.path());
+            dwin.resize(1200, 700);
+            dwin.show();
+            FileView *dv = dwin.addTab(docs); // new tab
+            bool ok = pumpUntil([&] {
+                return dv->entryCount() == 300;
+            }, 5000);
+            // Mouse moving in the new tab.
+            for (int i = 0; i < 20; ++i) {
+                QMouseEvent mv(QEvent::MouseMove,
+                               QPointF(50 + i * 20, 100),
+                               QPointF(dv->mapToGlobal(
+                                   QPoint(50 + i * 20, 100))),
+                               Qt::NoButton, Qt::NoButton,
+                               Qt::NoModifier);
+                QCoreApplication::sendEvent(dv, &mv);
+            }
+            QPointer<FileView> guard = dv;
+            std::atomic<bool> jobDone{false};
+            dv->runGlobal([dv, &jobDone] {
+                QThread::msleep(400);
+                QMetaObject::invokeMethod(dv, [dv] {
+                    dv->update();
+                }, Qt::QueuedConnection);
+                jobDone = true;
+            });
+            auto *dtabs = dwin.findChild<QTabWidget *>();
+            emit dtabs->tabCloseRequested(dtabs->currentIndex());
+            // View survives until the job finishes, then dies.
+            QThread::msleep(100);
+            QCoreApplication::processEvents();
+            bool waited = !guard.isNull();
+            ok = ok && waited && pumpUntil([&] {
+                return jobDone.load() && guard.isNull();
+            }, 5000);
+            printf("[close-job] waited=%d done=%d gone=%d\n",
+                   waited, jobDone.load(), guard.isNull());
+            check(ok, "close tab waits global job, no UAF");
+        }
         // New Tab with zero tabs, then split + Ctrl+T
         {
             MainWindow win(tmp.path());

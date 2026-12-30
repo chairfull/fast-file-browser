@@ -161,7 +161,7 @@
                m_textPool.activeThreadCount() > 0;
     }
     bool FileView::poolsIdle() {
-        return !m_transferActive &&
+        return !m_transferActive && m_globalJobs->load() == 0 &&
                m_embPool.activeThreadCount() == 0 &&
                m_textPool.activeThreadCount() == 0 &&
                m_pool.activeThreadCount() == 0 &&
@@ -1707,7 +1707,7 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
         // warm only when indexing will generate, or on explicit
         // semantic/similarity use (those call ensureEmbedWarmup).
         if ((canDino || canClip) && !items.isEmpty()) ensureEmbedWarmup();
-        (void)QtConcurrent::run([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
+        runGlobal([this, gen, dir, items, canDino, canClip, canOcr, canFace, haveModels, indexOn]() mutable {
             // One parse: load() builds every prefix index at once; the
             // old four loads re-parsed (or cache-raced) the same pack.
             PreviewPack pack;
@@ -3762,7 +3762,7 @@ void FileView::pinTo(const Entry &e, const QString &board) {
                 qint64 mtime = e.mtime, size = e.size; Kind kind = e.kind;
                 emit status("Face test " + name + " … models " +
                             (Embed::faceModelsAvailable() ? "present" : "MISSING"));
-                (void)QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
+                runGlobal([this, dir, path, name, mtime, size, kind] {
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, 768) : makeVideoPoster(path);
                     auto faces = img.isNull() ? QVector<Embed::Face>()
@@ -3797,7 +3797,7 @@ void FileView::pinTo(const Entry &e, const QString &board) {
                 qint64 mtime = e.mtime, size = e.size;
                 Kind kind = e.kind;
                 emit status("Re-indexing " + name + " …");
-                (void)QtConcurrent::run([this, dir, path, name, mtime, size, kind] {
+                runGlobal([this, dir, path, name, mtime, size, kind] {
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, g_indexDecodeSize.load())
                         : makeVideoPoster(path);
@@ -4639,7 +4639,7 @@ void FileView::deepFaceScanVideos() {
         if (videos.isEmpty()) { emit status("No videos in folder"); return; }
         emit status(QString("Deep face scan: %1 video(s), frame every 5s…").arg(videos.size()));
         QString dir = m_dir;
-        (void)QtConcurrent::run([this, dir, videos] {
+        runGlobal([this, dir, videos] {
             int done = 0;
             for (const Entry &e : videos) {
                 QByteArray jpg = runCapture("ffmpeg",
