@@ -835,7 +835,7 @@ void PreviewPack::parsePackFile(const QString &path, bool typed, const QString &
             packCacheRecords() += set->records;
             // Bound by total records (~100 B/record in RAM), LRU eviction;
             // never evict the folder just loaded.
-            const qint64 kMaxCachedRecords = 120000;
+            const qint64 kMaxCachedRecords = 60000;
             while (packCacheRecords() > kMaxCachedRecords &&
                    packCacheOrder().size() > 1) {
                 const QString victim = packCacheOrder().takeFirst();

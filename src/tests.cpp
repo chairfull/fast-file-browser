@@ -773,9 +773,11 @@ int runTransferTests() {
         {
             QDir().mkpath(gui + "/dotonly");
             write(gui + "/dotonly/.secret", "s");
-            FileView v;
-            v.resize(900, 600);
-            v.show();
+            auto *vp = new FileView;
+            ChildPane leaf(vp);
+            FileView &v = *vp;
+            leaf.resize(900, 600);
+            leaf.show();
             v.navigate(gui + "/dotonly");
             bool announced = pumpUntil([&] {
                 return v.dir() == gui + "/dotonly" &&
@@ -783,15 +785,18 @@ int runTransferTests() {
             }, 5000);
             check(announced && v.entryCount() == 0,
                   "dotfile-only folder announces hidden files");
-            // Safety-bar click reveals them (loadDir re-resolves
-            // hidden from override/default; click must persist).
-            QMouseEvent barPress(QEvent::MouseButtonPress,
-                                 QPointF(200, 5), QPointF(200, 5),
-                                 Qt::LeftButton, Qt::LeftButton,
-                                 Qt::NoModifier);
-            QCoreApplication::sendEvent(&v, &barPress);
-            check(pumpUntil([&] { return v.entryCount() == 1; }, 5000),
-                  "safety bar click reveals hidden files");
+            // Hidden pill click reveals them (persisted override).
+            leaf.refreshPills();
+            bool pillOk = leaf.hiddenPill->isVisible() &&
+                          leaf.folderPill->isVisible();
+            QMouseEvent pillRel(QEvent::MouseButtonRelease,
+                                QPointF(5, 5), QPointF(5, 5),
+                                Qt::LeftButton, Qt::NoButton,
+                                Qt::NoModifier);
+            QCoreApplication::sendEvent(leaf.hiddenPill, &pillRel);
+            check(pillOk &&
+                  pumpUntil([&] { return v.entryCount() == 1; }, 5000),
+                  "hidden pill click reveals hidden files");
         }
     }
     // mpv hover crash 2026-12-24: 2064x1088 + 720x1280 hwdec
@@ -975,7 +980,9 @@ int runTransferTests() {
         auto oldL = st.value("session/left"), oldR = st.value("session/right");
         auto oldSizes = st.value("session/splitSizes");
         auto oldHeroes = st.value("session/heroes");
+        auto oldParents = st.value("session/parents");
         st.remove("session/heroes");
+        st.remove("session/parents");
         st.setValue("session/left", QStringList{d1});
         st.setValue("session/right", QStringList{d2});
         st.remove("session/splitSizes");
@@ -985,10 +992,8 @@ int runTransferTests() {
             MainWindow win(QDir::homePath());
             win.show();
             QCoreApplication::processEvents();
-            int visTabs = 0;
-            for (QTabWidget *tw : win.findChildren<QTabWidget *>())
-                if (tw->isVisible() && tw->count() > 0) ++visTabs;
-            splitRestored = visTabs >= 2;
+            splitRestored = win.currentParent() &&
+                win.currentParent()->visibleLeaves().size() == 2;
             for (QSplitter *sp : win.findChildren<QSplitter *>())
                 if (sp->orientation() == Qt::Horizontal)
                     sp->setSizes({900, 300});
@@ -1000,7 +1005,7 @@ int runTransferTests() {
             win.saveSession();
             QSettings &st2 = appSettings();
             splitRestored = splitRestored &&
-                st2.value("session/right").toStringList().contains(d2);
+                !st2.value("session/parents").toList().isEmpty();
         }
         {
             MainWindow win(QDir::homePath());
@@ -1020,6 +1025,8 @@ int runTransferTests() {
         else st.remove("session/splitSizes");
         if (oldHeroes.isValid()) st.setValue("session/heroes", oldHeroes);
         else st.remove("session/heroes");
+        if (oldParents.isValid()) st.setValue("session/parents", oldParents);
+        else st.remove("session/parents");
         st.sync();
         // Crossing: preview owned by A, mouseMove on B swaps to B.
         QWidget host; host.resize(1200, 600); host.show();
@@ -1352,9 +1359,11 @@ int runTransferTests() {
             if (a->text() == "Split View") a->trigger();
         QCoreApplication::processEvents();
         tabs = win.findChildren<QTabWidget *>();
-        if (tabs.size() >= 2) {
-            left = MainWindow::pageView(tabs[0]->currentWidget());
-            right = MainWindow::pageView(tabs[1]->currentWidget());
+        {
+            QList<FileView *> vis;
+            for (FileView *fv : win.findChildren<FileView *>())
+                if (fv->isVisible()) vis << fv;
+            if (vis.size() >= 2) { left = vis[0]; right = vis[1]; }
         }
         bool splitOk = left && right;
         if (splitOk) {
@@ -1450,7 +1459,7 @@ int runTransferTests() {
         check(noRed, "palette button has no red box");
         // Places menu destinations navigate the tab's pane.
         bool placesOk = false;
-        if (left && tabs.size() >= 2) {
+        if (left && !tabs.isEmpty()) {
             QMenu *places = win.buildPlacesMenu(left, tabs[0], &win);
             QAction *home = nullptr;
             for (QAction *a : places->actions())
@@ -1507,13 +1516,13 @@ int runTransferTests() {
         // only that pane, full path in the tab tooltip.
         bool pathOk = false;
         bool noBar = win.findChildren<QToolBar *>().isEmpty();
-        if (left && right && tabs.size() >= 2) {
+        if (left && right && !tabs.isEmpty()) {
             left->navigate(ui + "/left/inner", false);
             right->navigate(ui + "/right/inner", false);
             pumpUntil([&] { return left->dir() == ui + "/left/inner" &&
                                    right->dir() == ui + "/right/inner"; }, 5000);
             QMenu *lp = win.buildPathMenu(left, tabs[0], &win);
-            QMenu *rp = win.buildPathMenu(right, tabs[1], &win);
+            QMenu *rp = win.buildPathMenu(right, tabs[0], &win);
             QAction *last = lp->actions().isEmpty()
                 ? nullptr : lp->actions().last();
             bool shape = lp->title() == "Path" && last &&
@@ -1535,7 +1544,7 @@ int runTransferTests() {
                 return left->dir() == ui + "/left" &&
                        right->dir() == ui + "/right/inner";
             }, 5000);
-            int li = win.heroIndexOf(left);
+            int li = win.parentIndexOf(left);
             bool tip = li >= 0 && tabs[0]->tabBar()->tabToolTip(li)
                                       .startsWith(ui + "/left");
             pathOk = shape && splitPath && nav && tip;
@@ -1555,7 +1564,7 @@ int runTransferTests() {
             MainWindow::composeTitle({QDir::homePath()}) ==
                 QFileInfo(QDir::homePath()).fileName() + " — Photon" &&
             !win.windowTitle().contains(ui);
-        int tabH = -1; // hero bar (child bar hidden in split)
+        int tabH = -1; // parent bar
         for (auto *tw : tabs)
             tabH = qMax(tabH, tw->tabBar()->height());
         printf("[title-tabs] title=%s tabBarH=%d\n",
@@ -1568,7 +1577,7 @@ int runTransferTests() {
         if (left && !tabs.isEmpty()) {
             left->navigate(ui + "/left", false);
             pumpUntil([&] { return left->dir() == ui + "/left"; }, 5000);
-            int li = win.heroIndexOf(left);
+            int li = win.parentIndexOf(left);
             write(ui + "/tabdrop.txt", "x");
             QMimeData mime;
             mime.setUrls({QUrl::fromLocalFile(ui + "/tabdrop.txt")});
@@ -1590,7 +1599,7 @@ int runTransferTests() {
                     QColor(255, 215, 0);
             FileView *tv = win.addTab(FileView::trashFilesDir(),
                                       tabs[0]);
-            int ti = win.heroIndexOf(tv);
+            int ti = win.parentIndexOf(tv);
             trashTabOk = ti >= 0 &&
                 tabs[0]->tabBar()->tabTextColor(ti) ==
                     QColor(230, 40, 40) &&
@@ -1622,25 +1631,27 @@ int runTransferTests() {
         pumpUntil([] { return false; }, 200);
         bool escOk = searchPopup && !searchPopup->isVisible() &&
                      searchEdit && searchEdit->text().isEmpty();
-        if (left) tabs[0]->setCurrentIndex(win.heroIndexOf(left));
-        pumpUntil([&] { return tabs.size() > 1 &&
-                               tabs[1]->isVisible(); }, 2000);
-        bool splitWas = tabs.size() > 1 && tabs[0]->isVisible() &&
-                        tabs[1]->isVisible();
+        if (left) tabs[0]->setCurrentIndex(win.parentIndexOf(left));
+        auto visibleLeaves = [&win] {
+            int n = 0;
+            if (auto *pp = win.currentParent())
+                n = pp->visibleLeaves().size();
+            return n;
+        };
+        pumpUntil([&] { return visibleLeaves() == 2; }, 2000);
+        bool splitWas = visibleLeaves() == 2;
         if (splitAct) splitAct->trigger();
-        pumpUntil([&] { return tabs[0]->isVisible() !=
-                               tabs[1]->isVisible(); }, 2000);
-        bool splitToggled = splitAct && splitWas && tabs.size() > 1 &&
-                            tabs[0]->isVisible() != tabs[1]->isVisible();
-        if (splitAct) splitAct->trigger(); // restore split
-        pumpUntil([&] { return tabs[0]->isVisible() &&
-                               tabs[1]->isVisible(); }, 2000);
+        pumpUntil([&] { return visibleLeaves() == 1; }, 2000);
+        bool splitToggled = splitAct && splitWas &&
+                            visibleLeaves() == 1;
+        if (splitAct) splitAct->trigger();
+        pumpUntil([&] { return visibleLeaves() == 2; }, 2000);
+        splitToggled = splitToggled && visibleLeaves() == 2;
         bool ramTitle = win.windowTitle().contains("RAM");
         printf("[bottom-bar] noBottom=%d popup=%d esc=%d split=%d "
                "title=%s gridH=%d\n", noBottom, popupOpen, escOk,
                splitToggled, qPrintable(win.windowTitle() +
-               QString(" t0=%1 t1=%2 was=%3").arg(tabs[0]->isVisible())
-                   .arg(tabs[1]->isVisible()).arg(splitWas)),
+               QString(" leaves=%1 was=%2").arg(visibleLeaves()).arg(splitWas)),
                left ? left->height() : -1);
         check(noBottom && popupOpen && escOk && splitToggled && ramTitle,
               "no bottom bar, search popup, F3 split, RAM title");
@@ -1660,7 +1671,7 @@ int runTransferTests() {
             QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
             QDir().mkpath(dir);
             win.grab().save(dir + "/after.png");
-            if (left && tabs.size() >= 2) {
+            if (left && !tabs.isEmpty()) {
                 QMenu menu(&win);
                 menu.addMenu(win.buildPathMenu(left, tabs[0], &menu));
                 menu.addMenu(win.buildPlacesMenu(left, tabs[0], &menu));
@@ -2122,7 +2133,7 @@ int runTransferTests() {
                     int plain = canvas ? canvas->count() : -1;
                     left->focusHovered(true);
                     count = canvas ? canvas->count() : -1;
-                    // Child chip visible, no x, child tab bar hidden.
+                    // Folder pill on every child, no x.
                     auto *chip = cwin.findChild<QLabel *>(
                         "childChip");
                     bool chipOk = chip && chip->isVisible() &&
@@ -2139,17 +2150,15 @@ int runTransferTests() {
                             f3Ok = f3Ok && a->shortcut() ==
                                 QKeySequence("Ctrl+F3");
                     }
-                    // Snap child to bottom: vertical splitter.
+                    // Split active child bottom: vertical splitter.
                     cwin.setSplitLayout(3);
                     bool vertOk = false;
                     for (QSplitter *sp :
                          cwin.findChildren<QSplitter *>())
                         if (sp->orientation() == Qt::Vertical &&
                             sp->count() == 2 &&
-                            (qobject_cast<QTabWidget *>(sp->widget(0)) ||
-                             qobject_cast<QTabWidget *>(sp->widget(1))))
+                            dynamic_cast<ChildPane *>(sp->widget(0)))
                             vertOk = true;
-                    cwin.setSplitLayout(1);
                     ok = ok && plain == 2 && count == 3 && chipOk &&
                          f3Ok && vertOk;
                     printf("[split-multi] plain=%d union=%d chip=%d "
@@ -2159,13 +2168,12 @@ int runTransferTests() {
                 check(ok, "Space pane-only, Shift+Space union, "
                           "child chip, F3 split, bottom snap");
             }
-            // Per-hero workspaces: children belong to hero,
-            // switching swaps them, hidden bubble beside chip,
-            // snap box exact + only cursor zone painted.
+            // Parent/children: recursive splits, pills on every
+            // child, chopped parent label, ghost, exact snap.
             {
-                QString hA = tmp.path() + "/heroA";
-                QString hB = tmp.path() + "/heroB";
-                QString hC = tmp.path() + "/heroC";
+                QString hA = tmp.path() + "/parentA";
+                QString hB = tmp.path() + "/parentB";
+                QString hC = tmp.path() + "/parentC";
                 QDir().mkpath(hA); QDir().mkpath(hB);
                 QDir().mkpath(hC);
                 write(hA + "/a.txt", "a");
@@ -2178,81 +2186,91 @@ int runTransferTests() {
                 wwin.addTab(hB);
                 wwin.addTab(hC);
                 auto tabs = wwin.findChildren<QTabWidget *>();
-                bool ok = tabs.size() >= 2 &&
-                          (tabs[0]->count() == 3 ||
-                           tabs[1]->count() == 3);
+                bool ok = tabs.size() == 1 && tabs[0]->count() == 3;
                 if (ok) {
-                    QTabWidget *hero = tabs[0]->count() == 3
-                                           ? tabs[0] : tabs[1];
-                    QTabWidget *child = hero == tabs[0]
-                                            ? tabs[1] : tabs[0];
-                    QWidget *pageA = hero->widget(0);
-                    QWidget *pageC = hero->widget(2);
-                    hero->setCurrentIndex(0);
+                    QTabWidget *parent = tabs[0];
+                    QWidget *pageA = parent->widget(0);
+                    QWidget *pageC = parent->widget(2);
+                    parent->setCurrentIndex(0);
                     wwin.makeChild(pageA, pageC, 1);
-                    ok = hero->count() == 2 && child->count() == 1 &&
-                         child->isVisible();
-                    // Hero B gets its own child via split.
-                    hero->setCurrentIndex(1);
+                    auto *ppA = dynamic_cast<ParentPage *>(
+                        parent->widget(0));
+                    ok = parent->count() == 2 && ppA &&
+                         ppA->visibleLeaves().size() == 2;
+                    // Parent B: one child, F3 splits copy.
+                    parent->setCurrentIndex(1);
                     QCoreApplication::processEvents();
-                    ok = ok && child->count() == 0 &&
-                         !child->isVisible();
+                    auto *ppB = wwin.currentParent();
+                    ok = ok && ppB &&
+                         ppB->visibleLeaves().size() == 1;
                     wwin.toggleSplit();
-                    ok = ok && child->count() == 1;
-                    auto *childB = qobject_cast<FileView *>(
-                        child->currentWidget());
-                    ok = ok && childB && pumpUntil(
-                        [&] { return childB->dir() == hB; }, 5000);
-                    // Back to A: C returns, hidden bubble shows.
-                    hero->setCurrentIndex(0);
+                    ok = ok && ppB->visibleLeaves().size() == 2 &&
+                         pumpUntil([&] {
+                             return ppB->visibleLeaves()[1]->view
+                                        ->dir() == hB;
+                         }, 5000);
+                    // Back to A: children intact, pills unified.
+                    parent->setCurrentIndex(0);
                     QCoreApplication::processEvents();
-                    auto *childA = qobject_cast<FileView *>(
-                        child->currentWidget());
-                    ok = ok && child->count() == 1 && childA &&
-                         childA->dir() == hC;
-                    // Child WITHIN hero page, hero bar full width.
+                    ok = ok && ppA->visibleLeaves().size() == 2 &&
+                         ppA->visibleLeaves()[1]->view->dir() == hC;
                     bool within = pumpUntil([&] {
-                        QWidget *hp = hero->currentWidget();
-                        QRect heroRect(hp->mapTo(&wwin, QPoint(0,0)),
-                                       hp->size());
-                        QRect childRect(child->mapTo(&wwin, QPoint(0,0)),
-                                        child->size());
-                        bool nested = false;
-                        for (QWidget *w = child; w;
-                             w = w->parentWidget())
-                            if (w == hp) nested = true;
-                        return nested &&
-                               heroRect.contains(childRect) &&
-                               childRect.width() < heroRect.width() &&
-                               hero->width() > wwin.width() * 9 / 10;
+                        QRect pageRect(ppA->mapTo(&wwin, QPoint(0,0)),
+                                       ppA->size());
+                        ChildPane *leaf = ppA->visibleLeaves()[1];
+                        QRect leafRect(leaf->mapTo(&wwin, QPoint(0,0)),
+                                       leaf->size());
+                        return pageRect.contains(leafRect) &&
+                               leafRect.width() < pageRect.width() &&
+                               parent->width() > wwin.width() * 9 / 10;
                     }, 5000);
                     ok = ok && within;
-                    bool bubble = pumpUntil([&] {
-                        auto *hc = wwin.findChild<QLabel *>(
-                            "hiddenChip");
-                        auto *cc = wwin.findChild<QLabel *>(
-                            "childChip");
-                        return hc && cc && hc->isVisible() &&
-                               hc->text().contains("hidden") &&
-                               hc->x() >= cc->x() + cc->width();
+                    // Every child: folder pill; C also hidden pill
+                    // beside it, same style, no outline.
+                    bool pills = pumpUntil([&] {
+                        bool all = true, hidden = false;
+                        for (ChildPane *leaf : ppA->visibleLeaves()) {
+                            all = all && leaf->folderPill->isVisible() &&
+                                  !leaf->folderPill->text().isEmpty() &&
+                                  leaf->folderPill->styleSheet()
+                                      .contains("border:none");
+                            if (leaf->view->dir() == hC)
+                                hidden = leaf->hiddenPill->isVisible() &&
+                                    leaf->hiddenPill->text()
+                                        .contains("hidden") &&
+                                    leaf->hiddenPill->x() >=
+                                        leaf->folderPill->x() +
+                                        leaf->folderPill->width();
+                        }
+                        return all && hidden;
                     }, 5000);
-                    // Persisted per hero.
+                    // Parent label chopped folder/folder.
+                    QString label = parent->tabText(0);
+                    bool labelOk = label.contains("/") &&
+                                   label.contains("…");
+                    // Selected child highlights parent tab.
+                    wwin.activateView(ppA->visibleLeaves()[1]->view);
+                    bool highlightOk = parent->currentIndex() == 0 &&
+                        parent->styleSheet().contains(
+                            "tab:selected{background:palette(highlight)");
+                    // Persisted tree.
                     wwin.saveSession();
                     bool persisted = false;
-                    for (const QVariant &hv :
-                         appSettings().value("session/heroes")
-                             .toList()) {
-                        QVariantMap h = hv.toMap();
-                        if (h.value("dir").toString() == hA &&
-                            h.value("children").toStringList()
-                                .contains(hC))
+                    std::function<bool(const QVariantMap &)> hasC =
+                        [&](const QVariantMap &m) {
+                            if (m.value("dir").toString() == hC)
+                                return true;
+                            for (const QVariant &cv :
+                                 m.value("children").toList())
+                                if (hasC(cv.toMap())) return true;
+                            return false;
+                        };
+                    for (const QVariant &pv :
+                         appSettings().value("session/parents")
+                             .toList())
+                        if (hasC(pv.toMap().value("tree").toMap()))
                             persisted = true;
-                        if (h.value("dir").toString() == hB &&
-                            h.value("children").toStringList()
-                                .contains(hB))
-                            persisted = persisted && true;
-                    }
-                    // Snap: exact half, only hot zone painted.
+                    // Snap exact half of child under cursor + ghost.
                     SnapOverlay snap(&wwin);
                     snap.resize(1000, 600);
                     snap.zone = 1;
@@ -2261,21 +2279,85 @@ int runTransferTests() {
                     snap.show();
                     QCoreApplication::processEvents();
                     QImage img = snap.grab().toImage();
-                    QColor leftPx = img.pixelColor(100, 300);
-                    QColor rightPx = img.pixelColor(900, 300);
-                    bool onlyHot = rightPx.blue() > 150 &&
-                                   leftPx.blue() < 150;
-                    printf("[workspace] ok=%d within=%d bubble=%d persist=%d "
-                           "exact=%d onlyHot=%d\n",
-                           int(ok), int(within), int(bubble), int(persisted),
-                           int(exact), int(onlyHot));
-                    ok = ok && bubble && persisted && exact && onlyHot;
+                    bool onlyHot = img.pixelColor(900, 300).blue() > 150 &&
+                                   img.pixelColor(100, 300).blue() < 150;
+                    wwin.showSnap(wwin.mapToGlobal(QPoint(900, 350)),
+                                  "parentC");
+                    SnapOverlay *liveSnap = nullptr;
+                    for (QWidget *w : wwin.findChildren<QWidget *>())
+                        if (auto *so = dynamic_cast<SnapOverlay *>(w))
+                            if (so != &snap) liveSnap = so;
+                    bool ghostOk = liveSnap &&
+                        liveSnap->ghostText == "parentC" &&
+                        liveSnap->geometry().width() <
+                            ppA->width();
+                    wwin.hideSnap();
+                    printf("[parent] ok=%d within=%d pills=%d label=%s "
+                           "highlight=%d persist=%d exact=%d onlyHot=%d "
+                           "ghost=%d\n",
+                           int(ok), int(within), int(pills),
+                           qPrintable(label), int(highlightOk),
+                           int(persisted), int(exact), int(onlyHot),
+                           int(ghostOk));
+                    ok = ok && pills && labelOk && highlightOk &&
+                         persisted && exact && onlyHot && ghostOk;
                 }
-                check(ok, "per-hero workspace children, hidden "
-                          "bubble, exact snap zone");
+                check(ok, "parent children recursive, pills, label, "
+                          "ghost, exact snap");
             }
-            // Self-drag copy split, hero-based snap, pills
-            // under focus, SVG zoom uncapped.
+            // 1 left + 3 stacked right.
+            {
+                QString rA = tmp.path() + "/stackA";
+                QDir().mkpath(rA);
+                write(rA + "/a.txt", "a");
+                MainWindow rwin(rA);
+                rwin.resize(1200, 700);
+                rwin.show();
+                QCoreApplication::processEvents();
+                auto *pp = rwin.currentParent();
+                bool ok = pp && pp->visibleLeaves().size() == 1;
+                if (ok) {
+                    rwin.splitCopy(pp->visibleLeaves()[0], 1);
+                    auto leaves = pp->visibleLeaves();
+                    rwin.splitCopy(leaves[1], 3);
+                    leaves = pp->visibleLeaves();
+                    rwin.splitCopy(leaves[2], 3);
+                    leaves = pp->visibleLeaves();
+                    pumpUntil([&] {
+                        return leaves.size() == 4 &&
+                               leaves[1]->height() > 100 &&
+                             leaves[2]->height() > 100 &&
+                             leaves[3]->height() > 100;
+                    }, 5000);
+                    ok = leaves.size() == 4;
+                    if (ok) {
+                        QRect left(leaves[0]->mapTo(&rwin, QPoint(0,0)),
+                                   leaves[0]->size());
+                        QRect r1(leaves[1]->mapTo(&rwin, QPoint(0,0)),
+                                 leaves[1]->size());
+                        QRect r2(leaves[2]->mapTo(&rwin, QPoint(0,0)),
+                                 leaves[2]->size());
+                        QRect r3(leaves[3]->mapTo(&rwin, QPoint(0,0)),
+                                 leaves[3]->size());
+                        ok = left.height() > r1.height() * 2 &&
+                             r1.x() == r2.x() && r2.x() == r3.x() &&
+                             r1.bottom() < r2.top() + 4 &&
+                             r2.bottom() < r3.top() + 4 &&
+                             r1.height() > 100 && r2.height() > 100 &&
+                             r3.height() > 100;
+                        printf("[stack] leaves=%d left=%dx%d right=%d/%d/%d\n",
+                               int(leaves.size()), left.width(),
+                               left.height(), r1.height(), r2.height(),
+                               r3.height());
+                    }
+                    if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT"))
+                        rwin.grab().save(
+                            qEnvironmentVariable("PHOTON_UI_SHOT") +
+                            "/parent-stack.png");
+                }
+                check(ok, "recursive split 1 left + 3 stacked right");
+            }
+            // Self-drag copy split, pills under focus, SVG zoom.
             {
                 QString hA = tmp.path() + "/selfA";
                 QDir().mkpath(hA);
@@ -2289,43 +2371,35 @@ int runTransferTests() {
                 swin.show();
                 QCoreApplication::processEvents();
                 auto tabs = swin.findChildren<QTabWidget *>();
-                QTabWidget *hero = tabs[0]->count() == 1
-                                       ? tabs[0] : tabs[1];
-                QTabWidget *child = hero == tabs[0] ? tabs[1]
-                                                    : tabs[0];
-                // Drag current hero into itself: copy child.
-                swin.moveTabToOtherPane(hero, 0, 1);
+                QTabWidget *parent = tabs[0];
+                swin.moveTabToOtherPane(parent, 0, 1);
                 QCoreApplication::processEvents();
-                auto *cv = qobject_cast<FileView *>(
-                    child->currentWidget());
-                bool selfCopy = hero->count() == 1 &&
-                                child->count() == 1 && cv &&
-                                cv->dir() == hA;
-                // Snap rect = hero pane, not whole window.
+                auto *pp = swin.currentParent();
+                bool selfCopy = parent->count() == 1 && pp &&
+                    pp->visibleLeaves().size() == 2 &&
+                    pp->visibleLeaves()[1]->view->dir() == hA;
                 SnapOverlay *snap = nullptr;
                 for (QWidget *w : swin.findChildren<QWidget *>())
                     if (auto *so = dynamic_cast<SnapOverlay *>(w))
                         snap = so;
-                QWidget *hp = hero->currentWidget();
-                QRect want;
-                bool heroSnap = pumpUntil([&] {
-                    swin.showSnap(
-                        swin.mapToGlobal(QPoint(100, 300)));
-                    want = QRect(hp->mapTo(&swin, QPoint(0, 0)),
-                                 hp->size());
+                ChildPane *leaf = pp->visibleLeaves()[0];
+                bool leafSnap = pumpUntil([&] {
+                    QPoint g = leaf->mapToGlobal(
+                        QPoint(leaf->width() - 5, leaf->height() / 2));
+                    swin.showSnap(g, "selfA");
+                    QRect want(leaf->mapTo(&swin, QPoint(0, 0)),
+                               leaf->size());
                     return snap && snap->geometry() == want &&
-                           want.y() > 0 &&
-                           hero->width() > swin.width() * 9 / 10;
+                           snap->zone == 1;
                 }, 5000);
                 swin.hideSnap();
-                // Pills hide under focus, return after.
                 swin.focusFile(hA + "/t.svg");
                 QCoreApplication::processEvents();
-                swin.updateChildChip();
-                auto *cc = swin.findChild<QLabel *>("childChip");
-                bool pillsUnder = cc && !cc->isVisible() &&
-                                  swin.focusOverlay()->isVisible();
-                // SVG wheel zoom past the raster cap of 20.
+                swin.updatePills();
+                bool pillsUnder = swin.focusOverlay()->isVisible();
+                for (ChildPane *l : pp->visibleLeaves())
+                    pillsUnder = pillsUnder &&
+                                 !l->folderPill->isVisible();
                 FocusOverlay *fo = swin.focusOverlay();
                 for (int i = 0; i < 40; ++i) {
                     QWheelEvent we(QPointF(600, 350),
@@ -2335,21 +2409,22 @@ int runTransferTests() {
                                    false);
                     QCoreApplication::sendEvent(fo, &we);
                 }
-                auto zl = fo->findChildren<QLabel *>();
                 bool svgZoom = false;
-                for (QLabel *l : zl)
+                for (QLabel *l : fo->findChildren<QLabel *>())
                     if (l->text().endsWith('%') &&
                         l->text().chopped(1).toInt() > 2000)
                         svgZoom = true;
                 fo->closeFocus();
                 QCoreApplication::processEvents();
-                bool pillsBack = cc && cc->isVisible();
-                printf("[selfsplit] copy=%d heroSnap=%d pills=%d/%d "
-                       "svgZoom=%d\n", int(selfCopy), int(heroSnap),
+                bool pillsBack = true;
+                for (ChildPane *l : pp->visibleLeaves())
+                    pillsBack = pillsBack && l->folderPill->isVisible();
+                printf("[selfsplit] copy=%d leafSnap=%d pills=%d/%d "
+                       "svgZoom=%d\n", int(selfCopy), int(leafSnap),
                        int(pillsUnder), int(pillsBack), int(svgZoom));
-                check(selfCopy && heroSnap && pillsUnder &&
+                check(selfCopy && leafSnap && pillsUnder &&
                           pillsBack && svgZoom,
-                      "self copy split, hero snap, pills under "
+                      "self copy split, leaf snap, pills under "
                       "focus, svg infinite zoom");
             }
             // Disabled Undo paint: dim translucent in both

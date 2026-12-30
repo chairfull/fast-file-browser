@@ -14,7 +14,7 @@
         m_brainLabel->setToolTip("Indexing state for this pane's folder");
         m_paneColorBtn = new QPushButton("🎨", m_filterBar);
         m_paneColorBtn->setFixedWidth(34);
-        m_paneColorBtn->setStyleSheet("background:transparent;border:2px solid palette(mid);padding:0;");
+        m_paneColorBtn->setStyleSheet("background:palette(midlight);border:none;border-radius:4px;padding:0;");
         m_paneColorBtn->setCheckable(true);
         m_paneColorBtn->setFocusPolicy(Qt::NoFocus);
         m_paneColorBtn->setToolTip("Colour filter for this pane");
@@ -267,8 +267,8 @@
         // Swatch via background when a colour is active. (css carries
         // the actual colour; it must not overwrite the border.)
         m_paneColorBtn->setStyleSheet(on
-            ? css + "border:2px solid palette(mid);padding:0;"
-            : "background:transparent;border:2px solid palette(mid);padding:0;");
+            ? css + "border:none;border-radius:4px;padding:0;"
+            : "background:palette(midlight);border:none;border-radius:4px;padding:0;");
     }
     QPushButton *FileView::paneColorBtn() const { return m_paneColorBtn; }
     void FileView::setScrollBarsVisible(bool on) { g_scrollBars = on; updateScroll(); }
@@ -383,11 +383,13 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
         }
         loadDir(m_dir, false);
     }
-    void FileView::setChildPane(bool on) {
-        if (m_childPane == on) return;
-        m_childPane = on;
-        updateScroll();
-        update();
+    QString FileView::displayLabel() const {
+        if (!m_loadingDir.isEmpty() && m_dir.isEmpty())
+            return dirDisplayName(m_loadingDir);
+        if (!m_displayLabel.isEmpty()) return m_displayLabel;
+        if (!m_pinboardName.isEmpty()) return "📌 " + m_pinboardName;
+        return m_dir.isEmpty() ? QString("Photon")
+                               : dirDisplayName(m_dir);
     }
     bool FileView::kindVisible(Kind k) const {
         switch (k) {
@@ -444,6 +446,7 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
 void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         const qint64 loadT0 = g_bootClock.elapsed();
         m_pinboardName.clear();
+        m_displayLabel.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
         if (!sameDir && !m_dir.isEmpty() && !wasSearch)
@@ -2040,11 +2043,7 @@ double FileView::cellScale() const {
         m_scroll->setValue(m_offset);
     }
     int FileView::barHeight() const {
-        // Child pane: hidden count is a bubble beside the chip.
-        return (!m_childPane && !m_searchMode &&
-                (hiddenTotal() > 0 || m_hiddenDotFiles > 0 ||
-                 m_hiddenDotFolders > 0))
-                   ? 24 : 0;
+        return 0; // hidden count is a pill on every child pane
     }
     QRect FileView::cellRect(int i) const {
         int top = barHeight();
@@ -2488,15 +2487,6 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             p.setPen(QPen(QColor(255, 215, 0), 3));
             p.drawRect(rect().adjusted(1, 1, -1, -1));
         }
-        if (barHeight() > 0) {
-            // Constant safety bar: never let hidden items be invisible knowledge.
-            p.fillRect(0, 0, width(), barHeight(), Qt::white);
-            p.setPen(QColor(30, 30, 30));
-            QFont bf = p.font(); bf.setBold(true); bf.setPointSize(9); p.setFont(bf);
-            p.drawText(QRect(8, 0, width() - 16, barHeight()),
-                       Qt::AlignLeft | Qt::AlignVCenter,
-                       hiddenLabel() + "   —   click to show everything");
-        }
     }
     QString FileView::elideMiddle(const QString &s, int max) {
         if (s.size() <= max) return s;
@@ -2548,33 +2538,62 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
     // ---- thumbnails: visible only, cancellable by generation
     
 void FileView::evictOffscreenThumbs() {
-        const int kThumbCap = 256;
-        if (m_entries.size() <= kThumbCap) return;
-        // The loaded-count scan is O(n): at most twice a second, not on
-        // every arrow key / resize / filter application.
+        const int kCap = 256;
+        if (m_entries.size() <= kCap) return;
         if (m_evictClock.isValid() && m_evictClock.elapsed() < 500) return;
         m_evictClock.restart();
         int loaded = 0;
-        for (const auto &e : m_entries) if (!e.thumb.isNull()) ++loaded;
-        if (loaded <= kThumbCap) return;
+        for (const auto &e : m_entries)
+            if (!e.thumb.isNull() || !e.cellCache.isNull() ||
+                !e.labelCache.isNull()) ++loaded;
+        if (loaded <= kCap) return;
         int vFirst = 0, vLast = 0;
         visibleRange(400, &vFirst, &vLast);
         QSet<QString> keep;
         keep.reserve(qMax(0, vLast - vFirst));
         for (int i = vFirst; i < vLast; ++i) keep.insert(m_entries[i].path);
-        for (int i = 0; i < m_entries.size(); ++i) {
-            if (i >= vFirst && i < vLast) continue;
-            Entry &e = m_entries[i];
-            if (e.thumb.isNull()) continue;
+        auto clearEntry = [](Entry &e) {
             e.thumb = QPixmap();
+            e.cellCache = QPixmap();
+            e.labelCache = QPixmap();
+            e.cellCacheKey = e.labelCacheKey = 0;
             e.thumbRequested = false;
             e.tintCached = false;
-        }
-        for (auto &e : m_baseEntries) {
-            if (e.thumb.isNull() || keep.contains(e.path)) continue;
-            e.thumb = QPixmap();
-            e.thumbRequested = false;
-            e.tintCached = false;
+        };
+        for (int i = 0; i < m_entries.size(); ++i)
+            if (i < vFirst || i >= vLast) clearEntry(m_entries[i]);
+        for (auto &e : m_baseEntries)
+            if (!keep.contains(e.path)) clearEntry(e);
+    }
+    // Inactive parent: drop pixmaps + embeddings/OCR/faces.
+    // They reload from pack/shared cache on return; retaining
+    // them per tab was GBs across many tabs/children.
+    void FileView::trimInactiveCaches() {
+        auto trim = [](QVector<Entry> &entries) {
+            for (Entry &e : entries) {
+                e.thumb = QPixmap();
+                e.cellCache = QPixmap();
+                e.labelCache = QPixmap();
+                e.cellCacheKey = e.labelCacheKey = 0;
+                e.thumbRequested = false;
+                e.tintCached = false;
+                e.dinoEmb.clear(); e.dinoEmb.squeeze();
+                e.clipEmb.clear(); e.clipEmb.squeeze();
+                e.faceEmbs.clear(); e.faceEmbs.squeeze();
+                e.colorHist.clear(); e.colorHist.squeeze();
+                e.colorKnown = false;
+                e.ocrText.clear(); e.ocrText.squeeze();
+            }
+        };
+        trim(m_entries);
+        trim(m_baseEntries);
+        m_simCache.clear();
+        m_textCache.clear();
+        m_textCacheOrder.clear();
+        if (!m_embIndexing) {
+            m_embLoadedDir.clear();
+            m_embScanComplete = false;
+            m_embDone = m_embTotal = 0;
         }
     }
     FileView::SharedThumbs &FileView::sharedThumbs() { static SharedThumbs s; return s; }
@@ -2598,7 +2617,7 @@ void FileView::evictOffscreenThumbs() {
         st.cache.insert(key, pm);
         st.order.append(key);
         st.bytes += qint64(pm.width()) * pm.height() * 4;
-        const qint64 kCap = 128 * 1024 * 1024;
+        const qint64 kCap = 64 * 1024 * 1024;
         while (st.bytes > kCap && st.order.size() > 1) {
             QString old = st.order.takeFirst();
             auto oit = st.cache.find(old);
@@ -3381,11 +3400,6 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
     void FileView::mousePressEvent(QMouseEvent *ev) {
         setFocus();
         m_pressPos = ev->pos();
-        if (barHeight() > 0 && ev->pos().y() < barHeight() &&
-            ev->button() == Qt::LeftButton) {
-            showEverything();
-            return;
-        }
         int i = indexAt(ev->pos());
         if (ev->button() == Qt::BackButton) { goBack(); return; }
         if (ev->button() == Qt::ForwardButton) { goForward(); return; }
@@ -4005,7 +4019,7 @@ QString FileView::trashOriginalPath(const QString &trashedPath) {
         QWidget *win = window();
         auto *panel = new QWidget(win);
         panel->setAutoFillBackground(true);
-        panel->setStyleSheet("background:palette(window);border:1px solid palette(mid);");
+        panel->setStyleSheet("background:palette(window);border:none;");
         auto *play = new QVBoxLayout(panel);
         play->setContentsMargins(10, 8, 10, 8);
         auto *plabel = new QLabel(QString("%1…").arg(move ? "Moving" : "Copying"), panel);
@@ -4681,6 +4695,7 @@ void FileView::deepFaceScanVideos() {
         });
     }
     void FileView::setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
+        m_displayLabel = label;
         m_entries = entries;
         m_baseEntries = entries;
         m_searchMode = true;

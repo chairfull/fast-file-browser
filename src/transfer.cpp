@@ -192,8 +192,8 @@ void invalidateListingCache(const QString &path) {
 void pruneListingCacheLocked() {
     // Bound by total cached entries, not just folder count: 32 folders
     // of 100k entries is not a cache, it is a memory leak with a cap.
-    const int kMaxFolders = 32;
-    const qint64 kMaxEntries = 60000;
+    const int kMaxFolders = 16;
+    const qint64 kMaxEntries = 20000;
     auto totalEntries = [] {
         qint64 n = 0;
         for (const auto &v : g_listingCache) n += v.entries.size();
@@ -1238,6 +1238,11 @@ void hashCacheLoadLocked(HashCacheState &st) {
             if (!meta.isEmpty() && !key.isEmpty()) st.metaToKey.insert(meta, key);
         }
     }
+    // Cap on load too: touch-eviction alone let a huge log
+    // retain every record (embeddings as JSON) all session.
+    if (!st.order.isEmpty()) hashCacheTouchLocked(st, st.order.last());
+    while (st.metaToKey.size() > 16000 && !st.metaToKey.isEmpty())
+        st.metaToKey.erase(st.metaToKey.begin());
 }
 void hashCacheAppendLocked(HashCacheState &st, const QString &key, const QJsonObject *rec, const QString &meta) {
     QDir().mkpath(hashCacheDir());

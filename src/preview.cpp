@@ -556,7 +556,7 @@ QRect HoverPreview::bounds() const {
                     // bigger ones decode per loop, still play.
                     qint64 frameBytes = qint64(target.width()) * target.height() * 4;
                     int frames = ar.imageCount();
-                    m_movie->setCacheMode(frames > 1 && frames * frameBytes <= 96 * 1024 * 1024
+                    m_movie->setCacheMode(frames > 1 && frames * frameBytes <= 48 * 1024 * 1024
                                               ? QMovie::CacheAll : QMovie::CacheNone);
                     m_image->setMovie(m_movie);
                     placeAt(cursor);
@@ -654,7 +654,7 @@ QRect HoverPreview::bounds() const {
                 b += qint64(q.width()) * q.height() * 4;
             return b;
         };
-        while (m_hoverCache.size() > 5 && bytes() > 96LL * 1024 * 1024 &&
+        while (m_hoverCache.size() > 3 && bytes() > 48LL * 1024 * 1024 &&
                !m_cacheOrder.isEmpty())
             m_hoverCache.remove(m_cacheOrder.takeFirst());
     }

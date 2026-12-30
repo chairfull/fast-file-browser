@@ -119,8 +119,8 @@ MpvWidget::MpvWidget(QWidget *parent, bool tile, int decodeMode)
     // software decode on the 6-core FX-6300; browser uses HW decode),
     // 32MB cache.
     api()->set_option_string(m_mpv, "vd-lavc-threads", "4");
-    api()->set_option_string(m_mpv, "demuxer-max-bytes", "33554432");
-    api()->set_option_string(m_mpv, "demuxer-max-back-bytes", "8388608");
+    api()->set_option_string(m_mpv, "demuxer-max-bytes", "16777216");
+    api()->set_option_string(m_mpv, "demuxer-max-back-bytes", "4194304");
     api()->set_option_string(m_mpv, "framedrop", "vo");
     api()->set_option_string(m_mpv, "scale", "bilinear");
     api()->set_option_string(m_mpv, "cscale", "bilinear");

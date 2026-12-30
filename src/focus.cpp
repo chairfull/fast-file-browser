@@ -188,7 +188,7 @@ void PlacesPanel::queueRefresh() {
         clearItems();
         const quint64 gen = ++m_gen;
         int n = qMin(int(entries.size()), 256);
-        int maxDim = n <= 12 ? 1600 : n <= 48 ? 768 : 384;
+        int maxDim = n <= 12 ? 1280 : n <= 48 ? 640 : 256;
         for (int i = 0; i < n; ++i) {
             Item it;
             it.e = entries[i];
