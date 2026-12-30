@@ -149,22 +149,7 @@
             if (!m_loadingDir.isEmpty() && m_loadingDir != m_dir) return;
             loadDir(m_dir, false);
         });
-        // Exactly ONE preview for all panes/tabs (was one per FileView:
-        // stale transparent top-level from the other pane = ghost box).
-        if (!sharedPreview()) {
-            sharedPreview() = new HoverPreview(nullptr);
-            connect(sharedPreview(), &HoverPreview::stepFile,
-                    [](int d) { if (previewOwner()) previewOwner()->stepHover(d); });
-            connect(sharedPreview(), &HoverPreview::closed,
-                    [] { if (previewOwner()) previewOwner()->saveFolderIdx(); });
-            // Bound mode parents preview to host window; if that host
-            // dies the singleton dies with it — clear statics so the
-            // next view recreates instead of dereferencing dangling.
-            connect(sharedPreview(), &QObject::destroyed, [] {
-                sharedPreview() = nullptr; previewOwner() = nullptr;
-            });
-        }
-        m_preview = sharedPreview();
+        m_preview = ensureSharedPreview();
     }
     bool FileView::modelBusy() {
         return m_embIndexing || m_embPending.load() > 0 ||
@@ -201,7 +186,10 @@
         m_pool.clear();
         m_countPool.clear();
         m_queryPool.clear();
-        if (previewOwner() == this) { m_preview->closePreview(); previewOwner() = nullptr; }
+        if (previewOwner() == this) {
+            if (m_preview) m_preview->closePreview();
+            previewOwner() = nullptr;
+        }
         // shared preview outlives views (app-lifetime singleton)
     }
     QString FileView::dir() const { return m_dir; }
@@ -358,7 +346,25 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
     }
     bool FileView::isInTrash(const QString &path) { return isInTrashPath(path); }
     QString FileView::dirDisplayName(const QString &path) {
-        if (isTrashDir(path)) return "Trash";
+        // Common folders: emoji only. Tooltip carries full path.
+        if (isTrashDir(path)) return QStringLiteral("🗑️");
+        QString clean = QDir::cleanPath(path);
+        struct Common { QStandardPaths::StandardLocation loc;
+                        const char *emoji; };
+        static const Common common[] = {
+            {QStandardPaths::HomeLocation, "🏠"},
+            {QStandardPaths::DownloadLocation, "📥"},
+            {QStandardPaths::DocumentsLocation, "📄"},
+            {QStandardPaths::PicturesLocation, "🖼️"},
+            {QStandardPaths::MusicLocation, "🎵"},
+            {QStandardPaths::MoviesLocation, "🎬"},
+            {QStandardPaths::DesktopLocation, "🖥️"},
+        };
+        for (const auto &c : common) {
+            QString loc = QStandardPaths::writableLocation(c.loc);
+            if (!loc.isEmpty() && clean == QDir::cleanPath(loc))
+                return QString::fromUtf8(c.emoji);
+        }
         QString n = QFileInfo(path).fileName();
         return n.isEmpty() ? path : n;
     }
@@ -466,9 +472,11 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         m_displayLabel.clear();
         const bool sameDir = path == m_dir;
         const bool wasSearch = m_searchMode;
-        if (!sameDir && !m_dir.isEmpty() && !wasSearch)
+        if (!sameDir && !m_dir.isEmpty() && !wasSearch) {
+            m_scrollByDir[m_dir] = scrollAnchor();
             appSettings().setValue(
                 "folderScroll/" + folderKey(m_dir), m_offset);
+        }
         if (resetScroll) m_pendingQuery.clear();
         if (!sameDir) invalidateIndex();
         loadFolderCats(path); // per-folder type hiding, default show all
@@ -752,9 +760,19 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                                 e.countRequested = false;
                                 g_countCache.remove(e.path);
                             }
-                if (resetScroll && !sameDir)
-                    m_offset = appSettings()
-                        .value("folderScroll/" + folderKey(path), 0).toInt();
+                if (resetScroll && !sameDir) {
+                    auto it = m_scrollByDir.find(path);
+                    if (it != m_scrollByDir.end()) {
+                        // This child's own place, by index: pixel
+                        // offsets pop when cols differ per child.
+                        m_pendingAnchor = it.value();
+                        m_hasPendingAnchor = true;
+                        m_offset = it.value().offset;
+                    } else
+                        m_offset = appSettings()
+                            .value("folderScroll/" + folderKey(path), 0)
+                            .toInt();
+                }
                 else if (resetScroll) m_offset = 0;
                 if (m_hasPendingAnchor) {
                     m_hasPendingAnchor = false;
@@ -2753,8 +2771,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                         if (e.dirCountCacheVal != e.dirCount) {
                             e.dirCountCacheVal = e.dirCount;
                             e.dirCountCache = e.dirCount < 0 ? "…"
-                                : e.dirCount >= 100000 ? "100k+ files"
-                                : QString("%1 file%2").arg(QLocale().toString(e.dirCount)).arg(e.dirCount == 1 ? "" : "s");
+                                : e.dirCount >= 100000 ? "100k+"
+                                : QLocale().toString(e.dirCount);
                         }
                         meta = e.dirCountCache;
                     } else meta = entrySizeText(e);
@@ -2763,8 +2781,7 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                 QColor nameFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
                     : QColor(255, 255, 255, i == m_hover ? 255
                              : e.isDir ? 128 : 80); // half alpha, hover full
-                QColor metaFg = (sel && m_selection.size() > 1) ? QColor(255,255,255,255)
-                    : QColor(255, 255, 255, e.isDir ? 230 : 180);
+                QColor metaFg = nameFg; // count exactly like name
                 quint64 lkey = qHash(displayName(e)) * 1099511628211ULL ^
                     qHash(meta) ^ (quint64(nameFg.rgba()) << 32) ^
                     metaFg.rgba() ^ quint64(r.width()) << 8 ^
@@ -2859,12 +2876,12 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
                 p.setPen(fg);
                 p.drawText(QRect(r.x() + 46, r.y(), r.width() - 260, r.height()),
                            Qt::AlignVCenter | Qt::AlignLeft, displayName(e));
-                p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 170));
                 p.drawText(QRect(r.right() - 210, r.y(), 90, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            e.isDir
-                               ? (e.dirCount < 0 ? "…" : QString("%1 files").arg(QLocale().toString(e.dirCount)))
+                               ? (e.dirCount < 0 ? "…" : QLocale().toString(e.dirCount))
                                : m_showSize ? entrySizeText(e) : "");
+                p.setPen(QColor(fg.red(), fg.green(), fg.blue(), 170));
                 p.drawText(QRect(r.right() - 110, r.y(), 104, r.height()),
                            Qt::AlignVCenter | Qt::AlignRight,
                            entryDateText(e));
@@ -2895,15 +2912,16 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             for (int i = 0; i < 5; ++i)
                 if (counts[i]) parts << QString("%1 %2").arg(counts[i]).arg(names[i]);
             QString label = QString("Selected %1").arg(parts.join(", "));
-            QFont sf = p.font(); sf.setBold(true); sf.setPointSize(9); p.setFont(sf);
-            int w = p.fontMetrics().horizontalAdvance(label) + 20;
-            QRect pill(8, height() - 34, w, 26);
+            // Under folder pill (10,8,h22), same pill style.
+            p.setFont(font());
+            int w = p.fontMetrics().horizontalAdvance(label) + 16;
+            QRect pill(10, 36, w, 22);
             p.setPen(Qt::NoPen);
-            p.setBrush(QColor(0, 0, 0, 190));
-            p.drawRoundedRect(pill, 8, 8);
-            QColor sc = folderColour(m_dir);
-            p.setPen(sc.isValid() ? sc : palette().highlight().color());
-            p.drawText(pill, Qt::AlignCenter, label);
+            p.setBrush(QColor(40, 40, 40, 175));
+            p.drawRoundedRect(pill, 4, 4);
+            p.setPen(QColor(255, 255, 255, 235));
+            p.drawText(pill.adjusted(8, 0, -8, 0),
+                       Qt::AlignLeft | Qt::AlignVCenter, label);
         }
         if (m_dragOver) { // whole icon window glows yellow as drop target
             p.setPen(QPen(QColor(255, 215, 0, 80), 10));
@@ -3469,8 +3487,27 @@ void FileView::finishThumbJob(const QString &key, const QImage &img, const QByte
     
 FileView *&FileView::previewOwner() { static FileView *o = nullptr; return o; }
     HoverPreview *&FileView::sharedPreview() { static HoverPreview *p = nullptr; return p; }
+    HoverPreview *FileView::ensureSharedPreview() {
+        // Exactly ONE preview for all panes/tabs (was one per
+        // FileView: stale transparent top-level = ghost box).
+        if (!sharedPreview()) {
+            sharedPreview() = new HoverPreview(nullptr);
+            connect(sharedPreview(), &HoverPreview::stepFile,
+                    [](int d) { if (previewOwner()) previewOwner()->stepHover(d); });
+            connect(sharedPreview(), &HoverPreview::closed,
+                    [] { if (previewOwner()) previewOwner()->saveFolderIdx(); });
+            // Bound mode parents preview to host window; if that
+            // host dies the singleton dies with it. QPointer
+            // members null out; statics cleared for recreation.
+            connect(sharedPreview(), &QObject::destroyed, [] {
+                sharedPreview() = nullptr; previewOwner() = nullptr;
+            });
+        }
+        return sharedPreview();
+    }
     void FileView::closeOwnPreview() { // never kill the other pane's preview
-        if (!previewOwner() || previewOwner() == this) m_preview->closePreview();
+        if (m_preview && (!previewOwner() || previewOwner() == this))
+            m_preview->closePreview();
     }
     // Cursor/key intent in THIS pane says no preview: kill it even
     // when the other pane owns it, else it lingers stale over here.
@@ -3481,6 +3518,7 @@ void FileView::closeAnyPreview() {
         else closeOwnPreview();
     }
     void FileView::showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
+        if (!m_preview) m_preview = ensureSharedPreview();
         if (kind == Kind::Image) m_preview->showImage(path, thumb, QCursor::pos());
         else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos(), thumb);
         else if (kind == Kind::Text) m_preview->showGenerated(path, QCursor::pos(), 0, thumb);
@@ -3684,10 +3722,12 @@ void FileView::refreshFolderFiles() {
         saveFolderIdx();
         m_folderPreviewDir.clear(); m_folderFiles.clear();
         m_hoverTimer.stop();
-        if (!previewOwner() || previewOwner() == this) m_preview->closePreview();
+        if (m_preview && (!previewOwner() || previewOwner() == this))
+            m_preview->closePreview();
         if (previewOwner() == this) previewOwner() = nullptr;
     }
     void FileView::refreshHoverAtCursor() {
+        if (!m_preview) m_preview = ensureSharedPreview();
         // Filter focus alone must not kill previews while scrolling
         // icons; only cursor actually over the filter bubble does.
         // (m_paneFilter geometry is bubble-relative, not view coords.)
@@ -3979,7 +4019,27 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
             m_filterBar->setGeometry(width() - 18 - w, height() - 42, w, 32);
             m_filterBar->raise();
         }
-        updateScroll(); requestVisibleThumbs();
+        // Cols changed (splitter/parent switch): keep top item,
+        // not pixel offset -- same pixels, different row = pop.
+        int newCols = m_grid ? cols() : 1;
+        if (m_grid && m_lastCols > 0 && newCols != m_lastCols &&
+            m_offset > 0 && !m_entries.isEmpty() && m_lastCellH > 0) {
+            int row = qMax(0, (m_offset - barHeight() - 2) /
+                                  m_lastCellH);
+            int intra = m_offset - (barHeight() + 2 +
+                                    row * m_lastCellH);
+            ScrollAnchor a;
+            a.index = row * m_lastCols;
+            a.intra = cellH() > 0
+                ? intra * cellH() / m_lastCellH : intra;
+            a.offset = m_offset;
+            updateScroll();
+            restoreScrollAnchor(a);
+        } else
+            updateScroll();
+        m_lastCols = newCols;
+        m_lastCellH = cellH();
+        requestVisibleThumbs();
     }
     void FileView::showEvent(QShowEvent *e) {
         QWidget::showEvent(e);
@@ -5413,7 +5473,7 @@ void FileView::deepFaceScanVideos() {
         m_hoverTimer.stop(); m_hover = -1;
         m_folderPreviewDir.clear(); m_folderFiles.clear();
         if (previewOwner() == this) previewOwner() = nullptr;
-        m_preview->closePreview(); // regardless of owner
+        if (m_preview) m_preview->closePreview(); // regardless of owner
     }
     void FileView::modifierReleased() {
         QPoint pos = mapFromGlobal(QCursor::pos());
@@ -5426,7 +5486,7 @@ void FileView::deepFaceScanVideos() {
         }
     }
     FileView *FileView::previewOwnerView() { return previewOwner(); }
-    HoverPreview *FileView::previewPtr() const { return m_preview; }
+    HoverPreview *FileView::previewPtr() const { return m_preview.data(); }
     // --test-transfer helpers
     
 bool FileView::selectPath(const QString &path) {

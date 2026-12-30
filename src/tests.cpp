@@ -1566,7 +1566,7 @@ int runTransferTests() {
                 "photos, photos — Photon · RAM 512 MB" &&
             MainWindow::composeTitle({"/"}) == "/ — Photon" &&
             MainWindow::composeTitle({QDir::homePath()}) ==
-                QFileInfo(QDir::homePath()).fileName() + " — Photon" &&
+                QStringLiteral("🏠 — Photon") &&
             !win.windowTitle().contains(ui);
         int tabH = -1; // parent bar
         for (auto *tw : tabs)
@@ -1604,10 +1604,11 @@ int runTransferTests() {
             FileView *tv = win.addTab(FileView::trashFilesDir(),
                                       tabs[0]);
             int ti = win.parentIndexOf(tv);
-            trashTabOk = ti >= 0 &&
-                tabs[0]->tabBar()->tabTextColor(ti) ==
-                    QColor(230, 40, 40) &&
-                tabs[0]->tabText(ti) == "Trash";
+            auto *pbar = dynamic_cast<PhotonTabBar *>(
+                tabs[0]->tabBar());
+            trashTabOk = ti >= 0 && pbar &&
+                pbar->tabFill(ti) == QColor(230, 40, 40) &&
+                tabs[0]->tabText(ti) == QStringLiteral("🗑️");
         }
         check(tabDropOk, "drop onto tab moves file there");
         check(tabGlowOk, "tab name glows yellow on drag-over, reverts");
@@ -2306,9 +2307,12 @@ int runTransferTests() {
                     ok = ok && bubbleOk;
                     // Selected child highlights parent tab.
                     wwin.activateView(ppA->visibleLeaves()[1]->view);
+                    QCoreApplication::processEvents();
+                    QRect hr = parent->tabBar()->tabRect(0);
+                    QColor hpx = parent->tabBar()->grab().toImage()
+                        .pixelColor(hr.left() + 3, hr.center().y());
                     bool highlightOk = parent->currentIndex() == 0 &&
-                        parent->styleSheet().contains(
-                            "tab:selected{background:palette(highlight)");
+                        hpx == parent->palette().highlight().color();
                     // Persisted tree.
                     wwin.saveSession();
                     bool persisted = false;
@@ -3814,6 +3818,124 @@ int runTransferTests() {
         check(!folderColour("").isValid() &&
                   !folderColour("Documents").isValid(),
               "folder colour empty/relative safe");
+        {
+            // Parent tab: colour is background fill, selected
+            // full + deselected muted, never font colour.
+            PhotonTabs tabs;
+            tabs.resize(600, 200);
+            tabs.addTab(new QWidget, "ColourDir");
+            tabs.addTab(new QWidget, "Trash");
+            tabs.photonBar()->setTabFill(0, QColor(50, 90, 230));
+            tabs.photonBar()->setTabFill(1, QColor(230, 40, 40));
+            tabs.setCurrentIndex(0);
+            tabs.show();
+            QCoreApplication::processEvents();
+            QImage shot = tabs.photonBar()->grab().toImage();
+            QRect r0 = tabs.photonBar()->tabRect(0);
+            QRect r1 = tabs.photonBar()->tabRect(1);
+            QColor selPx = shot.pixelColor(r0.left() + 3,
+                                           r0.center().y());
+            QColor desPx = shot.pixelColor(r1.left() + 3,
+                                           r1.center().y());
+            printf("[tabfill] sel=%s desel=%s\n",
+                   qPrintable(selPx.name()), qPrintable(desPx.name()));
+            check(selPx == QColor(50, 90, 230) &&
+                      desPx.red() > desPx.green() &&
+                      desPx != QColor(230, 40, 40) &&
+                      !tabs.photonBar()->tabTextColor(0).isValid(),
+                  "parent tab colour fill selected+deselected");
+            tabs.setCurrentIndex(1);
+            QCoreApplication::processEvents();
+            shot = tabs.photonBar()->grab().toImage();
+            check(shot.pixelColor(r1.left() + 3, r1.center().y()) ==
+                      QColor(230, 40, 40),
+                  "trash parent tab red fill selected");
+        }
+        {
+            // Markdown focus: source until Preview pressed.
+            QString mp = tmp.path() + "/note.md";
+            write(mp, "# Title\n\n**bold** text\n");
+            QWidget host; host.resize(900, 650); host.show();
+            FocusOverlay fo(&host);
+            Entry e; e.path = mp; e.name = "note.md";
+            e.kind = Kind::Text;
+            fo.openFocus(e);
+            QPushButton *prev = nullptr;
+            for (QPushButton *b : fo.findChildren<QPushButton *>())
+                if (b->text() == "Preview") prev = b;
+            auto *te = fo.findChild<QTextEdit *>();
+            bool src = false;
+            for (int i = 0; i < 500 && !src; ++i) {
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+                src = te && te->toPlainText().contains("# Title");
+            }
+            bool btn = prev && prev->isVisible() && !prev->isChecked();
+            if (prev) prev->click();
+            QCoreApplication::processEvents();
+            bool rendered = te &&
+                te->toPlainText().contains("Title") &&
+                !te->toPlainText().contains("#") &&
+                !te->toPlainText().contains("**");
+            if (prev) prev->click();
+            QCoreApplication::processEvents();
+            bool back = te && te->toPlainText().contains("# Title");
+            printf("[md] src=%d btn=%d rendered=%d back=%d\n",
+                   int(src), int(btn), int(rendered), int(back));
+            check(src && btn && rendered && back,
+                  "markdown preview lazy on press, toggles source");
+            fo.closeFocus();
+        }
+        {
+            // Per-child scroll: resize keeps top item; away/back
+            // restores this child's place. Common folder emoji.
+            QString sd = tmp.path() + "/scrolldir";
+            QDir().mkpath(sd + "/sub");
+            for (int i = 0; i < 90; ++i)
+                write(sd + QString("/f%1.txt").arg(i, 3, 10,
+                                                   QChar('0')), "x");
+            FileView v; v.resize(620, 420); v.show();
+            v.navigate(sd);
+            for (int i = 0; i < 300 && v.entryCount() < 90; ++i)
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+            auto *sb = v.findChild<QScrollBar *>();
+            if (sb) sb->setValue(900);
+            QCoreApplication::processEvents();
+            int top0 = v.scrollAnchor().index;
+            v.resize(980, 420);
+            QCoreApplication::processEvents();
+            int top1 = v.scrollAnchor().index;
+            v.navigate(sd + "/sub");
+            for (int i = 0; i < 300; ++i) {
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+                if (v.dir() == sd + "/sub") break;
+            }
+            v.navigate(sd);
+            for (int i = 0; i < 300; ++i) {
+                QCoreApplication::processEvents(
+                    QEventLoop::AllEvents, 10);
+                if (v.dir() == sd && v.entryCount() >= 90) break;
+            }
+            QCoreApplication::processEvents();
+            int top2 = v.scrollAnchor().index;
+            printf("[scroll] top=%d resize=%d back=%d emoji=%s\n",
+                   top0, top1, top2,
+                   qPrintable(FileView::dirDisplayName(
+                       QStandardPaths::writableLocation(
+                           QStandardPaths::DownloadLocation))));
+            check(top0 > 0 && qAbs(top1 - top0) <= 6 &&
+                      qAbs(top2 - top0) <= 6,
+                  "per-child scroll anchor resize + away/back");
+            check(FileView::dirDisplayName(
+                      QStandardPaths::writableLocation(
+                          QStandardPaths::DownloadLocation)) ==
+                      QStringLiteral("📥") &&
+                  FileView::dirDisplayName(QDir::homePath()) ==
+                      QStringLiteral("🏠"),
+                  "common folders emoji names");
+        }
         // Raw listing: broken symlink + dotfile still listed.
         QString ld = tmp.path() + "/listdir";
         QDir().mkpath(ld);

@@ -1317,6 +1317,7 @@ protected:
     void statVisibleNow(const QStringList &names);
     static FileView *&previewOwner();
     static HoverPreview *&sharedPreview();
+    static HoverPreview *ensureSharedPreview();
     void closeOwnPreview();
     void closeAnyPreview();
     QStringList m_folderFiles;
@@ -1497,6 +1498,11 @@ private:
     int m_savedScroll = -1;
     ScrollAnchor m_pendingAnchor;
     bool m_hasPendingAnchor = false;
+    // Per-child scroll memory: this view's anchor per folder.
+    // Global folderScroll pixels are only a new-child fallback;
+    // duplicate children must not overwrite each other.
+    QHash<QString, ScrollAnchor> m_scrollByDir;
+    int m_lastCols = 0, m_lastCellH = 0;
     bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
@@ -1525,7 +1531,7 @@ private:
     QElapsedTimer m_stepClock;
     QString m_typeBuffer;
     QFileSystemWatcher *m_watcher;
-    HoverPreview *m_preview = nullptr;
+    QPointer<HoverPreview> m_preview; // shared; host may die first
     bool m_suppressScrollNote = false;
     QVector<IndexEntry> m_index;
     QElapsedTimer m_indexStreamClock;
@@ -1849,6 +1855,16 @@ class FocusOverlay : public QWidget {
                 b->hide();
                 titleRow->addWidget(b);
             }
+            m_mdBtn = new QPushButton("Preview", this);
+            m_mdBtn->setCheckable(true);
+            m_mdBtn->setFocusPolicy(Qt::NoFocus);
+            m_mdBtn->setStyleSheet(
+                "color:white;background:#333;border-radius:4px;"
+                "padding:4px 12px;");
+            m_mdBtn->hide();
+            titleRow->addWidget(m_mdBtn);
+            connect(m_mdBtn, &QPushButton::toggled, this,
+                    [this](bool on) { setMarkdownPreview(on); });
             m_gridBtn->setChecked(true);
             connect(m_gridBtn, &QPushButton::clicked, this,
                     [this] { setMultiOverlap(false); });
@@ -1972,6 +1988,7 @@ class FocusOverlay : public QWidget {
     MultiFocusCanvas *multiCanvas() const;
     void openMulti(const QVector<Entry> &entries);
     void applyTransform();
+    void setMarkdownPreview(bool on);
     bool eventFilter(QObject *o, QEvent *e) override;
     void closeFocus();
     bool isOpen() const;
@@ -2007,10 +2024,14 @@ private:
                                     QSize shown, QPoint origin, QSize avail);
     void pdfRender();
     void renderImage();
+    void updateZoomLabel();
     void scheduleSvgCrop(const QRectF &frac, QSize out);
     void requestSvgCrop();
     QLabel *m_title, *m_hint, *m_imageLabel;
     QPushButton *m_gridBtn = nullptr, *m_overlapBtn = nullptr;
+    QPushButton *m_mdBtn = nullptr;
+    QString m_mdSource; // markdown only; rendered on Preview press
+    bool m_textDark = true;
     MultiFocusCanvas *m_multi = nullptr;
     QSlider *m_fadeSlider = nullptr;
     QWidget *m_selBox = nullptr;
@@ -2154,16 +2175,7 @@ public:
             "QLabel{border:none;border-radius:4px;padding:1px 8px;"
             "background:rgba(40,40,40,%1);color:rgba(255,255,255,%2);}")
             .arg(hot ? 225 : 175).arg(hot ? 255 : 235);
-        QColor fc = folderColour(view->dir().isEmpty()
-                                     ? view->displayLabel() : view->dir());
-        if (fc.isValid())
-            folderPill->setStyleSheet(QString(
-                "QLabel{border:none;border-radius:4px;padding:1px 8px;"
-                "background:rgba(%1,%2,%3,%4);color:rgba(255,255,255,255);}")
-                .arg(fc.red()).arg(fc.green()).arg(fc.blue())
-                .arg(hot ? 235 : 200));
-        else
-            folderPill->setStyleSheet(style);
+        folderPill->setStyleSheet(style); // colour = parent tab fill
         hiddenPill->setStyleSheet(style);
         layoutPills();
         folderPill->setVisible(!pillsSuppressed && !name.isEmpty());
@@ -2303,6 +2315,114 @@ public:
         return false;
     }
 };
+// Parent tab bar: folder colour is the tab BACKGROUND fill,
+// selected (full) and deselected (blended toward window), not
+// font colour. QTabBar has no per-tab background API, so paint
+// tabs ourselves: fill + text, no outlines. Close buttons are
+// child widgets and paint on top as before.
+class PhotonTabBar : public QTabBar {
+public:
+    explicit PhotonTabBar(QWidget *parent = nullptr)
+        : QTabBar(parent) {
+        connect(this, &QTabBar::tabMoved, this,
+                [this](int from, int to) {
+                    if (from >= 0 && from < m_fills.size() &&
+                        to >= 0 && to < m_fills.size())
+                        m_fills.move(from, to);
+                });
+    }
+    void setTabFill(int i, const QColor &c) {
+        if (i < 0) return;
+        if (m_fills.size() <= i) m_fills.resize(i + 1);
+        if (m_fills[i] == c) return;
+        m_fills[i] = c;
+        update(tabRect(i));
+    }
+    QColor tabFill(int i) const {
+        return i >= 0 && i < m_fills.size() ? m_fills[i] : QColor();
+    }
+protected:
+    void tabInserted(int i) override {
+        if (i <= m_fills.size()) m_fills.insert(i, QColor());
+    }
+    void tabRemoved(int i) override {
+        if (i >= 0 && i < m_fills.size()) m_fills.removeAt(i);
+    }
+    void paintEvent(QPaintEvent *ev) override {
+        QPainter p(this);
+        p.fillRect(rect(), palette().window());
+        p.setRenderHint(QPainter::Antialiasing, true);
+        for (int i = 0; i < count(); ++i) {
+            QRect r = tabRect(i);
+            if (!r.intersects(ev->rect())) continue;
+            bool sel = i == currentIndex();
+            QColor fill = tabFill(i);
+            QRect box = r.adjusted(1, 1, -1, 0);
+            p.setPen(Qt::NoPen);
+            if (fill.isValid()) {
+                QColor bg = fill;
+                if (!sel) { // deselected: same colour, muted
+                    QColor win = palette().window().color();
+                    bg = QColor((fill.red() * 45 + win.red() * 55) / 100,
+                                (fill.green() * 45 + win.green() * 55) / 100,
+                                (fill.blue() * 45 + win.blue() * 55) / 100);
+                }
+                p.setBrush(bg);
+                p.drawRoundedRect(box, 4, 4);
+            } else if (sel) {
+                p.setBrush(palette().highlight());
+                p.drawRoundedRect(box, 4, 4);
+            } else if (r.contains(mapFromGlobal(QCursor::pos()))) {
+                QColor hov = palette().midlight().color();
+                hov.setAlpha(120);
+                p.setBrush(hov);
+                p.drawRoundedRect(box, 4, 4);
+            }
+            QFont f = font();
+            f.setBold(sel);
+            p.setFont(f);
+            QColor tc = tabTextColor(i); // drag glow yellow wins
+            if (!tc.isValid()) {
+                if (sel && fill.isValid()) {
+                    double lum = 0.299 * fill.red() +
+                                 0.587 * fill.green() +
+                                 0.114 * fill.blue();
+                    tc = lum > 150 ? QColor(20, 20, 20)
+                                   : QColor(255, 255, 255);
+                } else if (sel)
+                    tc = palette().highlightedText().color();
+                else
+                    tc = palette().text().color();
+            }
+            QRect tr = r.adjusted(8, 0, -6, 0);
+            if (tabButton(i, QTabBar::RightSide))
+                tr.setRight(tr.right() - 16);
+            QIcon icon = tabIcon(i);
+            if (!icon.isNull()) {
+                icon.paint(&p, QRect(tr.x(), r.y() + (r.height() - 16) / 2,
+                                     16, 16));
+                tr.setLeft(tr.left() + 20);
+            }
+            p.setPen(tc);
+            p.drawText(tr, Qt::AlignLeft | Qt::AlignVCenter,
+                       p.fontMetrics().elidedText(tabText(i),
+                                                   Qt::ElideRight,
+                                                   tr.width()));
+        }
+    }
+private:
+    QVector<QColor> m_fills;
+};
+class PhotonTabs : public QTabWidget {
+public:
+    explicit PhotonTabs(QWidget *parent = nullptr)
+        : QTabWidget(parent) {
+        setTabBar(new PhotonTabBar(this));
+    }
+    PhotonTabBar *photonBar() {
+        return static_cast<PhotonTabBar *>(tabBar());
+    }
+};
 // ---------------------------------------------------------------- main window
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -2420,7 +2540,7 @@ private:
     void setIconsEnabled(bool on);
     void setHwDecode(bool on);
     void buildMenus();
-    QTabWidget *m_tabs = nullptr;
+    PhotonTabs *m_tabs = nullptr;
     FileView *m_dummyView = nullptr;
     FileView *m_activeView = nullptr;
     FocusOverlay *m_focus = nullptr;

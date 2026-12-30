@@ -292,7 +292,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         });
 
         dbgBoot("ctor edits+colour");
-        m_tabs = new QTabWidget(this);
+        m_tabs = new PhotonTabs(this);
         setupTabWidget(m_tabs);
         m_snap = new SnapOverlay(this);
         auto *vsplit = new QSplitter(Qt::Vertical, this);
@@ -389,6 +389,12 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         QVariantMap m;
         if (auto *leaf = dynamic_cast<ChildPane *>(node)) {
             m["dir"] = leaf->view ? leaf->view->dir() : QString();
+            if (leaf->view) { // per-child scroll, by index
+                auto a = leaf->view->scrollAnchor();
+                m["scrollIdx"] = a.index;
+                m["scrollIntra"] = a.intra;
+                m["scrollOff"] = a.offset;
+            }
             return m;
         }
         if (auto *sp = qobject_cast<QSplitter *>(node)) {
@@ -435,6 +441,13 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         if (!QFileInfo(dir).isDir()) return nullptr;
         FileView *v = makeView(dir);
         v->navigate(dir, false);
+        if (m.contains("scrollIdx")) {
+            FileView::ScrollAnchor a;
+            a.index = m.value("scrollIdx").toInt();
+            a.intra = m.value("scrollIntra").toInt();
+            a.offset = m.value("scrollOff").toInt();
+            v->restoreScrollAnchor(a); // pending until listing
+        }
         return wrapLeaf(v);
     }
     bool MainWindow::restoreSession() {
@@ -1099,10 +1112,13 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                                            ? v->displayLabel()
                                            : vdir)
                          : QColor();
+            // Colour = parent tab background fill, both states;
+            // text stays default (drag glow yellow excepted).
+            m_tabs->photonBar()->setTabFill(i, c);
             if (!(m_dragGlowTabs == m_tabs && m_dragGlowIndex == i))
-                m_tabs->tabBar()->setTabTextColor(i, c);
+                m_tabs->tabBar()->setTabTextColor(i, QColor());
             else
-                m_dragGlowSaved = c;
+                m_dragGlowSaved = QColor();
             QStringList dirs;
             if (v && !v->dir().isEmpty()) dirs << v->dir();
             for (ChildPane *leaf : pp->visibleLeaves())
@@ -1777,8 +1793,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                 "QTabBar::tab:!selected{background:transparent;}"
                 "QTabBar::close-button{width:14px;height:14px;}"
                 "QTabWidget::pane{border:none;}"
-                "QTabBar::tab:selected{background:palette(highlight);"
-                "color:palette(highlighted-text);font-weight:bold;}");
+                "QTabBar::tab:selected{font-weight:bold;}");
         }
         m_tabs->setToolTip(QString());
         refreshParentTabs();

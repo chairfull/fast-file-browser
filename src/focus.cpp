@@ -546,7 +546,10 @@ void MultiFocusCanvas::layout() {
             it.want = false;
             if (it.e.kind != Kind::Video) continue;
             if (m_overlap) {
-                if (i == cur || (i == cur + 1 && cap > 1)) cand.push_back(i);
+                // Only the 2 blending videos play/draw; rest
+                // stay paused, undrawn. Blend needs both even
+                // if tile cap is 1.
+                if (i == cur || i == cur + 1) cand.push_back(i);
             } else if (screenRect(it).intersects(rect())) {
                 cand.push_back(i);
             }
@@ -569,8 +572,13 @@ void MultiFocusCanvas::layout() {
         // Auto budget: ~360 tile-frames/s total render+paint.
         int fps = g_focusTileFps > 0 ? g_focusTileFps
             : m_overlap ? 30 : qBound(8, 360 / qMax(1, wantN), 30);
-        int res = g_focusTileRes > 0 ? g_focusTileRes
-            : m_overlap || wantN <= 6 ? 1280 : wantN <= 12 ? 640
+        // Overlap: full canvas res for the 2 blending (was
+        // 1280 cap + hidden widget at default tiny geometry,
+        // so frames rendered small and upscaled blurry).
+        int res = m_overlap
+            ? qBound(1280, qMax(width(), height()) * 2, 3840)
+            : g_focusTileRes > 0 ? g_focusTileRes
+            : wantN <= 6 ? 1280 : wantN <= 12 ? 640
             : wantN <= 24 ? 480 : wantN <= 48 ? 360 : 256;
         int playing = 0;
         for (int i = 0; i < m_items.size(); ++i) {
@@ -606,6 +614,14 @@ void MultiFocusCanvas::layout() {
                     it.appliedPaused = false;
                 }
                 if (m_overlap) {
+                    // Hidden (canvas paints frames with opacity)
+                    // but geometry = full contain rect, so mpv
+                    // renders at display size, not widget default.
+                    QRect g = screenRect(it).toRect();
+                    if (g != it.appliedGeom) {
+                        m->setGeometry(g);
+                        it.appliedGeom = g;
+                    }
                     if (it.appliedVisible) {
                         m->hide();
                         it.appliedVisible = false;
@@ -662,6 +678,8 @@ void MultiFocusCanvas::layout() {
         if (m_multi) m_multi->clearItems();
         if (m_gridBtn) m_gridBtn->hide();
         if (m_overlapBtn) m_overlapBtn->hide();
+        if (m_mdBtn) { m_mdBtn->hide(); m_mdBtn->setChecked(false); }
+        m_mdSource.clear();
         if (m_fadeSlider) m_fadeSlider->hide();
         const quint64 gen = m_loadGen;
         m_rot = 0; m_flipH = m_flipV = m_invert = false;
@@ -723,7 +741,12 @@ void MultiFocusCanvas::layout() {
             startImageLoad(e.path, false);
         } else if (e.kind == Kind::Text) {
             bool dark = textPreviewDark();
+            m_textDark = dark;
             m_highlighter->dark = dark;
+            m_highlighter->setDocument(m_text->document());
+            bool md = e.path.endsWith(".md", Qt::CaseInsensitive) ||
+                      e.path.endsWith(".markdown", Qt::CaseInsensitive);
+            m_mdBtn->setVisible(md); // render lazy: on press only
             m_text->setStyleSheet(dark
                 ? "background:#18181c;color:#d2d7dc;font-family:monospace;"
                 : "background:#fafaf7;color:#23262a;font-family:monospace;");
@@ -737,7 +760,11 @@ void MultiFocusCanvas::layout() {
                         QString text = watcher->result();
                         watcher->deleteLater();
                         if (gen != m_loadGen) return;
+                        m_mdSource = m_mdBtn->isVisible() ? text
+                                                           : QString();
                         m_text->setPlainText(text);
+                        if (m_mdBtn->isChecked())
+                            setMarkdownPreview(true);
                         m_hint->setText("Scroll · select text · Space/Esc close");
                     });
             watcher->setFuture(QtConcurrent::run([path] {
@@ -822,6 +849,7 @@ void MultiFocusCanvas::layout() {
         if (m_selBox) m_selBox->hide();
         m_title->setText(QString("%1 files").arg(entries.size()));
         m_hint->setText("Wheel zoom · drag pan · Space/Esc close");
+        if (m_mdBtn) m_mdBtn->hide();
         m_gridBtn->show();
         m_overlapBtn->show();
         m_fadeSlider->setRange(0, qMax(0, int(entries.size()) - 1) * 100);
@@ -837,9 +865,45 @@ void MultiFocusCanvas::layout() {
         g_focusOpen = true;
         setFocus();
     }
+    void FocusOverlay::updateZoomLabel() {
+        QString t = QString("%1%").arg(int(m_zoom * 100));
+        if (m_flipH || m_flipV) t += " · flipped";
+        if (m_rot) t += QString(" · %1°").arg(m_rot);
+        m_zoomLabel->setText(t);
+        m_zoomLabel->adjustSize();
+        m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
+        m_zoomLabel->show();
+        m_zoomLabel->raise();
+    }
+    void FocusOverlay::setMarkdownPreview(bool on) {
+        m_mdBtn->setStyleSheet(on
+            ? "color:white;background:#2a6db0;border-radius:4px;"
+              "padding:4px 12px;"
+            : "color:white;background:#333;border-radius:4px;"
+              "padding:4px 12px;");
+        if (m_mdSource.isEmpty()) return; // still loading
+        if (on) {
+            // Lazy: markdown renders only when Preview pressed,
+            // never on open. Highlighter off (it would recolour
+            // the rendered doc + cost a full pass).
+            m_highlighter->setDocument(nullptr);
+            m_text->setStyleSheet(m_textDark
+                ? "background:#18181c;color:#d2d7dc;"
+                : "background:#fafaf7;color:#23262a;");
+            m_text->setMarkdown(m_mdSource);
+        } else {
+            m_text->setStyleSheet(m_textDark
+                ? "background:#18181c;color:#d2d7dc;font-family:monospace;"
+                : "background:#fafaf7;color:#23262a;font-family:monospace;");
+            m_text->setPlainText(m_mdSource);
+            m_highlighter->setDocument(m_text->document());
+        }
+        m_text->moveCursor(QTextCursor::Start);
+    }
     void FocusOverlay::applyTransform() {
-        renderImage();
+        renderImage(); // updates label (image path)
         m_mpv->setTransform(m_flipH, m_flipV, m_rot / 90, m_invert);
+        updateZoomLabel(); // video path: renderImage bails
     }
     bool FocusOverlay::eventFilter(QObject *o, QEvent *e) {
         if (o == m_pdfLabel) {
@@ -948,10 +1012,7 @@ void MultiFocusCanvas::layout() {
                     updateSelBox();
                 }
             }
-            m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
-            m_zoomLabel->adjustSize();
-            m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
-            m_zoomLabel->show(); m_zoomLabel->raise();
+            updateZoomLabel();
             return true;
         }
         if (o == m_text && e->type() == QEvent::KeyPress) {
@@ -993,10 +1054,7 @@ void MultiFocusCanvas::layout() {
         m_pan = (cur - c - (cur - c - QPointF(m_pan)) * (m_zoom / old)).toPoint();
         renderImage();
         // Label even before decode lands (renderImage bails).
-        m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
-        m_zoomLabel->adjustSize();
-        m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
-        m_zoomLabel->show(); m_zoomLabel->raise();
+        updateZoomLabel();
     }
     void FocusOverlay::mousePressEvent(QMouseEvent *e) {
         if (e->button() == Qt::RightButton) {
@@ -1463,11 +1521,7 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
             m_renderFlipV = m_flipV;
             m_renderInvert = m_invert;
         }
-        m_zoomLabel->setText(QString("%1%").arg(int(m_zoom * 100)));
-        m_zoomLabel->adjustSize();
-        m_zoomLabel->move(width() - m_zoomLabel->width() - 16, 40);
-        m_zoomLabel->show();
-        m_zoomLabel->raise();
+        updateZoomLabel();
         QPixmap canvas(avail);
         canvas.fill(Qt::transparent);
         QPainter p(&canvas);
@@ -1505,9 +1559,34 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                             double(vis.y() - origin.y()) / shown.height(),
                             double(vis.width()) / shown.width(),
                             double(vis.height()) / shown.height());
+                // Covered = crop pixels per shown pixel ~1.
+                // Old check compared crop width to viewport width,
+                // so deeper zoom (frac shrinks, still contained)
+                // never re-rendered and upscaled = pixels.
+                double densX = m_svgCropFrac.width() > 0
+                    ? m_svgCrop.width() /
+                          (m_svgCropFrac.width() * shown.width())
+                    : 0;
+                double densY = m_svgCropFrac.height() > 0
+                    ? m_svgCrop.height() /
+                          (m_svgCropFrac.height() * shown.height())
+                    : 0;
                 bool covered = m_svgCropFrac.contains(frac) &&
-                    m_svgCrop.width() >= vis.width() * 0.9;
-                if (!covered) scheduleSvgCrop(frac, vis.size());
+                               densX >= 0.9 && densY >= 0.9;
+                if (!covered) {
+                    // Render with margin so small pan/zoom steps
+                    // stay covered; same density, bigger out.
+                    QRectF big = frac.adjusted(-frac.width() * 0.4,
+                                               -frac.height() * 0.4,
+                                               frac.width() * 0.4,
+                                               frac.height() * 0.4)
+                                     .intersected(QRectF(0, 0, 1, 1));
+                    double kx = big.width() / frac.width();
+                    double ky = big.height() / frac.height();
+                    QSize out(qMin(4096, int(vis.width() * kx)),
+                              qMin(4096, int(vis.height() * ky)));
+                    scheduleSvgCrop(big, out);
+                }
             }
         }
         updateSelBox();
@@ -1525,15 +1604,30 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
             if (f.open(QIODevice::ReadOnly)) {
                 QString text = QString::fromUtf8(f.readAll());
                 int root = text.indexOf("<svg");
-                int rootEnd = root >= 0 ? text.indexOf('>', root) : -1;
+                int rootEnd = -1;
+                if (root >= 0) { // '>' inside quoted attr is not end
+                    QChar quote;
+                    for (int i = root; i < text.size(); ++i) {
+                        QChar ch = text[i];
+                        if (!quote.isNull()) {
+                            if (ch == quote) quote = QChar();
+                        } else if (ch == '"' || ch == '\'')
+                            quote = ch;
+                        else if (ch == '>') { rootEnd = i; break; }
+                    }
+                }
                 int close = text.lastIndexOf("</svg>");
                 if (root >= 0 && rootEnd > root && close > rootEnd) {
                     QString tag = text.mid(root, rootEnd - root);
                     auto attr = [&tag](const char *name) {
-                        QRegularExpression re(
-                            QString("\\b%1\\s*=\\s*\"([^\"]*)\"").arg(name));
+                        QRegularExpression re(QString(
+                            "\\b%1\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
+                            .arg(name));
                         auto m = re.match(tag);
-                        return m.hasMatch() ? m.captured(1) : QString();
+                        return m.hasMatch()
+                            ? (m.captured(1).isNull() ? m.captured(2)
+                                                      : m.captured(1))
+                            : QString();
                     };
                     QRectF vb;
                     QStringList parts = attr("viewBox")
@@ -1545,8 +1639,19 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                                     parts[2].toDouble(),
                                     parts[3].toDouble());
                     if (!vb.isValid() || vb.isEmpty()) {
-                        double w = attr("width").toDouble();
-                        double h = attr("height").toDouble();
+                        auto dim = [](QString v) {
+                            v = v.trimmed().toLower();
+                            double mul = 1; // px at 96dpi
+                            if (v.endsWith("mm")) mul = 96 / 25.4;
+                            else if (v.endsWith("cm")) mul = 96 / 2.54;
+                            else if (v.endsWith("in")) mul = 96;
+                            else if (v.endsWith("pt")) mul = 96 / 72.0;
+                            else if (v.endsWith("pc")) mul = 16;
+                            else if (v.endsWith("%")) return 0.0;
+                            return v.toDouble() * mul;
+                        };
+                        double w = dim(attr("width"));
+                        double h = dim(attr("height"));
                         if (w > 0 && h > 0) vb = QRectF(0, 0, w, h);
                     }
                     if (vb.isValid() && !vb.isEmpty()) {
@@ -1556,21 +1661,27 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                                     frac.height() * vb.height());
                         QString inner = text.mid(rootEnd + 1,
                                                  close - rootEnd - 1);
+                        // inner/base concatenated, not %N args:
+                        // SVG text may contain literal %11 etc.
                         QString wrap = QString(
                             "<svg xmlns=\"http://www.w3.org/2000/svg\" "
                             "xmlns:xlink=\"http://www.w3.org/1999/xlink\" "
-                            "width=\"%1\" height=\"%2\" "
+                            "xml:base=\"")
+                            + QUrl::fromLocalFile(
+                                  QFileInfo(path).absolutePath() + "/")
+                                  .toString()
+                            + QString(
+                            "\" width=\"%1\" height=\"%2\" "
                             "viewBox=\"%3 %4 %5 %6\" "
                             "preserveAspectRatio=\"none\">"
                             "<svg x=\"%7\" y=\"%8\" width=\"%9\" "
-                            "height=\"%10\" viewBox=\"%7 %8 %9 %10\">"
-                            "%11</svg></svg>")
+                            "height=\"%10\" viewBox=\"%7 %8 %9 %10\">")
                             .arg(out.width()).arg(out.height())
                             .arg(crop.x()).arg(crop.y())
                             .arg(crop.width()).arg(crop.height())
                             .arg(vb.x()).arg(vb.y())
                             .arg(vb.width()).arg(vb.height())
-                            .arg(inner);
+                            + inner + "</svg></svg>";
                         QTemporaryFile tmp(
                             QDir::tempPath() + "/photon-svg-XXXXXX.svg");
                         if (tmp.open()) {
