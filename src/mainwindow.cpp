@@ -217,6 +217,13 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         setWindowTitle("Photon");
         resize(1280, 820);
         QSettings &settings = appSettings();
+        // Window geometry is part of scroll restore: pane
+        // widths decide cols/cellH, so reopening at the ctor
+        // default readjusted every child's scroll row even
+        // with exact per-child anchors + splitter sizes.
+        if (settings.contains("session/geometry"))
+            restoreGeometry(
+                settings.value("session/geometry").toByteArray());
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
@@ -431,10 +438,12 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
             QList<int> sizes;
             for (const QVariant &v : m.value("sizes").toList())
                 sizes << v.toInt();
-            if (sizes.size() == sp->count())
+            if (sizes.size() == sp->count()) {
+                sp->setSizes(sizes); // now, and again once laid out
                 QTimer::singleShot(0, sp, [sp, sizes] {
                     sp->setSizes(sizes);
                 });
+            }
             return sp;
         }
         QString dir = m.value("dir").toString();
@@ -545,6 +554,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         }
         settings.setValue("session/parents", parents);
         settings.setValue("session/parentIdx", m_tabs->currentIndex());
+        settings.setValue("session/geometry", saveGeometry());
         settings.sync();
     }
     void MainWindow::closeEvent(QCloseEvent *ev) {

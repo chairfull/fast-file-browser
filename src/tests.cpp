@@ -4037,6 +4037,126 @@ int runTransferTests() {
             g_fillWidth = savedFill;
         }
         {
+            // Reopen (not minimise): 5 children, same folder,
+            // distinct scrolls, window bigger than the 1280x820
+            // ctor default. Save session, destroy, fresh
+            // MainWindow restores: window/pane geometry must
+            // come back or cols/cellH differ and every scroll
+            // readjusts to a different row.
+            QString sd = tmp.path() + "/scrolldir";
+            QSettings &st = appSettings();
+            auto oldParents = st.value("session/parents");
+            auto oldGeo = st.value("session/geometry");
+            QVector<int> wantOff, wantIdx;
+            QVector<QSize> wantLeaf;
+            QSize wantWin;
+            {
+                MainWindow win(sd);
+                win.resize(1800, 1000);
+                win.show();
+                QCoreApplication::processEvents();
+                auto *pp = win.currentParent();
+                if (pp && pp->visibleLeaves().size() == 1) {
+                    win.splitCopy(pp->visibleLeaves()[0], 1);
+                    auto leaves = pp->visibleLeaves();
+                    win.splitCopy(leaves[1], 3);
+                    leaves = pp->visibleLeaves();
+                    win.splitCopy(leaves[2], 3);
+                    leaves = pp->visibleLeaves();
+                    win.splitCopy(leaves[3], 3);
+                }
+                for (int i = 0; i < 500; ++i) {
+                    bool ready = pp &&
+                        pp->visibleLeaves().size() == 5;
+                    if (ready)
+                        for (auto *leaf : pp->visibleLeaves())
+                            if (leaf->view->entryCount() < 90)
+                                ready = false;
+                    if (ready) break;
+                    QCoreApplication::processEvents(
+                        QEventLoop::AllEvents, 10);
+                }
+                QCoreApplication::processEvents();
+                if (pp)
+                    for (int k = 0;
+                         k < pp->visibleLeaves().size(); ++k) {
+                        FileView *v =
+                            pp->visibleLeaves()[k]->view;
+                        if (auto *sb =
+                                v->findChild<QScrollBar *>())
+                            sb->setValue(250 + k * 350);
+                        QCoreApplication::processEvents();
+                        wantOff << v->scrollOffset();
+                        wantIdx << v->scrollAnchor().index;
+                        wantLeaf << v->size();
+                    }
+                wantWin = win.size();
+                win.hide(); // closeEvent hides before saveSession
+                win.saveSession();
+            }
+            bool exact = wantOff.size() == 5;
+            {
+                MainWindow win(QDir::homePath());
+                win.show();
+                for (int i = 0; i < 500; ++i) {
+                    auto *pp = win.currentParent();
+                    bool ready = pp &&
+                        pp->visibleLeaves().size() == 5;
+                    if (ready)
+                        for (auto *leaf : pp->visibleLeaves())
+                            if (leaf->view->entryCount() < 90)
+                                ready = false;
+                    if (ready) break;
+                    QCoreApplication::processEvents(
+                        QEventLoop::AllEvents, 10);
+                }
+                // Splitter sizes land on a 0ms timer; let the
+                // whole restore settle before judging.
+                for (int i = 0; i < 50; ++i)
+                    QCoreApplication::processEvents(
+                        QEventLoop::AllEvents, 10);
+                auto *pp = win.currentParent();
+                exact = exact && pp &&
+                    pp->visibleLeaves().size() == 5 &&
+                    win.size() == wantWin;
+                printf("[reopen] win=%dx%d want=%dx%d leaves=%d\n",
+                       win.width(), win.height(),
+                       wantWin.width(), wantWin.height(),
+                       pp ? int(pp->visibleLeaves().size()) : -1);
+                if (pp)
+                    for (int k = 0;
+                         k < pp->visibleLeaves().size() &&
+                         k < wantOff.size(); ++k) {
+                        FileView *v =
+                            pp->visibleLeaves()[k]->view;
+                        exact = exact &&
+                            v->scrollOffset() == wantOff[k] &&
+                            v->scrollAnchor().index ==
+                                wantIdx[k] &&
+                            v->size() == wantLeaf[k];
+                        printf("[reopen] kid=%d off=%d want=%d "
+                               "idx=%d wantIdx=%d size=%dx%d "
+                               "wantSize=%dx%d entries=%d\n",
+                               k, v->scrollOffset(), wantOff[k],
+                               v->scrollAnchor().index, wantIdx[k],
+                               v->width(), v->height(),
+                               wantLeaf[k].width(),
+                               wantLeaf[k].height(),
+                               v->entryCount());
+                    }
+                win.hide();
+            }
+            if (oldParents.isValid())
+                st.setValue("session/parents", oldParents);
+            else st.remove("session/parents");
+            if (oldGeo.isValid())
+                st.setValue("session/geometry", oldGeo);
+            else st.remove("session/geometry");
+            st.sync();
+            check(exact, "reopen: 5 same-folder children scroll "
+                         "+ geometry exact");
+        }
+        {
             // Focus displays ALL selected: 2264, no 256 cap.
             // Zoom pill click resets 100%.
             QString md = tmp.path() + "/multi2264";
@@ -4078,11 +4198,24 @@ int runTransferTests() {
                             shot.pixelColor(x, y).green() < 80)
                             ++redPx;
             }
-            printf("[multi2264] count=%d title=%s redPx=%d\n",
+            // Tight packing: 1-unit gaps, rows fill the width.
+            double gapPx = -1, rowRight = 0;
+            if (canvas && canvas->count() > 2) {
+                QRectF r0 = canvas->itemRect(0);
+                QRectF r1 = canvas->itemRect(1);
+                gapPx = r1.x() - (r0.x() + r0.width());
+                for (int i = 0; i < canvas->count(); ++i)
+                    if (canvas->itemRect(i).y() == r0.y())
+                        rowRight = qMax(rowRight,
+                            canvas->itemRect(i).right());
+            }
+            printf("[multi2264] count=%d title=%s redPx=%d "
+                   "gap=%.2f rowRight=%.1f\n",
                    canvas ? canvas->count() : -1,
-                   qPrintable(title), redPx);
-            check(all && redPx > 50,
-                  "multi focus displays all 2264");
+                   qPrintable(title), redPx, gapPx, rowRight);
+            check(all && redPx > 50 && gapPx >= 0 &&
+                      gapPx <= 1.01 && rowRight > 1599.0,
+                  "multi focus displays all 2264, tight packing");
             if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT")) {
                 QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
                 QDir().mkpath(dir);

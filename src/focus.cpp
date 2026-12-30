@@ -247,16 +247,29 @@ void PlacesPanel::queueRefresh() {
                 m_items[i].lastUsed = ++m_useSeq;
                 // Aspect learned: repack only before user moves
                 // (mosaic settles), never yank tiles mid-pan.
+                // Coalesced: 2264 decodes each doing layout+fit+
+                // full repaint was the slow load, not decoding.
                 if (!m_userMoved &&
-                    qAbs(aspect(m_items[i]) - oldA) > oldA * 0.02) {
-                    layout();
-                    fit();
+                    qAbs(aspect(m_items[i]) - oldA) > oldA * 0.02 &&
+                    !m_repackQueued) {
+                    m_repackQueued = true;
+                    QTimer::singleShot(60, this, [this] {
+                        m_repackQueued = false;
+                        if (!m_userMoved) { layout(); fit(); }
+                        layoutMpv();
+                        update();
+                    });
                 }
                 evictDecoded();
                 layoutMpv();
-                update();
+                // Repaint this tile only; repack timer repaints all.
+                update(screenRect(m_items[i]).toRect()
+                           .adjusted(-2, -2, 2, 2));
             }
-            queueDecodeCheck(); // next visible batch
+            // Refill in batches: a requestVisible scan+sort per
+            // completed decode is O(n^2 log n) on the GUI thread.
+            if (m_decodeInFlight < 16)
+                queueDecodeCheck(); // next visible batch
         });
         w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim] {
             if (kind == Kind::Image) return decodeImage(path, maxDim);
@@ -298,8 +311,10 @@ void PlacesPanel::queueRefresh() {
                 QRectF r = screenRect(m_items[i]);
                 if (!r.intersects(QRectF(view))) continue;
                 double m = qMax(r.width(), r.height());
-                int dim = m <= 96 ? 128 : m <= 224 ? 256
-                          : m <= 448 ? 512 : 1280;
+                // Tiny mosaic tiles (~25px at 2264) don't need
+                // 128px decodes; zoom re-requests sharper.
+                int dim = m <= 48 ? 64 : m <= 96 ? 128
+                          : m <= 224 ? 256 : m <= 448 ? 512 : 1280;
                 if (!m_items[i].decodeReq &&
                     m_items[i].decodedDim < dim) {
                     cand.push_back({r.width() * r.height(), i});
@@ -308,10 +323,22 @@ void PlacesPanel::queueRefresh() {
             }
             QVector<int> order(cand.size());
             std::iota(order.begin(), order.end(), 0);
-            std::sort(order.begin(), order.end(),
+            // Only the refill batch matters: partial-select it
+            // instead of sorting thousands of candidates.
+            int take = qMin(int(order.size()),
+                            qMax(0, 32 - m_decodeInFlight));
+            if (take > 0 && take < order.size())
+                std::nth_element(order.begin(),
+                                 order.begin() + take, order.end(),
+                                 [&](int a, int b) {
+                                     return cand[a].first >
+                                            cand[b].first;
+                                 });
+            std::sort(order.begin(), order.begin() + take,
                       [&](int a, int b) {
                           return cand[a].first > cand[b].first;
                       });
+            order.resize(take);
             QVector<QPair<double, int>> c2;
             QVector<int> d2;
             for (int o : order) { c2 << cand[o]; d2 << dims[o]; }
@@ -532,14 +559,16 @@ void MultiFocusCanvas::layout() {
                      std::sqrt(W * (W / qMax(0.5, viewAspect)) /
                                qMax(1.0, totalArea)),
                      700.0);
-        if (targetH < 40) gap = 2.0; // 2264 tiles: gap is area
+        if (targetH < 40) gap = 1.0; // 2264 tiles: gap is area
         double x = 0, y = 0;
         int rowStart = 0;
         double rowAspect = 0;
         auto flushRow = [&](int end, bool last) {
             if (end <= rowStart) return;
             double avail = W - gap * (end - rowStart - 1);
-            double h = last ? qMin(targetH, avail / rowAspect)
+            // Last row stretches to full width too (capped, so
+            // a 2-item tail doesn't balloon): no right-side gap.
+            double h = last ? qMin(targetH * 1.35, avail / rowAspect)
                             : avail / rowAspect;
             double cx = 0;
             for (int i = rowStart; i < end; ++i) {
@@ -553,10 +582,25 @@ void MultiFocusCanvas::layout() {
             x = 0;
         };
         for (int i = 0; i < m_items.size(); ++i) {
-            double w = aspect(m_items[i]) * targetH;
-            if (x > 0 && x + w > W) flushRow(i, false);
+            double a = aspect(m_items[i]);
+            double w = a * targetH;
+            if (x > 0 && x + w > W) {
+                // Break where row height lands closest to
+                // target: including this item may shrink the
+                // row less than excluding it stretches it.
+                int cnt = i - rowStart;
+                double hWithout = (W - gap * (cnt - 1)) / rowAspect;
+                double hWith = (W - gap * cnt) / (rowAspect + a);
+                if (std::abs(std::log(hWith / targetH)) <
+                    std::abs(std::log(hWithout / targetH))) {
+                    rowAspect += a;
+                    flushRow(i + 1, false);
+                    continue;
+                }
+                flushRow(i, false);
+            }
             x += w + gap;
-            rowAspect += aspect(m_items[i]);
+            rowAspect += a;
         }
         flushRow(int(m_items.size()), true);
         m_bounds = QRectF(0, 0, W, qMax(0.0, y - gap));

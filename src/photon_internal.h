@@ -1851,6 +1851,7 @@ private:
     bool m_startQueued = false;
     int m_decodeInFlight = 0;
     bool m_decodeQueued = false;
+    bool m_repackQueued = false;
     quint64 m_useSeq = 0;
 };
 
