@@ -1,6 +1,7 @@
 #!/bin/sh
 # PHOTON_JOBS=6 ./build.sh  # faster, hotter, may freeze desktop
 # PHOTON_TESTS=1 ./build.sh # include --test-transfer suite
+# PHOTON_O2=1 ./build.sh    # -O2 instead of default -O1 (hotter)
 set -e
 cd "$(dirname "$0")"
 
@@ -24,7 +25,15 @@ case $jobs in ''|*[!0-9]*|0) echo "bad PHOTON_JOBS: $jobs" >&2; exit 1;; esac
 
 tests=OFF
 [ "$PHOTON_TESTS" = 1 ] && tests=ON
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPHOTON_TESTS=$tests
+o2=OFF
+[ "$PHOTON_O2" = 1 ] && o2=ON
+# ccache: cheap compression, generous cap; identical rebuilds and
+# branch switches become near-free. Respect user's own settings.
+if command -v ccache >/dev/null 2>&1; then
+    : "${CCACHE_MAXSIZE:=2G}" "${CCACHE_COMPRESSLEVEL:=1}"
+    export CCACHE_MAXSIZE CCACHE_COMPRESSLEVEL
+fi
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DPHOTON_TESTS=$tests -DPHOTON_O2=$o2
 # nice/ionice: desktop stays responsive even while compiling.
 if command -v ionice >/dev/null 2>&1; then
     nice -n 10 ionice -c 2 -n 7 cmake --build build -j"$jobs"

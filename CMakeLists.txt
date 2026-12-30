@@ -8,8 +8,15 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(MPV REQUIRED mpv)
 
 # Split into per-area TUs (was one 18k-line main.cpp): parallel clean
-# build, one-area edit recompiles one TU. -O2, no LTO (no win).
+# build, one-area edit recompiles one TU. No LTO (no win).
+# -O1 default: measured -20-25% compile CPU vs -O2 per TU, slightly
+# lower peak RSS; hot paths are codecs/paint, runtime delta small.
+# PHOTON_O2=1 ./build.sh for max runtime. Header parse is ~8s/TU
+# (Qt includes); PCH measured marginal (254MB .gch, HDD read) — no.
+option(PHOTON_O2 "Optimise -O2 (slower, hotter compile)" OFF)
 option(PHOTON_LTO "Link-time optimisation (slow link)" OFF)
+# Release defaults inject -O3; ours below must be the only -O.
+set(CMAKE_CXX_FLAGS_RELEASE "-DNDEBUG")
 # tests.cpp is the slowest/heaviest TU (0.82GB peak); user builds skip it.
 option(PHOTON_TESTS "Build --test-transfer suite" OFF)
 find_program(CCACHE_PROGRAM ccache)
@@ -19,7 +26,8 @@ endif()
 
 add_executable(photon
     src/main.cpp src/core.cpp src/preview.cpp src/transfer.cpp
-    src/fileview.cpp src/focus.cpp src/mainwindow.cpp src/bench.cpp
+    src/fileview.cpp src/fileview2.cpp src/focus.cpp
+    src/mainwindow.cpp src/mainwindow2.cpp src/bench.cpp
     src/photon_internal.h src/mpvwidget.cpp src/embed.cpp)
 if(PHOTON_TESTS)
     target_sources(photon PRIVATE src/tests.cpp)
@@ -28,8 +36,13 @@ if(PHOTON_TESTS)
 endif()
 target_include_directories(photon PRIVATE ${MPV_INCLUDE_DIRS})
 target_link_libraries(photon PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::DBus ${CMAKE_DL_LIBS})
+if(PHOTON_O2)
+    set(PHOTON_OPT -O2)
+else()
+    set(PHOTON_OPT -O1)
+endif()
 target_compile_options(photon PRIVATE -Wall -Wextra -Wno-unused-parameter -pipe
-    $<$<CONFIG:Release>:-O2> $<$<CONFIG:Release>:-g0>)
+    $<$<CONFIG:Release>:${PHOTON_OPT}> $<$<CONFIG:Release>:-g0>)
 # Crash backtrace symbols (main.cpp crashHandler).
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     target_link_options(photon PRIVATE -rdynamic)
