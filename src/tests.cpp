@@ -3424,6 +3424,27 @@ int runTransferTests() {
                    int(hiddenOk), int(filtered));
             check(landed && backfilled && sorted && hiddenOk && filtered,
                   "names-first: backfill, size sort, hidden, filter");
+            // Audit: in-place edit + filter-active reload. Carried
+            // size must re-stat (was trusted forever), and entries
+            // filtered out of m_entries must still backfill (were
+            // stranded placeholder 0/0, then cached as such).
+            write(nd + "/f010.zzq", QByteArray(999, 'y'));
+            v.setFilter("f299");
+            v.refresh();
+            pumpUntil([&] { return v.entryCount() == 1 &&
+                                   !v.statPending(); }, 10000);
+            v.setFilter("");
+            pumpUntil([&] { return v.entryCount() == 302; }, 5000);
+            bool allKnown = true;
+            for (const Entry &e : v.entriesSnapshot())
+                if (!e.statKnown) allKnown = false;
+            printf("[names-first-audit] f010=%lld f000=%lld known=%d\n",
+                   (long long)v.entrySize(nd + "/f010.zzq"),
+                   (long long)v.entrySize(nd + "/f000.zzq"),
+                   int(allKnown));
+            check(v.entrySize(nd + "/f010.zzq") == 999 &&
+                      v.entrySize(nd + "/f000.zzq") == 1 && allKnown,
+                  "names-first: edit re-statted, filtered-out backfilled");
             qputenv("PHOTON_NAMES_FIRST_MIN", "2000");
             v.setSortModeForTest(0, true); // Name
         }
@@ -3935,6 +3956,149 @@ int runTransferTests() {
                   FileView::dirDisplayName(QDir::homePath()) ==
                       QStringLiteral("🏠"),
                   "common folders emoji names");
+        }
+        {
+            // Audit: preview host death must not segfault the
+            // surviving pane (QPointer null + unguarded deref).
+            FileView pv2; pv2.resize(620, 420); pv2.show();
+            bool savedBounds = g_previewWindowBounds;
+            g_previewWindowBounds = true;
+            auto *host2 = new QWidget;
+            host2->resize(800, 600); host2->show();
+            if (pv2.previewPtr()) pv2.previewPtr()->attachTo(host2);
+            delete host2;
+            QCoreApplication::processEvents();
+            QKeyEvent key(QEvent::KeyPress, Qt::Key_Right,
+                          Qt::NoModifier);
+            QApplication::sendEvent(&pv2, &key);
+            bool alive = pv2.previewPtr() != nullptr;
+            printf("[preview-host-death] alive=%d\n", int(alive));
+            check(alive, "preview host death: key event recreates");
+            if (pv2.previewPtr()) pv2.previewPtr()->closePreview();
+            g_previewWindowBounds = savedBounds;
+            // Emoji only at the exact standard location.
+            check(FileView::dirDisplayName(tmp.path() + "/Downloads") ==
+                      "Downloads" &&
+                  FileView::dirDisplayName(tmp.path() + "/Pictures") ==
+                      "Pictures",
+                  "common-folder emoji exact location only");
+            // Yellow deselected tab: dark text on muted yellow.
+            PhotonTabs yt; yt.resize(600, 200);
+            yt.addTab(new QWidget, "YellowDir");
+            yt.addTab(new QWidget, "Other");
+            yt.photonBar()->setTabFill(0, QColor(240, 210, 40));
+            yt.setCurrentIndex(1);
+            yt.show(); QCoreApplication::processEvents();
+            QImage yshot = yt.photonBar()->grab().toImage();
+            QRect yr = yt.photonBar()->tabRect(0);
+            int darkPx = 0;
+            for (int y = yr.top() + 2; y < yr.bottom() - 1; ++y)
+                for (int x = yr.left() + 8; x < yr.left() + 70; ++x) {
+                    QColor c = yshot.pixelColor(x, y);
+                    if (c.red() < 80 && c.green() < 80 && c.blue() < 80)
+                        ++darkPx;
+                }
+            printf("[tabfill-yellow] darkTextPx=%d bg=%s\n", darkPx,
+                   qPrintable(yshot.pixelColor(yr.left() + 3,
+                                                yr.center().y()).name()));
+            check(darkPx > 20, "yellow deselected tab dark text");
+        }
+        {
+            // SVG zoom: crop re-render sharp + flipped/rotated label.
+            QString sp = tmp.path() + "/stripes.svg";
+            QString svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                          "width=\"100\" height=\"100\" "
+                          "viewBox=\"0 0 100 100\">"
+                          "<rect width=\"100\" height=\"100\" "
+                          "fill=\"white\"/>";
+            for (int i = 0; i < 100; i += 2)
+                svg += QString("<rect x=\"%1\" y=\"0\" width=\"1\" "
+                               "height=\"100\" fill=\"black\"/>").arg(i);
+            svg += "</svg>";
+            write(sp, svg.toUtf8());
+            QWidget host; host.resize(900, 650); host.show();
+            FocusOverlay fo(&host);
+            Entry e; e.path = sp; e.name = "stripes.svg";
+            e.kind = Kind::Image;
+            fo.openFocus(e);
+            for (int i = 0; i < 300; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                QThread::msleep(10);
+            }
+            for (int i = 0; i < 22; ++i) {
+                QWheelEvent we(QPointF(450, 325), QPointF(450, 325),
+                               QPoint(), QPoint(0, 120), Qt::NoButton,
+                               Qt::NoModifier, Qt::NoScrollPhase, false);
+                QApplication::sendEvent(&fo, &we);
+            }
+            for (int i = 0; i < 300; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                QThread::msleep(10);
+            }
+            QImage shot = fo.grab().toImage();
+            if (qEnvironmentVariableIsSet("PHOTON_UI_SHOT"))
+                shot.save(qEnvironmentVariable("PHOTON_UI_SHOT") +
+                          "/svg-zoom.png");
+            int transitions = 0, midGrey = 0;
+            for (int x = 100; x < 800; ++x) {
+                int a = shot.pixelColor(x, 325).red();
+                int b = shot.pixelColor(x + 1, 325).red();
+                if ((a < 80) != (b < 80)) ++transitions;
+                if (a > 80 && a < 175) ++midGrey;
+            }
+            QKeyEvent qk(QEvent::KeyPress, Qt::Key_Q, Qt::NoModifier);
+            QApplication::sendEvent(&fo, &qk);
+            QKeyEvent ek(QEvent::KeyPress, Qt::Key_E, Qt::NoModifier);
+            QApplication::sendEvent(&fo, &ek);
+            QCoreApplication::processEvents();
+            QString label;
+            for (QLabel *l : fo.findChildren<QLabel *>())
+                if (l->text().contains("flipped")) label = l->text();
+            printf("[svg-zoom] transitions=%d midGrey=%d label=%s\n",
+                   transitions, midGrey, qPrintable(label));
+            check(transitions >= 4 && midGrey < 40 &&
+                      label.contains("90"),
+                  "svg crop sharp at deep zoom, flipped/rotated label");
+            fo.closeFocus();
+        }
+        {
+            // Kernel copy: cross-filesystem fallback, cancel cleanup.
+            QString shm = "/dev/shm/photon-audit-" +
+                          QString::number(QCoreApplication::applicationPid());
+            if (QFileInfo("/dev/shm").isDir()) {
+                QDir().mkpath(shm);
+                QString big = tmp.path() + "/bigcopy.bin";
+                write(big, QByteArray(8 * 1024 * 1024, 'z'));
+                ::chmod(QFile::encodeName(big).constData(), 0640);
+                auto r = transferPaths({big}, shm, true);
+                QFileInfo dst(shm + "/bigcopy.bin");
+                bool xok = r.first == 1 && dst.size() == 8 * 1024 * 1024 &&
+                           (dst.permissions() & QFile::ReadGroup) &&
+                           !(dst.permissions() & QFile::ReadOther);
+                TransferProgress prog;
+                std::thread canceller([&prog] {
+                    QThread::msleep(2);
+                    prog.cancelled = true;
+                });
+                QString big2 = tmp.path() + "/bigcopy2.bin";
+                write(big2, QByteArray(64 * 1024 * 1024, 'q'));
+                auto r2 = transferPaths({big2}, shm, true, nullptr,
+                                        false, nullptr, nullptr, &prog);
+                canceller.join();
+                bool noPartial = true;
+                for (const QString &n : QDir(shm).entryList(
+                         QDir::AllEntries | QDir::Hidden |
+                         QDir::NoDotAndDotDot))
+                    if (n.startsWith(".photon-partial-")) noPartial = false;
+                printf("[kernel-copy] xfs=%d cancelDone=%d partial=%d\n",
+                       int(xok), r2.first, int(noPartial));
+                check(xok && noPartial &&
+                          (r2.first == 0 ||
+                           QFileInfo(shm + "/bigcopy2.bin").size() ==
+                               64 * 1024 * 1024),
+                      "kernel copy xfs fallback + cancel partial cleanup");
+                QDir(shm).removeRecursively();
+            }
         }
         // Raw listing: broken symlink + dotfile still listed.
         QString ld = tmp.path() + "/listdir";

@@ -576,8 +576,9 @@ bool copyRecursiveSafe(const QString &src, const QString &dst, TransferProgress 
             continue;
         } else {
             kernel = false;
-            in.seek(qint64(st.st_size) - remaining);
-            out.seek(qint64(st.st_size) - remaining);
+            if (!in.seek(qint64(st.st_size) - remaining) ||
+                !out.seek(qint64(st.st_size) - remaining))
+                return false;
         }
     }
     if (!kernel) {
@@ -589,6 +590,26 @@ bool copyRecursiveSafe(const QString &src, const QString &dst, TransferProgress 
             if (n == 0) break;
             if (out.write(buf, n) != n) return false;
             if (prog) prog->doneBytes += n;
+        }
+    } else {
+        // Source grew during the kernel copy (log/recording):
+        // remaining was the size at open, so the tail is not in
+        // dst yet. Buffered-copy it (reads to current EOF), or
+        // verifyTree fails a copy the old loop completed.
+        struct stat now;
+        if (::fstat(int(in.handle()), &now) == 0 &&
+            now.st_size > st.st_size) {
+            if (!in.seek(st.st_size) || !out.seek(st.st_size))
+                return false;
+            char buf[1024 * 1024];
+            while (true) {
+                if (prog && prog->cancelled) return false;
+                qint64 n = in.read(buf, sizeof(buf));
+                if (n < 0) return false;
+                if (n == 0) break;
+                if (out.write(buf, n) != n) return false;
+                if (prog) prog->doneBytes += n;
+            }
         }
     }
     out.close();

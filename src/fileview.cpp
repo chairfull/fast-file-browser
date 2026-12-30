@@ -360,11 +360,21 @@ bool FileView::categoryVisible(int cat) const { return m_cats[cat]; }
             {QStandardPaths::MoviesLocation, "🎬"},
             {QStandardPaths::DesktopLocation, "🖥️"},
         };
-        for (const auto &c : common) {
-            QString loc = QStandardPaths::writableLocation(c.loc);
-            if (!loc.isEmpty() && clean == QDir::cleanPath(loc))
-                return QString::fromUtf8(c.emoji);
-        }
+        // Cached: writableLocation re-reads user-dirs config and
+        // this runs on every tab/title refresh. Exact path match
+        // only: a same-named folder elsewhere keeps its name.
+        static const QVector<QPair<QString, QString>> locs = [] {
+            QVector<QPair<QString, QString>> v;
+            for (const auto &c : common) {
+                QString loc = QStandardPaths::writableLocation(c.loc);
+                if (!loc.isEmpty())
+                    v.push_back({QDir::cleanPath(loc),
+                                 QString::fromUtf8(c.emoji)});
+            }
+            return v;
+        }();
+        for (const auto &c : locs)
+            if (clean == c.first) return c.second;
         QString n = QFileInfo(path).fileName();
         return n.isEmpty() ? path : n;
     }
@@ -560,8 +570,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     keepCurrent = m_entries[m_selected].path;
             }
                 if (!resetScroll && sameDir && !wasSearch && fresh.size() == m_baseEntries.size()) {
-                    bool same = true;
-                    for (int i = 0; i < fresh.size(); ++i)
+                    bool same = !lr.namesOnly;
+                    for (int i = 0; same && i < fresh.size(); ++i)
                         if (fresh[i].name != m_baseEntries[i].name || fresh[i].mtime != m_baseEntries[i].mtime ||
                             fresh[i].size != m_baseEntries[i].size) { same = false; break; }
                     if (same) { // watcher fired on our own pack append: no-op
@@ -607,8 +617,12 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                         if (it == oldByKey.constEnd()) continue;
                         const Entry &o = *it.value();
                         if (!e.statKnown && o.statKnown) {
+                            // Provisional paint only: a file edited
+                            // in place keeps its name, so carried
+                            // size/mtime must be re-statted by the
+                            // backfill, never trusted as known.
                             e.size = o.size; e.mtime = o.mtime;
-                            e.statKnown = true;
+                            e.statCarried = true;
                         }
                         e.thumb = o.thumb; e.colorHist = o.colorHist;
                         e.colorKnown = o.colorKnown; e.stats = o.stats;
@@ -760,6 +774,9 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                                 e.countRequested = false;
                                 g_countCache.remove(e.path);
                             }
+                if (m_hasPendingAnchor && !m_pendingAnchorDir.isEmpty() &&
+                    m_pendingAnchorDir != path)
+                    m_hasPendingAnchor = false; // anchor was another dir's
                 if (resetScroll && !sameDir) {
                     auto it = m_scrollByDir.find(path);
                     if (it != m_scrollByDir.end()) {
@@ -778,8 +795,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     m_hasPendingAnchor = false;
                     ScrollAnchor pending = m_pendingAnchor;
                     // Entries landed: anchor by index, not pixels.
-                    QTimer::singleShot(0, this, [this, pending] {
-                        restoreScrollAnchor(pending);
+                    QTimer::singleShot(0, this, [this, pending, path] {
+                        if (m_dir == path) restoreScrollAnchor(pending);
                     });
                 }
                 if (!m_watcher->directories().isEmpty()) m_watcher->removePaths(m_watcher->directories());
@@ -974,7 +991,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             res.entries = std::move(visible);
             res.workerDoneMs = g_bootClock.elapsed();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
-                qWarning() << "[load] listed" << path << visible.size();
+                qWarning() << "[load] listed" << path << res.entries.size();
             // Pack parse NOT in listing path: huge packs must not delay
             // showing files. Loaded async after listing lands.
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
@@ -1008,6 +1025,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             pushUnknown(m_entries[i]);
         const int firstChunk = order.size();
         for (const Entry &e : m_entries) pushUnknown(e);
+        for (const Entry &e : m_baseEntries) pushUnknown(e);
         for (const Entry &e : m_statAll) pushUnknown(e);
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
             qWarning() << "[names-first]" << path << "unknown" << order.size()
@@ -1017,7 +1035,13 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                        showHiddenFolders);
             return;
         }
-        for (const QString &n : order) m_statInFlight.insert(n);
+        // Only the dispatched chunk is in flight: marking the whole
+        // queue made statVisibleNow a no-op, so scrolling during
+        // backfill waited for the chunk cursor to arrive.
+        const int dispatched = firstChunk > 0 ? qMin(firstChunk, 512)
+                                              : 4096;
+        for (int i = 0; i < qMin(dispatched, int(order.size())); ++i)
+            m_statInFlight.insert(order[i]);
         auto self = QPointer<FileView>(this);
         runGlobal([self, cancel, token, path, order, firstChunk,
                    showHiddenFiles, showHiddenFolders] {
@@ -1109,13 +1133,39 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
             byName.insert(r.name, r);
             m_statInFlight.remove(r.name);
         }
+        // Vanished entries shift indices: capture selection by path.
+        QSet<QString> keepSel;
+        for (int i : m_selection)
+            if (i >= 0 && i < m_entries.size())
+                keepSel.insert(m_entries[i].path);
+        QString keepCur = m_selected >= 0 && m_selected < m_entries.size()
+            ? m_entries[m_selected].path : QString();
+        QString keepAnchor = m_anchor >= 0 && m_anchor < m_entries.size()
+            ? m_entries[m_anchor].path : QString();
+        QString keepHover = m_hover >= 0 && m_hover < m_entries.size()
+            ? m_entries[m_hover].path : QString();
+        int removed = 0;
         auto apply = [&](QVector<Entry> &list) {
             for (int i = list.size() - 1; i >= 0; --i) {
                 Entry &e = list[i];
                 if (e.statKnown) continue;
                 auto it = byName.constFind(e.name);
                 if (it == byName.constEnd()) continue;
-                if (!it->ok) { list.removeAt(i); continue; } // vanished
+                if (!it->ok) { list.removeAt(i); ++removed; continue; }
+                if (e.statCarried &&
+                    (e.size != it->size || e.mtime != it->mtime ||
+                     e.isDir != it->isDir)) {
+                    // Edited in place under the same name: carried
+                    // thumb/colour/embeddings describe old bytes.
+                    e.thumb = QPixmap(); e.thumbRequested = false;
+                    e.colorHist.clear(); e.colorKnown = false;
+                    e.stats = ImageStats(); e.dirCount = -1;
+                    e.countRequested = false;
+                    e.dinoEmb.clear(); e.clipEmb.clear();
+                    e.faceEmbs.clear(); e.faceChecked = false;
+                    e.ocrText.clear(); e.adultCache = -1;
+                }
+                e.statCarried = false;
                 e.size = it->size;
                 e.mtime = it->mtime;
                 e.isDir = it->isDir;
@@ -1131,6 +1181,22 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         apply(m_entries);
         apply(m_baseEntries);
         apply(m_statAll);
+        if (removed > 0) {
+            m_selection.clear();
+            m_selected = m_anchor = m_hover = -1;
+            for (int i = 0; i < m_entries.size(); ++i) {
+                if (keepSel.contains(m_entries[i].path))
+                    m_selection.insert(i);
+                if (m_entries[i].path == keepCur) m_selected = i;
+                if (m_entries[i].path == keepAnchor) m_anchor = i;
+                if (m_entries[i].path == keepHover) m_hover = i;
+            }
+            if (m_selected < 0 && !m_entries.isEmpty())
+                m_selected = m_anchor = 0;
+            if (m_selection.isEmpty() && m_selected >= 0)
+                m_selection.insert(m_selected);
+            updateScroll();
+        }
         if (!finalBatch) {
             update();
             requestVisibleThumbs();
@@ -1141,7 +1207,14 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         // Cache the completed listing (base + filtered-out =
         // pre-filter). Over the 20k cache cap: skip, a 30k-entry
         // copy on the GUI thread costs more than it saves.
-        if (m_baseEntries.size() + m_statAll.size() <= 20000) {
+        bool allKnown = true;
+        for (const Entry &e : m_baseEntries)
+            if (!e.statKnown) { allKnown = false; break; }
+        if (allKnown)
+            for (const Entry &e : m_statAll)
+                if (!e.statKnown) { allKnown = false; break; }
+        if (allKnown &&
+            m_baseEntries.size() + m_statAll.size() <= 20000) {
             QVector<Entry> all = m_baseEntries;
             all += m_statAll;
             QMutexLocker lock(&g_listingMutex);
@@ -1195,8 +1268,16 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         }
         update();
         requestVisibleThumbs();
-        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0 || m_simActive)
+        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0 || m_simActive) {
+            // Re-filter with exact stats, but the user may have
+            // selected/scrolled during backfill: don't yank either.
+            m_preserveFilterScroll = m_offset;
+            m_filterKeepSelected = selectedPaths();
+            m_filterKeepCurrent =
+                m_selected >= 0 && m_selected < m_entries.size()
+                    ? m_entries[m_selected].path : QString();
             applyFilters(); // colour/sem/size tokens now exact
+        }
         queueEmbeddings();
     }
     // Text query embeddings are computed on a worker and cached, so typing
@@ -1946,6 +2027,24 @@ void FileView::applyFilters() {
         m_anchor = m_selected;
         m_selection.clear();
         if (m_selected >= 0) m_selection.insert(m_selected);
+        if (!m_filterKeepSelected.isEmpty() ||
+            !m_filterKeepCurrent.isEmpty()) {
+            QSet<QString> keep(m_filterKeepSelected.begin(),
+                               m_filterKeepSelected.end());
+            m_selection.clear();
+            for (int i = 0; i < m_entries.size(); ++i) {
+                if (keep.contains(m_entries[i].path))
+                    m_selection.insert(i);
+                if (m_entries[i].path == m_filterKeepCurrent) {
+                    m_selected = i; m_anchor = i;
+                }
+            }
+            if (m_selection.isEmpty() && m_selected >= 0 &&
+                m_selected < m_entries.size())
+                m_selection.insert(m_selected);
+            m_filterKeepSelected.clear();
+            m_filterKeepCurrent.clear();
+        }
         bool active = !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
                       m_simActive;
         if (active && !m_filterWasActive) m_savedScroll = m_offset;
@@ -2050,6 +2149,7 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
         for (int i = 0; i < m_baseEntries.size(); ++i) {
             const Entry &e = m_baseEntries[i];
             if (e.kind != Kind::Image && e.kind != Kind::Video) continue;
+            if (!e.statKnown) continue; // pack key would be placeholder
             EmbScanItem it;
             it.index = i; it.path = e.path; it.name = e.name;
             it.mtime = e.mtime; it.size = e.size; it.kind = e.kind;
@@ -2511,8 +2611,12 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             return a.compare(b);
         };
         auto nameCmp = [&](int ia, int ib) {
-            return ascii ? natCmp(natKeys[ia], natKeys[ib])
-                         : keys[ia].compare(keys[ib]);
+            int c = ascii ? natCmp(natKeys[ia], natKeys[ib])
+                          : keys[ia].compare(keys[ib]);
+            // Case-only twins (A.txt/a.txt) compare equal lowered:
+            // original name decides, not std::sort's whim.
+            return c != 0 ? c
+                          : entries[ia].name.compare(entries[ib].name);
         };
         QVector<QString> exts;
         if (mode == SortMode::Type) {
@@ -2915,7 +3019,8 @@ void FileView::sortEntries(QVector<Entry> &entries, SortMode mode, bool dirsFirs
             // Under folder pill (10,8,h22), same pill style.
             p.setFont(font());
             int w = p.fontMetrics().horizontalAdvance(label) + 16;
-            QRect pill(10, 36, w, 22);
+            QRect pill(10, m_searchMode || m_dir.isEmpty() ? 8 : 36,
+                       w, 22);
             p.setPen(Qt::NoPen);
             p.setBrush(QColor(40, 40, 40, 175));
             p.drawRoundedRect(pill, 4, 4);

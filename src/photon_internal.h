@@ -815,6 +815,7 @@ struct Entry {
     bool isDir = false;
     qint64 size = 0, mtime = 0;
     bool statKnown = true; // false: names-first, size/mtime pending
+    bool statCarried = false; // size/mtime carried from last listing, unverified
     Kind kind = Kind::Other;
     QPixmap thumb;
     bool thumbRequested = false;
@@ -1318,6 +1319,7 @@ protected:
     static FileView *&previewOwner();
     static HoverPreview *&sharedPreview();
     static HoverPreview *ensureSharedPreview();
+    HoverPreview *preview(); // ensure: host death nulls m_preview
     void closeOwnPreview();
     void closeAnyPreview();
     QStringList m_folderFiles;
@@ -1396,6 +1398,8 @@ private:
     QString m_filterQuery;
     QString m_filterForceSem;
     int m_preserveFilterScroll = -1;
+    QStringList m_filterKeepSelected; // merge-final re-filter only
+    QString m_filterKeepCurrent;
     int m_colorBucket = -1;
     QString m_simRefPath;
     SimDesc m_simDesc;
@@ -1498,6 +1502,7 @@ private:
     int m_savedScroll = -1;
     ScrollAnchor m_pendingAnchor;
     bool m_hasPendingAnchor = false;
+    QString m_pendingAnchorDir;
     // Per-child scroll memory: this view's anchor per folder.
     // Global folderScroll pixels are only a new-child fallback;
     // duplicate children must not overwrite each other.
@@ -2031,6 +2036,7 @@ private:
     QPushButton *m_gridBtn = nullptr, *m_overlapBtn = nullptr;
     QPushButton *m_mdBtn = nullptr;
     QString m_mdSource; // markdown only; rendered on Preview press
+    bool m_mdLoaded = false;
     bool m_textDark = true;
     MultiFocusCanvas *m_multi = nullptr;
     QSlider *m_fadeSlider = nullptr;
@@ -2079,6 +2085,7 @@ private:
     QRectF m_svgCropFrac;
     QRectF m_svgWantFrac;
     QSize m_svgWantOut;
+    bool m_svgCropLimited = false; // cap/fallback: re-render gains 0
     quint64 m_svgGen = 0;
     QTimer *m_svgTimer = nullptr;
 };
@@ -2383,10 +2390,20 @@ protected:
             p.setFont(f);
             QColor tc = tabTextColor(i); // drag glow yellow wins
             if (!tc.isValid()) {
-                if (sel && fill.isValid()) {
-                    double lum = 0.299 * fill.red() +
-                                 0.587 * fill.green() +
-                                 0.114 * fill.blue();
+                if (fill.isValid()) {
+                    // Luminance of the painted bg (muted when
+                    // deselected): yellow/lime stay light muted,
+                    // palette text (white, dark theme) unreadable.
+                    QColor bg = fill;
+                    if (!sel) {
+                        QColor win = palette().window().color();
+                        bg = QColor((fill.red() * 45 + win.red() * 55) / 100,
+                                    (fill.green() * 45 + win.green() * 55) / 100,
+                                    (fill.blue() * 45 + win.blue() * 55) / 100);
+                    }
+                    double lum = 0.299 * bg.red() +
+                                 0.587 * bg.green() +
+                                 0.114 * bg.blue();
                     tc = lum > 150 ? QColor(20, 20, 20)
                                    : QColor(255, 255, 255);
                 } else if (sel)

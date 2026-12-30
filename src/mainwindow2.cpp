@@ -347,7 +347,8 @@
         if (ev->type() == QEvent::Wheel) {
             auto *we = static_cast<QWheelEvent *>(ev);
             FileView *owner = FileView::previewOwnerView();
-            bool previewUp = owner && owner->previewPtr()->isActive();
+            bool previewUp = owner && owner->previewPtr() &&
+                owner->previewPtr()->isActive();
             if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                 fprintf(stderr,
                     "[wheel] target=%s mods=0x%x angle=(%d,%d) "
@@ -417,6 +418,7 @@
         if ((ev->type() == QEvent::KeyPress || ev->type() == QEvent::KeyRelease) &&
             view() && (!editingText ||
                        (FileView::previewOwnerView() &&
+                        FileView::previewOwnerView()->previewPtr() &&
                         FileView::previewOwnerView()->previewPtr()->isActive()))) {
             auto *k = static_cast<QKeyEvent *>(ev);
             bool arrowKey = k->key() == Qt::Key_Left ||

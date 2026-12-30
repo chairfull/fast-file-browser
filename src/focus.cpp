@@ -679,7 +679,8 @@ void MultiFocusCanvas::layout() {
         if (m_gridBtn) m_gridBtn->hide();
         if (m_overlapBtn) m_overlapBtn->hide();
         if (m_mdBtn) { m_mdBtn->hide(); m_mdBtn->setChecked(false); }
-        m_mdSource.clear();
+        m_mdSource.clear(); m_mdLoaded = false;
+        if (m_zoomLabel) m_zoomLabel->hide(); // stale flipped/rotated
         if (m_fadeSlider) m_fadeSlider->hide();
         const quint64 gen = m_loadGen;
         m_rot = 0; m_flipH = m_flipV = m_invert = false;
@@ -705,6 +706,7 @@ void MultiFocusCanvas::layout() {
         m_renderImgKey = -1;
         m_xformImg = QImage(); m_renderImgKey = -1;
         m_svgCrop = QImage(); m_svgCropFrac = QRectF(); ++m_svgGen;
+        m_svgCropLimited = false;
         auto startImageLoad = [this, gen](const QString &path, bool archiveFallback) {
             auto *watcher = new QFutureWatcher<QImage>(this);
             connect(watcher, &QFutureWatcher<QImage>::finished, this,
@@ -762,6 +764,7 @@ void MultiFocusCanvas::layout() {
                         if (gen != m_loadGen) return;
                         m_mdSource = m_mdBtn->isVisible() ? text
                                                            : QString();
+                        m_mdLoaded = m_mdBtn->isVisible();
                         m_text->setPlainText(text);
                         if (m_mdBtn->isChecked())
                             setMarkdownPreview(true);
@@ -850,6 +853,7 @@ void MultiFocusCanvas::layout() {
         m_title->setText(QString("%1 files").arg(entries.size()));
         m_hint->setText("Wheel zoom · drag pan · Space/Esc close");
         if (m_mdBtn) m_mdBtn->hide();
+        if (m_zoomLabel) m_zoomLabel->hide();
         m_gridBtn->show();
         m_overlapBtn->show();
         m_fadeSlider->setRange(0, qMax(0, int(entries.size()) - 1) * 100);
@@ -881,7 +885,7 @@ void MultiFocusCanvas::layout() {
               "padding:4px 12px;"
             : "color:white;background:#333;border-radius:4px;"
               "padding:4px 12px;");
-        if (m_mdSource.isEmpty()) return; // still loading
+        if (!m_mdLoaded) return; // still loading (empty file is loaded)
         if (on) {
             // Lazy: markdown renders only when Preview pressed,
             // never on open. Highlighter off (it would recolour
@@ -1544,6 +1548,12 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                 QRectF src((vis.x() - dest.x()) * kx,
                            (vis.y() - dest.y()) * ky,
                            vis.width() * kx, vis.height() * ky);
+                // Clear first: transparent SVG areas must not show
+                // the blurred base image ghosting through the crop.
+                p.save();
+                p.setCompositionMode(QPainter::CompositionMode_Clear);
+                p.fillRect(vis, Qt::transparent);
+                p.restore();
                 p.setRenderHint(QPainter::SmoothPixmapTransform, true);
                 p.drawImage(vis, m_svgCrop, src);
             }
@@ -1572,7 +1582,11 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                           (m_svgCropFrac.height() * shown.height())
                     : 0;
                 bool covered = m_svgCropFrac.contains(frac) &&
-                               densX >= 0.9 && densY >= 0.9;
+                               ((densX >= 0.9 && densY >= 0.9) ||
+                                m_svgCropLimited);
+                // Limited = 4096 cap or fallback decode: density
+                // cannot rise, re-scheduling every render looped
+                // SVG renders forever on large windows.
                 if (!covered) {
                     // Render with margin so small pan/zoom steps
                     // stay covered; same density, bigger out.
@@ -1585,6 +1599,9 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
                     double ky = big.height() / frac.height();
                     QSize out(qMin(4096, int(vis.width() * kx)),
                               qMin(4096, int(vis.height() * ky)));
+                    if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                        qWarning() << "[svg] schedule" << big << out
+                                   << "dens" << densX << densY;
                     scheduleSvgCrop(big, out);
                 }
             }
@@ -1722,12 +1739,19 @@ void FocusOverlay::drawVisibleCrop(QPainter &p, const QImage &src, QSize shown, 
         QSize out = m_svgWantOut;
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this,
-                [this, watcher, gen, loadGen, frac] {
+                [this, watcher, gen, loadGen, frac, out] {
                     QImage img = watcher->result();
                     watcher->deleteLater();
                     if (gen != m_svgGen || loadGen != m_loadGen ||
                         img.isNull())
                         return;
+                    if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
+                        qWarning() << "[svg] crop" << img.size()
+                                   << "want" << out << frac;
+                    m_svgCropLimited = img.width() < out.width() ||
+                                       img.height() < out.height() ||
+                                       out.width() >= 4096 ||
+                                       out.height() >= 4096;
                     m_svgCrop = std::move(img);
                     m_svgCropFrac = frac;
                     renderImage();

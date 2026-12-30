@@ -527,6 +527,13 @@ FileView *&FileView::previewOwner() { static FileView *o = nullptr; return o; }
         }
         return sharedPreview();
     }
+    HoverPreview *FileView::preview() {
+        // QPointer nulls when the bound host window dies; every
+        // deref must go through here or the surviving pane's next
+        // key/mouse event segfaults (suite crash, Dec 30 audit).
+        if (!m_preview) m_preview = ensureSharedPreview();
+        return m_preview.data();
+    }
     void FileView::closeOwnPreview() { // never kill the other pane's preview
         if (m_preview && (!previewOwner() || previewOwner() == this))
             m_preview->closePreview();
@@ -541,14 +548,14 @@ void FileView::closeAnyPreview() {
     }
     void FileView::showPathPreview(const QString &path, Kind kind, const QPixmap &thumb) {
         if (!m_preview) m_preview = ensureSharedPreview();
-        if (kind == Kind::Image) m_preview->showImage(path, thumb, QCursor::pos());
-        else if (kind == Kind::Video) m_preview->showVideo(path, QCursor::pos(), thumb);
-        else if (kind == Kind::Text) m_preview->showGenerated(path, QCursor::pos(), 0, thumb);
-        else if (kind == Kind::Audio) m_preview->showAudio(path, thumb, QCursor::pos());
-        else if (kind == Kind::Pdf) m_preview->showGenerated(path, QCursor::pos(), 2, thumb);
-        else if (kind == Kind::Archive) m_preview->showGenerated(path, QCursor::pos(), 3, thumb);
-        else if (kind == Kind::Font) m_preview->showGenerated(path, QCursor::pos(), 5, thumb);
-        else m_preview->showIcon(path, QCursor::pos());
+        if (kind == Kind::Image) preview()->showImage(path, thumb, QCursor::pos());
+        else if (kind == Kind::Video) preview()->showVideo(path, QCursor::pos(), thumb);
+        else if (kind == Kind::Text) preview()->showGenerated(path, QCursor::pos(), 0, thumb);
+        else if (kind == Kind::Audio) preview()->showAudio(path, thumb, QCursor::pos());
+        else if (kind == Kind::Pdf) preview()->showGenerated(path, QCursor::pos(), 2, thumb);
+        else if (kind == Kind::Archive) preview()->showGenerated(path, QCursor::pos(), 3, thumb);
+        else if (kind == Kind::Font) preview()->showGenerated(path, QCursor::pos(), 5, thumb);
+        else preview()->showIcon(path, QCursor::pos());
     }
     void FileView::saveFolderIdx() {
         if (!m_folderPreviewDir.isEmpty() && !m_folderFiles.isEmpty())
@@ -597,7 +604,7 @@ void FileView::refreshFolderFiles() {
     }
     void FileView::showFolderFile() {
         if (m_folderFiles.isEmpty()) {
-            m_preview->showGenerated(m_folderPreviewDir, QCursor::pos(), 1);
+            preview()->showGenerated(m_folderPreviewDir, QCursor::pos(), 1);
             return;
         }
         m_folderIdx = (m_folderIdx % m_folderFiles.size() + m_folderFiles.size())
@@ -627,7 +634,7 @@ void FileView::refreshFolderFiles() {
             fprintf(stderr, "[folder-cycle] %d/%d placeholder %lld ms\n",
                     m_folderIdx + 1, int(m_folderFiles.size()),
                     (long long)dbg.elapsed());
-        m_preview->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
+        preview()->setIndex(m_folderIdx + 1, int(m_folderFiles.size()));
         showPathPreview(p, kindOf(QFileInfo(p).fileName(), false), ph);
         int n = m_folderFiles.size();
         QStringList neighbours;
@@ -636,7 +643,7 @@ void FileView::refreshFolderFiles() {
             if (kindOf(QFileInfo(np).fileName(), false) == Kind::Image)
                 neighbours << np;
         }
-        m_preview->prefetchImages(neighbours);
+        preview()->prefetchImages(neighbours);
     }
     void FileView::showHover() {
         // Shift/Ctrl held = selecting (or focus box drag): never pop
@@ -696,15 +703,15 @@ void FileView::refreshFolderFiles() {
         }
         const Entry &e = m_entries[m_hover];
         // Client area only: preview must not cover the titlebar buttons.
-        m_preview->attachTo(window());
-        m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
-        m_preview->setClipEmb(e.clipEmb);
-        m_preview->setFaceEmbs(e.faceEmbs);
+        preview()->attachTo(window());
+        preview()->setAnchor(QRect(window()->mapToGlobal(QPoint(0, 0)), window()->size()));
+        preview()->setClipEmb(e.clipEmb);
+        preview()->setFaceEmbs(e.faceEmbs);
         if (e.kind == Kind::Dir) {
             // Inner file's info, not the folder entry's.
-            m_preview->setClipEmb({});
-            m_preview->setFaceEmbs({});
-            if (!m_preview->isActive() || m_folderPreviewDir != e.path) {
+            preview()->setClipEmb({});
+            preview()->setFaceEmbs({});
+            if (!preview()->isActive() || m_folderPreviewDir != e.path) {
                 saveFolderIdx();
                 m_folderPreviewDir = e.path;
                 m_folderFiles.clear(); m_folderThumbs.clear();
@@ -721,7 +728,7 @@ void FileView::refreshFolderFiles() {
                 saveFolderIdx();
                 m_folderPreviewDir.clear(); m_folderFiles.clear();
             }
-            m_preview->setIndex(m_hover + 1, int(m_entries.size()));
+            preview()->setIndex(m_hover + 1, int(m_entries.size()));
             QStringList neighbours;
             for (int d : {-2, -1, 1, 2}) {
                 int j = m_hover + d;
@@ -729,15 +736,15 @@ void FileView::refreshFolderFiles() {
                     m_entries[j].kind == Kind::Image)
                     neighbours << m_entries[j].path;
             }
-            m_preview->prefetchImages(neighbours);
-            if (e.kind == Kind::Image) m_preview->showImage(e.path, e.thumb, QCursor::pos());
-            else if (e.kind == Kind::Video) m_preview->showVideo(e.path, QCursor::pos(), e.thumb);
-            else if (e.kind == Kind::Text) m_preview->showGenerated(e.path, QCursor::pos(), 0, e.thumb);
-            else if (e.kind == Kind::Audio) m_preview->showAudio(e.path, e.thumb, QCursor::pos());
-            else if (e.kind == Kind::Pdf) m_preview->showGenerated(e.path, QCursor::pos(), 2, e.thumb);
-            else if (e.kind == Kind::Archive) m_preview->showGenerated(e.path, QCursor::pos(), 3, e.thumb);
-            else if (e.kind == Kind::Font) m_preview->showGenerated(e.path, QCursor::pos(), 5, e.thumb);
-            else m_preview->showIcon(e.path, QCursor::pos());
+            preview()->prefetchImages(neighbours);
+            if (e.kind == Kind::Image) preview()->showImage(e.path, e.thumb, QCursor::pos());
+            else if (e.kind == Kind::Video) preview()->showVideo(e.path, QCursor::pos(), e.thumb);
+            else if (e.kind == Kind::Text) preview()->showGenerated(e.path, QCursor::pos(), 0, e.thumb);
+            else if (e.kind == Kind::Audio) preview()->showAudio(e.path, e.thumb, QCursor::pos());
+            else if (e.kind == Kind::Pdf) preview()->showGenerated(e.path, QCursor::pos(), 2, e.thumb);
+            else if (e.kind == Kind::Archive) preview()->showGenerated(e.path, QCursor::pos(), 3, e.thumb);
+            else if (e.kind == Kind::Font) preview()->showGenerated(e.path, QCursor::pos(), 5, e.thumb);
+            else preview()->showIcon(e.path, QCursor::pos());
         }
     }
     void FileView::closePreviewNow() {
@@ -776,15 +783,15 @@ void FileView::refreshFolderFiles() {
         if (i == m_hover) {
             // Scroll under a stationary cursor: preview may belong
             // to the other pane (crossing fix only covered mouseMove).
-            if (m_preview->isActive() && previewOwner() &&
+            if (preview()->isActive() && previewOwner() &&
                 previewOwner() != this) {
                 if (i >= 0) showHover(); else closeAnyPreview();
-            } else if (!m_preview->isActive() && i >= 0 &&
+            } else if (!preview()->isActive() && i >= 0 &&
                        !m_hoverTimer.isActive())
                 m_hoverTimer.start();
             return;
         }
-        bool wasPreviewing = m_preview->isActive();
+        bool wasPreviewing = preview()->isActive();
         m_hover = i;
         if (m_relatedHeld) computeRelated();
         update();
@@ -800,7 +807,7 @@ void FileView::refreshFolderFiles() {
         // Left/Right while previewing: cycle previews (wrapping), never
         // move the grid selection/focus.
         m_stepClock.restart();
-        if (m_preview) m_preview->noteUserStep();
+        if (m_preview) preview()->noteUserStep();
         // Folder state alone decides: on fresh open m_hover/entries
         // can be reset by the async listing landing after hover,
         // and gating on them silently dropped Left/Right until
@@ -814,8 +821,8 @@ void FileView::refreshFolderFiles() {
                 fprintf(stderr, "[folder-step] idx=%d n=%d delta=%d\n",
                         m_folderIdx, int(m_folderFiles.size()), delta);
             m_folderIdx += delta;
-            m_preview->attachTo(window());
-            m_preview->setAnchor(QRect(window()->mapToGlobal(QPoint(0,0)), window()->size()));
+            preview()->attachTo(window());
+            preview()->setAnchor(QRect(window()->mapToGlobal(QPoint(0,0)), window()->size()));
             showFolderFile();
             return;
             }
@@ -896,15 +903,15 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // closeOwnPreview() no-opped (not owner) and the visible
         // preview then blocked showHover/timer: no preview on this
         // side until the other pane happened to close it.
-        bool foreignPreview = m_preview->isActive() &&
+        bool foreignPreview = preview()->isActive() &&
                               previewOwner() && previewOwner() != this;
         // Follow keyed on the hovered cell, not preview path: a
         // folder preview shows an inner file, so entry path !=
         // preview path and folders never followed the cursor.
-        if (m_preview->isActive() && !foreignPreview && i >= 0 &&
+        if (preview()->isActive() && !foreignPreview && i >= 0 &&
             i == m_hover && previewOwner() == this)
-            m_preview->followCursor(QCursor::pos()); // follow mouse
-        else if (!m_preview->isActive() && i >= 0 && i == m_hover &&
+            preview()->followCursor(QCursor::pos()); // follow mouse
+        else if (!preview()->isActive() && i >= 0 && i == m_hover &&
                  !m_hoverTimer.isActive())
             m_hoverTimer.start(); // preview was closed under us (guard/
                                   // bounds toggle): re-show same cell
@@ -917,12 +924,12 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
             if (m_relatedHeld) computeRelated();
             update();
             m_hoverTimer.stop();
-            bool wasPreviewing = m_preview->isActive();
+            bool wasPreviewing = preview()->isActive();
             if (wasPreviewing && !foreignPreview) {
-                bool sameItem = i >= 0 && m_entries[i].path == m_preview->path();
+                bool sameItem = i >= 0 && m_entries[i].path == preview()->path();
                 if (!sameItem) closeOwnPreview();
             }
-            if (i >= 0 && (foreignPreview || !m_preview->isActive())) {
+            if (i >= 0 && (foreignPreview || !preview()->isActive())) {
                 // Sweeping across items/panes while previewing swaps
                 // instantly; first hover still needs the dwell.
                 if (wasPreviewing) showHover();
@@ -931,8 +938,8 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         }
         // Subtle fade while cursor moving, instant off on stop
         // (same toggle/alpha as scroll fade).
-        if (m_preview->isActive() && previewOwner() == this)
-            m_preview->noteCursorMoving(ev->globalPosition().toPoint());
+        if (preview()->isActive() && previewOwner() == this)
+            preview()->noteCursorMoving(ev->globalPosition().toPoint());
         if ((ev->buttons() & Qt::LeftButton) && m_selected >= 0 &&
             (ev->pos() - m_pressPos).manhattanLength() > 12 && !m_dragging &&
             m_selection.contains(indexAt(m_pressPos))) {
@@ -1009,9 +1016,9 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // Alt+wheel acts on preview (scrub/page/text); plain wheel
         // always scrolls grid, even over a video preview.
         if ((ev->modifiers() & Qt::AltModifier) &&
-            m_preview->isActive()) {
+            preview()->isActive()) {
             int dy = wheelScrubDelta(ev);
-            m_preview->altWheel(dy,
+            preview()->altWheel(dy,
                                 ev->modifiers() & Qt::ShiftModifier);
             ev->accept();
             return;
@@ -1044,7 +1051,8 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // Cols changed (splitter/parent switch): keep top item,
         // not pixel offset -- same pixels, different row = pop.
         int newCols = m_grid ? cols() : 1;
-        if (m_grid && m_lastCols > 0 && newCols != m_lastCols &&
+        if (m_grid && m_lastCols > 0 &&
+            (newCols != m_lastCols || cellH() != m_lastCellH) &&
             m_offset > 0 && !m_entries.isEmpty() && m_lastCellH > 0) {
             int row = qMax(0, (m_offset - barHeight() - 2) /
                                   m_lastCellH);
@@ -1144,7 +1152,7 @@ void FileView::revalidate() {
     void FileView::keyPressEvent(QKeyEvent *ev) {
         if ((ev->key() == Qt::Key_Shift || ev->key() == Qt::Key_Control) &&
             !(ev->modifiers() & Qt::AltModifier) &&
-            !m_preview->isActive()) {
+            !preview()->isActive()) {
             m_hoverTimer.stop();
             closeOwnPreview();
         }
@@ -1161,18 +1169,18 @@ void FileView::revalidate() {
             update();
             requestVisibleThumbs();
         };
-        if (!m_preview->isActive() &&
+        if (!preview()->isActive() &&
             (ev->key() == Qt::Key_Right || ev->key() == Qt::Key_Left ||
              ev->key() == Qt::Key_Up || ev->key() == Qt::Key_Down) &&
             previewKey(ev->key()))
             return;
-        if (m_preview->isActive()) {
+        if (preview()->isActive()) {
             if (ev->key() == Qt::Key_Escape) { closeOwnPreview(); return; }
             // Space always focuses (video controls live there), even mid-preview
             if (ev->key() == Qt::Key_M &&
                 (ev->modifiers() & Qt::AltModifier) &&
-                m_preview->isVideo()) {
-                m_preview->toggleMute(); return;
+                preview()->isVideo()) {
+                preview()->toggleMute(); return;
             }
             if (ev->key() == Qt::Key_Right) { stepHover(1); return; }
             if (ev->key() == Qt::Key_Left) { stepHover(-1); return; }
@@ -1180,10 +1188,10 @@ void FileView::revalidate() {
                 if (ev->key() == Qt::Key_Up) { stepHover(-10); return; }
                 if (ev->key() == Qt::Key_Down) { stepHover(10); return; }
             }
-            if (ev->key() == Qt::Key_P) { m_preview->toggleInfo(); return; }
+            if (ev->key() == Qt::Key_P) { preview()->toggleInfo(); return; }
             if (ev->key() == Qt::Key_Q || ev->key() == Qt::Key_W ||
                 ev->key() == Qt::Key_E || ev->key() == Qt::Key_I) {
-                m_preview->transformPreview(ev->key()); return;
+                preview()->transformPreview(ev->key()); return;
             }
         }
         switch (ev->key()) {
@@ -1348,10 +1356,13 @@ void FileView::pinTo(const Entry &e, const QString &board) {
             (e.kind == Kind::Image || e.kind == Kind::Video)) {
             menu.addAction("👤 Force Face Test", this, [this, e] {
                 QString dir = m_dir, path = e.path, name = e.name;
-                qint64 mtime = e.mtime, size = e.size; Kind kind = e.kind;
+                Kind kind = e.kind;
                 emit status("Face test " + name + " … models " +
                             (Embed::faceModelsAvailable() ? "present" : "MISSING"));
-                runGlobal([this, dir, path, name, mtime, size, kind] {
+                runGlobal([this, dir, path, name, kind] {
+                    QFileInfo fi(path); // names-first: e.mtime/size may be 0
+                    qint64 mtime = fi.lastModified().toSecsSinceEpoch();
+                    qint64 size = fi.size();
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, 768) : makeVideoPoster(path);
                     auto faces = img.isNull() ? QVector<Embed::Face>()
@@ -1383,10 +1394,12 @@ void FileView::pinTo(const Entry &e, const QString &board) {
             menu.addAction("🧠 Force Re-index (tags)", this, [this, e] {
                 // Single file only, regardless of the indexing toggle.
                 QString dir = m_dir, path = e.path, name = e.name;
-                qint64 mtime = e.mtime, size = e.size;
                 Kind kind = e.kind;
                 emit status("Re-indexing " + name + " …");
-                runGlobal([this, dir, path, name, mtime, size, kind] {
+                runGlobal([this, dir, path, name, kind] {
+                    QFileInfo fi(path);
+                    qint64 mtime = fi.lastModified().toSecsSinceEpoch();
+                    qint64 size = fi.size();
                     QImage img = kind == Kind::Image
                         ? decodeImage(path, g_indexDecodeSize.load())
                         : makeVideoPoster(path);
@@ -1449,14 +1462,14 @@ void FileView::pinTo(const Entry &e, const QString &board) {
         menu.addAction("Copy Path", this, [e] { QGuiApplication::clipboard()->setText(e.path); });
         menu.addSeparator();
         menu.addAction("Properties\tP", this, [this] {
-            if (!g_previewInfo) m_preview->toggleInfo();
+            if (!g_previewInfo) preview()->toggleInfo();
             m_hover = m_selected;
             showHover();
         });
         m_menuOpen = true;
-        m_preview->setMenuDim(true); // preview stays, translucent
+        preview()->setMenuDim(true); // preview stays, translucent
         menu.exec(globalPos);
-        m_preview->setMenuDim(false);
+        preview()->setMenuDim(false);
         m_menuOpen = false;
     }
     void FileView::renameSelected() {
@@ -2317,8 +2330,10 @@ void FileView::deepFaceScanVideos() {
                         fb.append(reinterpret_cast<const char *>(&h), 2);
                     }
                 }
-                PreviewPack::appendAsyncTo(dir, ".face.pack", e.name,
-                                           e.mtime, e.size, fb);
+                QFileInfo vfi(e.path);
+                PreviewPack::appendAsyncTo(
+                    dir, ".face.pack", e.name,
+                    vfi.lastModified().toSecsSinceEpoch(), vfi.size(), fb);
                 ++done;
                 QMetaObject::invokeMethod(this, [this, e, embs, frames, done, total = videos.size()] {
                     for (auto *list : {&m_entries, &m_baseEntries})
@@ -2530,6 +2545,8 @@ bool FileView::selectPath(const QString &path) {
         if (m_entries.isEmpty()) { // listing not landed yet
             m_pendingAnchor = a;
             m_hasPendingAnchor = true;
+            m_pendingAnchorDir = !m_loadingDir.isEmpty() ? m_loadingDir
+                                                         : m_dir;
             m_offset = a.offset;
             return;
         }
@@ -2580,7 +2597,7 @@ bool FileView::selectPath(const QString &path) {
     }
     QString FileView::trashOrig(const QString &p) { return trashOriginalPath(p); }
     void FileView::focusHovered(bool unionSplit) {
-        if (m_preview->isActive() && !m_folderPreviewDir.isEmpty() &&
+        if (preview()->isActive() && !m_folderPreviewDir.isEmpty() &&
             !m_folderFiles.isEmpty()) {
             int fi2 = (m_folderIdx % m_folderFiles.size() +
                        m_folderFiles.size()) % m_folderFiles.size();
@@ -2620,7 +2637,7 @@ bool FileView::selectPath(const QString &path) {
     bool FileView::previewKey(int key, Qt::KeyboardModifiers mods) {
         bool arrow = key == Qt::Key_Right || key == Qt::Key_Left ||
                      key == Qt::Key_Up || key == Qt::Key_Down;
-        if (!m_preview->isActive()) {
+        if (!preview()->isActive()) {
             // Arrow during hover dwell/decode on a folder: show
             // now and apply the step, never drop the key.
             if (!arrow || m_hover < 0 || m_hover >= m_entries.size() ||
@@ -2628,7 +2645,7 @@ bool FileView::selectPath(const QString &path) {
                 return false;
             m_hoverTimer.stop();
             showHover();
-            if (!m_preview->isActive()) return false;
+            if (!preview()->isActive()) return false;
         }
         if (previewOwner() != this) return false;
         if (key == Qt::Key_Space) {
@@ -2640,21 +2657,21 @@ bool FileView::selectPath(const QString &path) {
             if (key == Qt::Key_Up) { stepHover(-10); return true; }
             if (key == Qt::Key_Down) { stepHover(10); return true; }
         }
-        if (key == Qt::Key_Escape) { m_preview->closePreview(); return true; }
-        if (key == Qt::Key_P) { m_preview->toggleInfo(); return true; }
+        if (key == Qt::Key_Escape) { preview()->closePreview(); return true; }
+        if (key == Qt::Key_P) { preview()->toggleInfo(); return true; }
         if (key == Qt::Key_Q || key == Qt::Key_W || key == Qt::Key_E || key == Qt::Key_I) {
-            m_preview->transformPreview(key); return true;
+            preview()->transformPreview(key); return true;
         }
         if (key == Qt::Key_M && (mods & Qt::AltModifier) &&
-            m_preview->isVideo()) {
-            m_preview->toggleMute(); return true;
+            preview()->isVideo()) {
+            preview()->toggleMute(); return true;
         }
         // [ ] scrub fallback (KWin eats Alt+wheel for opacity on
         // some setups); { } = Shift, bigger step.
-        if (key == Qt::Key_BracketLeft) { m_preview->altWheel(120, false); return true; }
-        if (key == Qt::Key_BracketRight) { m_preview->altWheel(-120, false); return true; }
-        if (key == Qt::Key_BraceLeft) { m_preview->altWheel(120, true); return true; }
-        if (key == Qt::Key_BraceRight) { m_preview->altWheel(-120, true); return true; }
+        if (key == Qt::Key_BracketLeft) { preview()->altWheel(120, false); return true; }
+        if (key == Qt::Key_BracketRight) { preview()->altWheel(-120, false); return true; }
+        if (key == Qt::Key_BraceLeft) { preview()->altWheel(120, true); return true; }
+        if (key == Qt::Key_BraceRight) { preview()->altWheel(-120, true); return true; }
         return false;
     }
     void FileView::decPending(std::atomic<int> &c) {
