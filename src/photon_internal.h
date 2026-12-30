@@ -2183,8 +2183,11 @@ public:
     void setRoot(QWidget *r) {
         if (root && root != r) {
             layout()->removeWidget(root);
-            if (!r || !root->isAncestorOf(r) &&
-                           !r->isAncestorOf(root)) {
+            // Hide old root only if new root is null or unrelated;
+            // if one contains the other (split/collapse), the old
+            // root is still part of the live tree.
+            if (!r || (!root->isAncestorOf(r) &&
+                       !r->isAncestorOf(root))) {
                 root->setParent(this);
                 root->hide();
             }
