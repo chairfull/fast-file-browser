@@ -673,6 +673,7 @@
                             textTheme->currentIndex() == 1 ? "Dark"
                             : textTheme->currentIndex() == 2 ? "Light" : "Auto");
                 g_thumbSmooth = smooth->isChecked();
+                refreshWorkerConfig();
                 m_showSize = showSize->isChecked();
                 st.setValue("showSize", m_showSize);
                 forEachView([this](FileView *fv) { fv->setShowSize(m_showSize); });
@@ -758,6 +759,7 @@
             settings.setValue("dinoVariant", dinoVariant());
             g_ocrMode = ocrMode->currentIndex();
             settings.setValue("ocrMode", g_ocrMode.load());
+            refreshWorkerConfig();
             if (view()) view()->queueEmbeddings();
         });
         edit->addAction("👤 Deep Face Scan Videos (idle)", this, [this] {

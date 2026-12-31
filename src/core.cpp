@@ -1,5 +1,18 @@
 #include "photon_internal.h"
 
+std::atomic<int> g_thumbSize{168}, g_thumbQuality{75}, g_thumbFormat{0}, g_textDark{-1}, g_indexThreads{3};
+void refreshWorkerConfig() {
+    QSettings &st = appSettings();
+    g_thumbSize.store(st.value("thumbSize", 168).toInt());
+    g_thumbQuality.store(st.value("thumbQuality", 75).toInt());
+    QString fmt = st.value("thumbFormat", "WEBP").toString();
+    g_thumbFormat.store(fmt == "JPEG" ? 1 : fmt == "PNG" ? 2 : 0);
+    QString mode = st.value("textPreviewTheme", "Auto").toString();
+    QString theme = st.value("theme", "System").toString();
+    g_textDark.store(mode == "Dark" || (mode != "Light" && theme == "Dark") ? 1
+                     : mode == "Light" || theme == "Light" ? 0 : -1);
+    g_indexThreads.store(st.value("indexThreads", 3).toInt());
+}
 QSettings &appSettings() {
     static QSettings *s = [] {
         auto *v = new PhotonSettings;
@@ -331,6 +344,8 @@ QMenu *folderColourMenu(QWidget *parent, const QString &path,
 // choice (true=enable, false=disable after toggling) and is migrated
 // verbatim, while an absent old value means "never chose" -> default on.
 bool folderIndexingAllowed(const QString &dir) {
+    static QRecursiveMutex settingsMutex;
+    QMutexLocker settingsLock(&settingsMutex);
     QSettings &settings = appSettings();
     // Recursive: nearest explicit ancestor wins, so marking a folder
     // indexes its children (present and future) too.
@@ -587,34 +602,46 @@ QString humanSize(qint64 n) {
 // replaced pack never serves bytes through a stale descriptor; compaction
 // clears it explicitly (it can shrink back to a previously seen size).
 QMutex &packFdMutex() { static QMutex m; return m; }
-QHash<QString, int> &packFdCache() { static QHash<QString, int> c; return c; }
+QHash<QString, QSharedPointer<int>> &packFdCache() { static QHash<QString, QSharedPointer<int>> c; return c; }
 QStringList &packFdOrder() { static QStringList o; return o; }
 void clearPackFdCache() {
     QMutexLocker lock(&packFdMutex());
-    for (int fd : packFdCache()) ::close(fd);
-    packFdCache().clear(); packFdOrder().clear();
+    packFdCache().clear(); packFdOrder().clear(); // refcounted: in-flight preads keep fd
 }
 QByteArray packPread(const QString &path, qint64 fileSize, qint64 offset, quint32 len) {
     if (len == 0) return {};
     const QString key = path + QChar(0x1f) + QString::number(fileSize);
-    int fd = -1;
+    QSharedPointer<int> holder;
     {
         QMutexLocker lock(&packFdMutex());
         auto it = packFdCache().find(key);
+        // Generation check: same path+size but replaced inode
+        // (compaction/external) must not serve stale bytes.
+        struct stat pst{};
+        bool pathOk = ::stat(QFile::encodeName(path).constData(), &pst) == 0;
+        if (it != packFdCache().end() && pathOk) {
+            struct stat fst{};
+            if (::fstat(*it.value(), &fst) != 0 || fst.st_ino != pst.st_ino ||
+                fst.st_dev != pst.st_dev || qint64(fst.st_size) < offset + len) {
+                packFdCache().erase(it); packFdOrder().removeAll(key);
+                it = packFdCache().end();
+            }
+        }
         if (it != packFdCache().end()) {
-            fd = it.value();
+            holder = it.value();
             packFdOrder().removeAll(key); packFdOrder().append(key);
         } else {
-            fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
-            if (fd < 0) return {};
+            int raw = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC);
+            if (raw < 0) return {};
+            holder = QSharedPointer<int>(new int(raw), [](int *p) { ::close(*p); delete p; });
             while (packFdCache().size() >= 64 && !packFdOrder().isEmpty()) {
                 const QString old = packFdOrder().takeFirst();
-                auto oit = packFdCache().find(old);
-                if (oit != packFdCache().end()) { ::close(oit.value()); packFdCache().erase(oit); }
+                packFdCache().remove(old); // refcount keeps in-flight fd alive
             }
-            packFdCache().insert(key, fd); packFdOrder().append(key);
+            packFdCache().insert(key, holder); packFdOrder().append(key);
         }
     }
+    int fd = *holder;
     QByteArray out(int(len), Qt::Uninitialized);
     qint64 done = 0;
     while (done < len) {
@@ -894,10 +921,16 @@ void PreviewPack::parsePackFile(const QString &path, bool typed, const QString &
             return ::stat(QFile::encodeName(path).constData(), &st) == 0
                        ? qint64(st.st_size) : qint64(0);
         };
+        auto stampOf = [](const QString &path) {
+            struct stat st{};
+            if (::stat(QFile::encodeName(path).constData(), &st) != 0) return QString("0");
+            return QString("%1:%2:%3").arg(qint64(st.st_size))
+                .arg(quint64(st.st_ino)).arg(qint64(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec);
+        };
         const qint64 packSize = sizeOf(filePath());
-        QString stampKey = QString::number(packSize);
+        QString stampKey = stampOf(filePath());
         for (const auto &lp : legacyPacks())
-            stampKey += QChar(0x1f) + QString::number(sizeOf(dir + "/" + lp.second));
+            stampKey += QChar(0x1f) + stampOf(dir + "/" + lp.second);
         {
             QMutexLocker clock(&packCacheMutex());
             auto it = packIndexCache().find(d);
@@ -1752,14 +1785,12 @@ QImage makeFontThumb(const QString &path, QSize size, bool sample) {
     return img;
 }
 bool textPreviewDark() {
-    QSettings &st = appSettings();
-    QString mode = st.value("textPreviewTheme", "Auto").toString();
-    if (mode == "Dark") return true;
-    if (mode == "Light") return false;
-    QString theme = st.value("theme", "System").toString();
-    if (theme == "Dark") return true;
-    if (theme == "Light") return false;
-    return qApp->palette().color(QPalette::Window).lightness() < 128;
+    int v = g_textDark.load();
+    if (v >= 0) return v;
+    // Auto/System: palette is GUI state; workers use snapshot -1
+    // resolved on GUI at refresh time if possible.
+    return QThread::currentThread() == qApp->thread() &&
+           qApp->palette().color(QPalette::Window).lightness() < 128;
 }
 QImage makeTextThumb(const QString &path, QSize size, int firstLine) {
     QFile f(path);
@@ -1943,16 +1974,7 @@ QImage makeFolderThumb(const QString &path, int cells, QSize size, const std::at
     }
     return out;
 }
-std::atomic<int> g_thumbSize{-1};
-int thumbSizeSetting() {
-    // Read per thumb key/decode: cache, refreshed by settings dialog.
-    int v = g_thumbSize.load();
-    if (v < 0) {
-        v = appSettings().value("thumbSize", 168).toInt();
-        g_thumbSize.store(v);
-    }
-    return v;
-}
+int thumbSizeSetting() { return g_thumbSize.load(); }
 bool hasRealAlpha(const QImage &img) {
     if (img.isNull() || !img.hasAlphaChannel()) return false;
     QImage a = img.format() == QImage::Format_ARGB32 ? img
@@ -1987,9 +2009,8 @@ bool sourceMayHaveAlpha(const QString &path) {
     return true; // gif/svg/tif/avif/jxl/heic/kra/...
 }
 QByteArray toJpeg(const QImage &img) {
-    QSettings &st = appSettings();
-    QString fmt = st.value("thumbFormat", "WEBP").toString();
-    int quality = st.value("thumbQuality", 75).toInt();
+    QString fmt = g_thumbFormat.load() == 1 ? "JPEG" : g_thumbFormat.load() == 2 ? "PNG" : "WEBP";
+    int quality = g_thumbQuality.load();
     QByteArray b; QBuffer buf(&b); buf.open(QIODevice::WriteOnly);
     // Real alpha always PNG: WebP save may be absent (fallback JPEG
     // flattened alpha) or drop alpha -- cached icons lost transparency.

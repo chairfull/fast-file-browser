@@ -321,7 +321,7 @@ struct PackRecord {
     qint64 fileSize = -1;
 };
 QMutex &packFdMutex();
-QHash<QString, int> &packFdCache();
+QHash<QString, QSharedPointer<int>> &packFdCache();
 QStringList &packFdOrder();
 void clearPackFdCache();
 QByteArray packPread(const QString &path, qint64 fileSize, qint64 offset, quint32 len);
@@ -504,6 +504,8 @@ QByteArray toJpeg(const QImage &img);
 QImage makeFolderThumb(const QString &path, int cells = 2, QSize size = QSize(150, 118),
                               const std::atomic<quint64> *cancelGen = nullptr, quint64 gen = 0);
 extern std::atomic<int> g_thumbSize;
+extern std::atomic<int> g_thumbQuality, g_thumbFormat, g_textDark, g_indexThreads;
+void refreshWorkerConfig(); // GUI thread only: snapshot QSettings for workers
 bool hasRealAlpha(const QImage &img);
 bool sourceMayHaveAlpha(const QString &path);
 int scoreMatchToken(const QString &nameLower, const QString &pathLower,

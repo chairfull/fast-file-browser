@@ -7,7 +7,6 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QMutex>
-#include <QSettings>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <dlfcn.h>
@@ -137,7 +136,7 @@ static OrtSession *session(OrtSession *&slot, const QString &file) {
     // Silence ORT graph warnings (old SFace exporter initializers etc).
     if (g_api->SetSessionLogSeverityLevel)
         ignoreStatus(g_api->SetSessionLogSeverityLevel(opts, 3)); // ERROR
-    int threads = QSettings("photon", "photon").value("indexThreads", 3).toInt();
+    int threads = g_indexThreads.load();
     ignoreStatus(g_api->SetIntraOpNumThreads(opts, threads)); // 0 = all cores
     ignoreStatus(g_api->SetInterOpNumThreads(opts, 1));
     // RSS was ~2GB: ORT arenas hoard. Trade tiny speed for memory.

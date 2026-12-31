@@ -245,6 +245,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         return menu;
     }
     MainWindow::MainWindow(const QString &startDir) {
+        refreshWorkerConfig();
         setWindowTitle("Photon");
         resize(1280, 820);
         QSettings &settings = appSettings();

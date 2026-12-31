@@ -3,6 +3,8 @@
 #include <QVector>
 #include <QImage>
 #include <QRectF>
+#include <atomic>
+extern std::atomic<int> g_indexThreads;
 
 // Local image/text embeddings (DINOv2 + MobileCLIP2-S0) via dlopen'd
 // onnxruntime. Everything degrades gracefully when models/lib are absent.
