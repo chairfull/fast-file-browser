@@ -25,6 +25,36 @@
         ensureFocusOverlay()->openFocus(e);
     }
     FocusOverlay *MainWindow::focusOverlay() const { return m_focus; }
+    QuickEditOverlay *MainWindow::ensureQuickEdit() {
+        if (!m_quickEdit) {
+            m_quickEdit = new QuickEditOverlay(this);
+            connect(m_quickEdit, &QuickEditOverlay::closed, this,
+                    [this](const QString &dup, bool kept) {
+                        updatePills();
+                        QString dir = QFileInfo(dup).absolutePath();
+                        forEachView([&](FileView *fv) {
+                            if (fv->dir() == dir) fv->refresh();
+                        });
+                        if (view()) view()->setFocus();
+                        if (!kept) return;
+                        // Listing reloads async: select the
+                        // duplicate once it lands.
+                        QPointer<FileView> v = view();
+                        auto *timer = new QTimer(this);
+                        int tries = 0;
+                        connect(timer, &QTimer::timeout, this,
+                                [timer, v, dup, tries]() mutable {
+                                    if (!v || v->selectPath(dup) ||
+                                        ++tries > 40) {
+                                        timer->stop();
+                                        timer->deleteLater();
+                                    }
+                                });
+                        timer->start(100);
+                    });
+        }
+        return m_quickEdit;
+    }
     // Palette above its button, clamped inside the app window
     // (button sits at the pane's right edge: unclamped it stuck
     // out of the window/screen and got cut off).

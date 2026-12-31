@@ -9,6 +9,7 @@ Hover = full preview. Video plays. Alt+wheel scrubs.
 ![hover](docs/hover.png)
 
 Space = focus. Zoom, pan, flip, rotate.
+Ctrl+D = duplicate image + quick edit (crop, flip, annotate, pixelise/blur).
 
 ![focus](docs/focus.png)
 

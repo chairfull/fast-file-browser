@@ -44,6 +44,11 @@
             v->closePreviewIfAny();
             ensureFocusOverlay()->openFocus(e);
         });
+        connect(v, &FileView::quickEditRequested, this,
+                [this, v](const Entry &e) {
+                    v->closePreviewIfAny();
+                    ensureQuickEdit()->openEdit(e);
+                });
         connect(v, &FileView::focusMultiRequested, this,
                 [this, v](const QVector<Entry> &entries, bool unionSplit) {
             v->closePreviewIfAny();

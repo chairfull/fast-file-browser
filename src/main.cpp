@@ -154,6 +154,28 @@ int main(int argc, char **argv) {
             QApplication::quit();
         });
     }
+    if (args.contains("--quickedit-shot")) {
+        int i = args.indexOf("--quickedit-shot");
+        QString file = QFileInfo(args.value(i + 1)).absoluteFilePath();
+        QString out = args.value(i + 2);
+        QTimer::singleShot(1200, &win, [&win, file] {
+            Entry e; e.path = file;
+            e.name = QFileInfo(file).fileName();
+            e.kind = Kind::Image;
+            win.ensureQuickEdit()->openEdit(e);
+        });
+        QTimer::singleShot(2200, &app, [&win, &app, out] {
+            win.grab().save(out);
+            // Second shot: crop tool with handles.
+            auto *qe = win.ensureQuickEdit();
+            qe->setCropForTest(QRect(40, 40, 400, 300));
+            QTimer::singleShot(300, &app, [&win, out] {
+                win.grab().save(out + ".crop.png");
+                printf("quickedit shots saved: %s\n", qPrintable(out));
+                QApplication::quit();
+            });
+        });
+    }
     if (args.contains("--screenshot")) {
         int i = args.indexOf("--screenshot");
         QString out = args.value(i + 1, "photon.png");

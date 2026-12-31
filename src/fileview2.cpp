@@ -1220,6 +1220,20 @@ void FileView::revalidate() {
                 update();
             } else typeAhead(ev->text());
             break;
+        case Qt::Key_D:
+            if (ev->modifiers() & Qt::ControlModifier) {
+                if (m_selected >= 0 && m_selected < m_entries.size()) {
+                    const Entry &e = m_entries[m_selected];
+                    if (e.kind == Kind::Image && !e.isDir &&
+                        !isInTrash(m_dir)) {
+                        closeOwnPreview();
+                        emit quickEditRequested(e);
+                    } else {
+                        emit status("Ctrl+D: images only");
+                    }
+                }
+            } else typeAhead(ev->text());
+            break;
         case Qt::Key_C:
             if (ev->modifiers() & Qt::ControlModifier) copySelected(false);
             else typeAhead(ev->text());
@@ -1447,6 +1461,9 @@ void FileView::pinTo(const Entry &e, const QString &board) {
         }
         menu.addAction("👤 Auto Face Sort", this, [this] { autoFaceSort(); });
         menu.addSeparator();
+        if (e.kind == Kind::Image && !isInTrash(m_dir))
+            menu.addAction("Duplicate + Edit\tCtrl+D", this,
+                           [this, e] { emit quickEditRequested(e); });
         menu.addAction("Copy\tCtrl+C", this, [this] { copySelected(false); });
         menu.addAction("Cut\tCtrl+X", this, [this] { copySelected(true); });
         menu.addAction("Paste\tCtrl+V", this, [this] { pasteHere(); });

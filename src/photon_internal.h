@@ -177,6 +177,7 @@ class ColorPopup;
 class PhotonHighlighter;
 class MultiFocusCanvas;
 class FocusOverlay;
+class QuickEditOverlay;
 class MainWindow;
 
 struct PhotonSettings : QSettings {
@@ -1249,6 +1250,7 @@ signals:
     void hiddenChanged();
     void status(const QString &text);
     void focusRequested(const Entry &e);
+    void quickEditRequested(const Entry &e);
     void focusMultiRequested(const QVector<Entry> &entries, bool unionSplit);
     void openInNewTab(const QString &path);
     void similarityChanged(const QString &path, const QPixmap &thumb);
@@ -2131,6 +2133,97 @@ private:
     quint64 m_svgGen = 0;
     QTimer *m_svgTimer = nullptr;
 };
+// Ctrl+D: duplicate an image, quick-edit the copy. Modelled on
+// FocusOverlay (blurred backdrop, wheel zoom, drag pan) with a
+// toolbar. One pending op at a time (crop/flip/annotate/box);
+// Apply bakes it onto the undo stack, Done saves the duplicate,
+// Discard deletes it. Images only; video later.
+class QuickEditOverlay : public QWidget {
+    Q_OBJECT
+public:
+    explicit QuickEditOverlay(QWidget *p = nullptr);
+    void openEdit(const Entry &e);
+    bool isOpen() const { return isVisible(); }
+    // Test hooks / pure helpers.
+    static QString duplicatePathFor(const QString &src);
+    static QImage pixeliseRegion(QImage img, QRect r, int block);
+    static QImage blurRegion(QImage img, QRect r, int radius);
+    bool loadedForTest() const { return !m_img.isNull(); }
+    QString dupPathForTest() const { return m_dupPath; }
+    QSize imageSizeForTest() const { return m_img.size(); }
+    int undoDepthForTest() const { return m_pos; }
+    void setCropForTest(QRect r);
+    void applyForTest() { applyPending(); }
+    void undoForTest() { undo(); }
+    void redoForTest() { redo(); }
+    void flipForTest(bool horiz);
+    void boxForTest(QRect r, bool blur, int amount);
+    void strokeForTest(QVector<QPointF> pts);
+    void doneForTest() { finish(true); }
+    void discardForTest() { finish(false); }
+signals:
+    void closed(const QString &dupPath, bool kept);
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void mousePressEvent(QMouseEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
+    void mouseReleaseEvent(QMouseEvent *e) override;
+    void wheelEvent(QWheelEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    void resizeEvent(QResizeEvent *) override;
+private:
+    enum class Tool { Pan, Crop, Draw, Text, Box };
+    struct TextItem { QPointF pos; QString text; };
+    void setTool(Tool t);
+    void refreshBar();
+    bool hasPending() const;
+    void cancelPending();
+    void applyPending();
+    void pushHistory(QImage img);
+    void undo();
+    void redo();
+    void finish(bool keep);
+    void updateBoxPreview();
+    QRectF shownRect() const; // image rect in overlay coords
+    QPointF toImage(QPointF screen) const;
+    QPointF toScreen(QPointF image) const;
+    int cropHandleAt(QPointF screen) const; // 0-7, 8=inside, -1
+    QWidget *m_bar = nullptr, *m_row2 = nullptr;
+    QLabel *m_title = nullptr, *m_zoomLabel = nullptr;
+    QLabel *m_sliderLabel = nullptr;
+    QSlider *m_slider = nullptr;
+    QVector<QPushButton *> m_toolBtns;
+    QVector<QWidget *> m_drawWidgets, m_boxWidgets;
+    QPushButton *m_applyBtn = nullptr, *m_cancelBtn = nullptr;
+    QPushButton *m_undoBtn = nullptr, *m_redoBtn = nullptr;
+    QPushButton *m_doneBtn = nullptr, *m_discardBtn = nullptr;
+    QPushButton *m_pixelBtn = nullptr, *m_blurBtn = nullptr;
+    QString m_srcPath, m_dupPath;
+    bool m_copied = false; // dup file exists on disk already
+    QImage m_img;
+    QVector<QImage> m_history;
+    int m_pos = 0, m_dropped = 0;
+    QPixmap m_backdrop;
+    double m_zoom = 1.0;
+    QPointF m_pan;
+    Tool m_tool = Tool::Pan;
+    // Pending op (exactly one kind live at a time).
+    QRectF m_crop;                 // image coords, Crop tool
+    bool m_flipH = false, m_flipV = false;
+    QVector<QVector<QPointF>> m_strokes;
+    QVector<TextItem> m_texts;
+    QRectF m_box;                  // image coords, Box tool
+    bool m_boxBlur = false;
+    QImage m_boxPreview;           // effected region only
+    QColor m_penColor = QColor(255, 60, 60);
+    int m_penSize = 6;
+    // Drag state.
+    bool m_dragging = false, m_panning = false, m_drawing = false;
+    int m_cropDrag = -1;
+    QPointF m_dragStart, m_panStart, m_cropStart;
+    quint64 m_loadGen = 0;
+    bool m_loading = false, m_discardOnLoad = false;
+};
 // Drag-a-tab snap segments: blue edge zones over the panes.
 // Zone: 0 left, 1 right, 2 top, 3 bottom, -1 none.
 class SnapOverlay : public QWidget {
@@ -2516,6 +2609,7 @@ public:
     FocusOverlay *ensureFocusOverlay();
     void focusFile(const QString &path);
     FocusOverlay *focusOverlay() const;
+    QuickEditOverlay *ensureQuickEdit();
     ColorPopup *ensureColorPopup();
     TerminalPanel *ensureTerminal();
     void showColorPopup(QWidget *anchor);
@@ -2623,6 +2717,7 @@ private:
     FileView *m_dummyView = nullptr;
     FileView *m_activeView = nullptr;
     FocusOverlay *m_focus = nullptr;
+    QuickEditOverlay *m_quickEdit = nullptr;
     QPoint m_tabDragStart;
     int m_tabDragIndex = -1;
     QTabWidget *m_tabDragSource = nullptr;

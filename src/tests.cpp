@@ -4813,6 +4813,109 @@ int runTransferTests() {
         }
     }
 
+    // Ctrl+D quick editor: duplicate, crop/flip/box/annotate
+    // apply + undo/redo, Done saves duplicate only, Discard
+    // deletes it, gif converts to png duplicate.
+    {
+        auto pumpQ = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (pred()) return true;
+                QThread::msleep(5);
+            }
+            return pred();
+        };
+        QString qd = tmp.path() + "/quickedit";
+        QDir().mkpath(qd);
+        QImage src(400, 300, QImage::Format_RGB32);
+        src.fill(QColor(30, 90, 160));
+        for (int y = 0; y < 300; ++y)
+            for (int x = 200; x < 400; ++x)
+                src.setPixelColor(x, y, QColor(220, 40, 40));
+        src.save(qd + "/pic.png");
+        QByteArray srcBytes;
+        { QFile f(qd + "/pic.png"); f.open(QIODevice::ReadOnly);
+          srcBytes = f.readAll(); }
+        check(QuickEditOverlay::duplicatePathFor(qd + "/pic.png") ==
+                  qd + "/pic (2).png",
+              "quickedit duplicate naming");
+        check(QuickEditOverlay::duplicatePathFor(qd + "/anim.gif") ==
+                  qd + "/anim (2).png",
+              "quickedit gif duplicate is png");
+        QWidget host; host.resize(1200, 800); host.show();
+        QuickEditOverlay qe(&host);
+        qe.resize(1200, 800);
+        Entry e; e.path = qd + "/pic.png"; e.name = "pic.png";
+        e.kind = Kind::Image;
+        qe.openEdit(e);
+        bool loaded = pumpQ([&] { return qe.loadedForTest(); }, 5000);
+        QString dup = qe.dupPathForTest();
+        check(loaded && dup == qd + "/pic (2).png" &&
+                  QFile::exists(dup) &&
+                  qe.imageSizeForTest() == QSize(400, 300),
+              "quickedit duplicate created + loaded");
+        qe.setCropForTest(QRect(50, 50, 200, 100));
+        qe.applyForTest();
+        check(qe.imageSizeForTest() == QSize(200, 100) &&
+                  qe.undoDepthForTest() == 1,
+              "quickedit crop apply");
+        qe.undoForTest();
+        check(qe.imageSizeForTest() == QSize(400, 300),
+              "quickedit undo crop");
+        qe.redoForTest();
+        check(qe.imageSizeForTest() == QSize(200, 100),
+              "quickedit redo crop");
+        qe.undoForTest();
+        qe.flipForTest(true);
+        qe.applyForTest();
+        check(qe.imageSizeForTest() == QSize(400, 300),
+              "quickedit flip apply keeps size");
+        qe.boxForTest(QRect(0, 0, 100, 100), false, 16);
+        qe.applyForTest();
+        qe.boxForTest(QRect(300, 200, 100, 100), true, 12);
+        qe.applyForTest();
+        qe.strokeForTest({QPointF(10, 10), QPointF(390, 290)});
+        qe.applyForTest();
+        check(qe.undoDepthForTest() == 4,
+              "quickedit pixelise+blur+annotate stack");
+        qe.doneForTest();
+        QImage saved(dup);
+        QByteArray afterBytes;
+        { QFile f(qd + "/pic.png"); f.open(QIODevice::ReadOnly);
+          afterBytes = f.readAll(); }
+        check(!qe.isOpen() && saved.size() == QSize(400, 300) &&
+                  afterBytes == srcBytes,
+              "quickedit Done saves duplicate, original untouched");
+        // Discard deletes the duplicate, original stays.
+        qe.openEdit(e);
+        pumpQ([&] { return qe.loadedForTest(); }, 5000);
+        QString dup2 = qe.dupPathForTest();
+        check(dup2 == qd + "/pic (3).png" && QFile::exists(dup2),
+              "quickedit second duplicate numbered");
+        qe.discardForTest();
+        check(!QFile::exists(dup2) && QFile::exists(qd + "/pic.png"),
+              "quickedit Discard deletes duplicate only");
+        // Pure region helpers actually change pixels.
+        QImage noisy(64, 64, QImage::Format_RGB32);
+        for (int y = 0; y < 64; ++y)
+            for (int x = 0; x < 64; ++x)
+                noisy.setPixelColor(x, y, (x + y) % 2 ? Qt::white
+                                                      : Qt::black);
+        QImage pix = QuickEditOverlay::pixeliseRegion(
+            noisy, QRect(0, 0, 64, 64), 16);
+        QImage blr = QuickEditOverlay::blurRegion(
+            noisy, QRect(0, 0, 64, 64), 8);
+        auto midGrey = [](const QImage &i) {
+            QColor c = i.pixelColor(32, 32);
+            return c.red() > 60 && c.red() < 195;
+        };
+        check(midGrey(pix) && midGrey(blr),
+              "quickedit pixelise/blur flatten checkerboard");
+        printf("[quickedit] dup=%s saved=%dx%d\n", qPrintable(dup),
+               saved.width(), saved.height());
+    }
+
     printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
     return fails ? 1 : 0;
 }

@@ -26,7 +26,7 @@ endif()
 
 add_executable(photon
     src/main.cpp src/core.cpp src/preview.cpp src/transfer.cpp
-    src/fileview.cpp src/fileview2.cpp src/focus.cpp
+    src/fileview.cpp src/fileview2.cpp src/focus.cpp src/quickedit.cpp
     src/mainwindow.cpp src/mainwindow2.cpp src/bench.cpp
     src/photon_internal.h src/mpvwidget.cpp src/embed.cpp)
 if(PHOTON_TESTS)
