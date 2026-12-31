@@ -1462,8 +1462,13 @@ public:
     ScrollAnchor scrollAnchor() const;
     int scrollOffset() const;
     void restoreScrollAnchor(const ScrollAnchor &a);
-    void freezeScroll(); // minimise: snapshot anchor
-    void thawScroll();   // restore: reapply unless user scrolled
+    void freezeScroll(); // minimise/deactivate: snapshot exact
+    void thawScroll();   // restore: commit once geometry stable
+    void commitScrollRestore();
+    bool windowMinimized() const {
+        return window() &&
+               (window()->windowState() & Qt::WindowMinimized);
+    }
     void applyScrollAnchor();
     qint64 entryDirCount(const QString &path) const;
     qint64 entrySize(const QString &path) const;
@@ -1530,8 +1535,16 @@ private:
     bool m_scrollAnchorValid = false, m_restoringScroll = false;
     ScrollAnchor m_frozenAnchor;
     QString m_frozenDir;
-    int m_frozenCellH = 0;
+    int m_frozenCellH = 0, m_frozenOffset = 0, m_frozenCols = 0;
+    int m_frozenGeomCellH = 0;
     bool m_frozenValid = false, m_frozenThawed = false;
+    // Restore-pending (Savant 1.5 trace): while true, nothing
+    // may capture/clamp/revalidate scroll -- KDE restore runs
+    // activation+reload+transient geometry together, and
+    // Wayland minimise may send no WindowStateChange at all.
+    bool m_scrollRestorePending = false;
+    bool m_revalidateAfterRestore = false;
+    QTimer m_scrollRestoreTimer;
     void captureScrollAnchor();
     QString scrollAnchorKey() const;
     bool m_filterWasActive = false;
@@ -2589,20 +2602,20 @@ class MainWindow : public QMainWindow {
                     forEachView([](FileView *fv) {
                         fv->freezeScroll();
                     });
-                else if (wasMin && !isMin) {
-                    // Reapply frozen anchor now and once layout /
-                    // revalidate settle; thaw no-ops if the user
-                    // has already scrolled since restore.
+                else if (wasMin && !isMin)
                     forEachView([](FileView *fv) { fv->thawScroll(); });
-                    QTimer::singleShot(200, this, [this] {
-                        forEachView([](FileView *fv) {
-                            fv->thawScroll();
-                        });
-                    });
-                }
             }
-            if (e->type() == QEvent::ActivationChange)
-                forEachView([](FileView *fv) { fv->revalidate(); });
+            if (e->type() == QEvent::ActivationChange) {
+                // Wayland: compositor minimise may deliver only
+                // deactivation, no WindowStateChange. Freeze is
+                // idempotent; thaw debounces to stable geometry.
+                // No immediate revalidate: it reloads mid-restore
+                // and clamps/recaptures scroll (deferred to commit).
+                if (isActiveWindow())
+                    forEachView([](FileView *fv) { fv->thawScroll(); });
+                else
+                    forEachView([](FileView *fv) { fv->freezeScroll(); });
+            }
         }
 public:
     void hoverFile(const QString &path);

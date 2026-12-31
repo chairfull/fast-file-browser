@@ -1054,8 +1054,14 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // intermediate row start (50 -> 48 -> 45) and scrolls
         // rearranged, esp. same-folder sibling children.
         int newCols = m_grid ? cols() : 1;
-        if (m_scrollAnchorValid && m_scrollAnchorDir == scrollAnchorKey() &&
-            !m_entries.isEmpty())
+        if (m_scrollRestorePending) {
+            // Transient restore geometry: never apply/clamp.
+            // Each resize restarts the stable-geometry debounce.
+            if (!windowMinimized()) m_scrollRestoreTimer.start();
+            updateScroll();
+        } else if (m_scrollAnchorValid &&
+                   m_scrollAnchorDir == scrollAnchorKey() &&
+                   !m_entries.isEmpty())
             applyScrollAnchor();
         else
             updateScroll();
@@ -1065,8 +1071,11 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
     }
     void FileView::showEvent(QShowEvent *e) {
         QWidget::showEvent(e);
-        if (m_scrollAnchorValid && m_scrollAnchorDir == scrollAnchorKey() &&
-            !m_entries.isEmpty())
+        if (m_scrollRestorePending) {
+            if (!windowMinimized()) m_scrollRestoreTimer.start();
+        } else if (m_scrollAnchorValid &&
+                   m_scrollAnchorDir == scrollAnchorKey() &&
+                   !m_entries.isEmpty())
             applyScrollAnchor();
         dbgBoot("view shown", m_dir);
         requestVisibleThumbs(); // deferred while hidden (session restore)
@@ -1080,6 +1089,11 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
     // mtime and fire no directory watcher, so revalidate.
     
 void FileView::revalidate() {
+        if (windowMinimized()) return;
+        if (m_scrollRestorePending) {
+            m_revalidateAfterRestore = true;
+            return;
+        }
         if (isVisible() &&
             QGuiApplication::applicationState() == Qt::ApplicationActive &&
             !m_searchMode && !m_dir.isEmpty() && m_pinboardName.isEmpty() &&
@@ -2568,6 +2582,7 @@ bool FileView::selectPath(const QString &path) {
         return a;
     }
     void FileView::captureScrollAnchor() {
+        if (m_scrollRestorePending) return;
         if (m_entries.isEmpty() || cellH() <= 0) return;
         if (qEnvironmentVariableIsSet("PHOTON_DEBUG_SCROLL"))
             qWarning() << "[scrollcap]" << m_dir << "off" << m_offset
@@ -2597,6 +2612,10 @@ bool FileView::selectPath(const QString &path) {
         return m_dir;
     }
     void FileView::applyScrollAnchor() {
+        if (m_scrollRestorePending || windowMinimized()) {
+            updateScroll(); // thumb only; offset/anchor frozen
+            return;
+        }
         if (!m_scrollAnchorValid || m_entries.isEmpty() ||
             m_scrollAnchorDir != scrollAnchorKey()) {
             updateScroll();
@@ -2656,33 +2675,63 @@ bool FileView::selectPath(const QString &path) {
         applyScrollAnchor();
     }
     void FileView::freezeScroll() {
+        if (m_scrollRestorePending) return; // never overwrite
+        if (m_entries.isEmpty()) return;
+        m_scrollAnim.stop();
+        m_dragScroll.stop();
         if (!m_scrollAnchorValid || m_scrollAnchorDir != scrollAnchorKey())
             captureScrollAnchor();
+        m_frozenOffset = m_offset;
+        m_frozenCols = m_grid ? cols() : 1;
+        m_frozenGeomCellH = cellH();
         m_frozenAnchor = m_scrollAnchor;
         m_frozenDir = scrollAnchorKey();
         m_frozenCellH = m_scrollAnchorCellH;
-        m_frozenValid = m_scrollAnchorValid;
+        m_frozenValid = m_scrollAnchorValid &&
+                        m_scrollAnchorDir == m_frozenDir;
         m_frozenThawed = false;
+        m_revalidateAfterRestore = false;
+        m_scrollRestorePending = true;
     }
     void FileView::thawScroll() {
-        if (!m_frozenValid || scrollAnchorKey() != m_frozenDir ||
-            m_entries.isEmpty())
-            return;
-        // Repeat thaw (settled layout): user scrolled since
-        // restore, their place wins. First thaw always wins
-        // over any transient-geometry capture corruption.
-        if (m_frozenThawed && m_scrollAnchorValid &&
-            m_scrollAnchorDir == scrollAnchorKey() &&
-            m_scrollAnchor.path != m_frozenAnchor.path &&
-            !m_frozenAnchor.path.isEmpty() &&
-            !m_scrollAnchor.path.isEmpty())
-            return;
+        if (!m_scrollRestorePending) return;
+        if (windowMinimized() || !isVisible()) return;
+        m_scrollRestoreTimer.start(); // debounce to stable geom
+    }
+    void FileView::commitScrollRestore() {
+        if (!m_scrollRestorePending) return;
+        if (windowMinimized() || !isVisible()) return;
+        if (m_entries.isEmpty()) { m_scrollRestoreTimer.start(); return; }
+        const bool sameGeom = scrollAnchorKey() == m_frozenDir &&
+            (m_grid ? cols() : 1) == m_frozenCols &&
+            cellH() == m_frozenGeomCellH;
+        // Exact pixels only if anchor item still at same index
+        // (reload inserts/resort while frozen -> path mapping).
+        bool sameIndex = !m_frozenValid || m_frozenAnchor.path.isEmpty() ||
+            (m_frozenAnchor.index >= 0 &&
+             m_frozenAnchor.index < m_entries.size() &&
+             m_entries[m_frozenAnchor.index].path == m_frozenAnchor.path);
+        m_scrollRestorePending = false;
+        if (m_frozenValid) {
+            m_scrollAnchor = m_frozenAnchor;
+            m_scrollAnchorDir = m_frozenDir;
+            m_scrollAnchorCellH = m_frozenCellH;
+            m_scrollAnchorValid = true;
+        }
+        if (sameGeom && sameIndex) {
+            updateScroll();
+            m_restoringScroll = true;
+            m_offset = qBound(0, m_frozenOffset, m_scroll->maximum());
+            m_scroll->setValue(m_offset);
+            m_restoringScroll = false;
+        } else if (m_frozenValid)
+            applyScrollAnchor(); // final geometry, path-corrected
         m_frozenThawed = true;
-        m_scrollAnchor = m_frozenAnchor;
-        m_scrollAnchorDir = m_frozenDir;
-        m_scrollAnchorCellH = m_frozenCellH;
-        m_scrollAnchorValid = true;
-        applyScrollAnchor();
+        update();
+        if (m_revalidateAfterRestore) {
+            m_revalidateAfterRestore = false;
+            revalidate();
+        }
     }
     qint64 FileView::entryDirCount(const QString &path) const {
         for (const Entry &e : m_entries)

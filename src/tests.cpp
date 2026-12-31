@@ -4325,6 +4325,71 @@ int runTransferTests() {
             }
         }
         {
+            // KDE sequence (Savant 1.5): freeze, transient
+            // geometry, activation revalidate + watcher reload
+            // landing mid-restore, thaw. Exact OFFSET asserted
+            // (old minone only checked anchor path, which stays
+            // put even when offset clamps -- test was blind).
+            QString kd = tmp.path() + "/kde-min-one";
+            QDir().mkpath(kd);
+            for (int i = 0; i < 300; ++i)
+                write(kd + QString("/f%1.txt").arg(i, 3, 10,
+                      QChar('0')), "x");
+            auto pumpMs = [](int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms)
+                    QCoreApplication::processEvents(
+                        QEventLoop::AllEvents, 5);
+            };
+            MainWindow win(kd);
+            win.resize(1100, 750); win.show(); pumpMs(300);
+            FileView *v = win.view();
+            for (int i = 0; i < 500 && v && v->entryCount() != 300; ++i)
+                pumpMs(10);
+            if (v) if (auto *sb = v->findChild<QScrollBar *>())
+                sb->setValue(2400);
+            pumpMs(2400); // revalidate armed
+            int wantOff = v ? v->scrollOffset() : -1;
+            QString wantPath = v ? v->scrollAnchor().path : QString();
+            int wantIntra = v ? v->scrollAnchor().intra : -1;
+            if (v) v->freezeScroll();
+            win.resize(300, 200); pumpMs(50);
+            win.resize(1100, 20000); pumpMs(50); // transient clamp
+            win.resize(1100, 750); pumpMs(50);
+            if (v) { v->revalidate(); v->refresh(); }
+            write(kd + "/zz-during.txt", "x"); // watcher reload
+            pumpMs(400);
+            if (v) v->thawScroll();
+            QEvent act(QEvent::ActivationChange);
+            QCoreApplication::sendEvent(&win, &act);
+            if (v) QCoreApplication::sendEvent(v, &act);
+            pumpMs(1500); // debounce commit + deferred revalidate
+            // User takeover: small scroll same top entry must
+            // not snap back (old path-guard bug).
+            int restoredOff = v ? v->scrollOffset() : -1;
+            int userOff = -1;
+            if (v) {
+                v->freezeScroll(); v->thawScroll();
+                if (auto *sb = v->findChild<QScrollBar *>())
+                    sb->setValue(wantOff + 10);
+                userOff = v->scrollOffset();
+                pumpMs(600);
+            }
+            printf("[kde-min] off=%d want=%d userOff=%d now=%d "
+                   "top=%s wantTop=%s\n",
+                   restoredOff, wantOff, userOff,
+                   v ? v->scrollOffset() : -1,
+                   v ? qPrintable(QFileInfo(
+                           v->scrollAnchor().path).fileName()) : "-",
+                   qPrintable(QFileInfo(wantPath).fileName()));
+            check(v && wantOff > 0 && restoredOff == wantOff &&
+                  userOff == wantOff + 10 &&
+                  v->scrollOffset() == userOff &&
+                  !wantPath.isEmpty() && wantIntra >= 0,
+                  "KDE minimise/restore exact offset + user takeover");
+            win.hide();
+        }
+        {
             // Focus displays ALL selected: 2264, no 256 cap.
             // Zoom pill click resets 100%.
             QString md = tmp.path() + "/multi2264";

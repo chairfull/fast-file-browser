@@ -51,10 +51,20 @@
         m_filterBar->installEventFilter(this);
         for (QWidget *w : m_filterBar->findChildren<QWidget *>())
             w->installEventFilter(this);
+        m_scrollRestoreTimer.setSingleShot(true);
+        m_scrollRestoreTimer.setInterval(150); // stable-geometry debounce
+        connect(&m_scrollRestoreTimer, &QTimer::timeout, this,
+                [this] { commitScrollRestore(); });
         m_scroll = new QScrollBar(Qt::Vertical, this);
         connect(m_scroll, &QScrollBar::valueChanged, this, [this](int v) {
             m_offset = v;
-            if (!m_restoringScroll) captureScrollAnchor();
+            if (!m_restoringScroll) {
+                if (m_scrollRestorePending) { // user takeover
+                    m_scrollRestorePending = false;
+                    m_scrollRestoreTimer.stop();
+                }
+                captureScrollAnchor();
+            }
             update();
             // Any pane scrolling defers video start (shared preview);
             // arrow-step ensureVisible is not user scrolling.
@@ -144,6 +154,10 @@
             // our own pack appends make this fire constantly.
             if (changed != m_dir) return;
             if (!m_loadingDir.isEmpty() && m_loadingDir != m_dir) return;
+            if (m_scrollRestorePending) {
+                m_revalidateAfterRestore = true;
+                return;
+            }
             m_reloadTimer.start(250);
         });
         m_reloadTimer.setSingleShot(true);
@@ -871,6 +885,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     startStatBackfill(token, path, showHiddenFiles,
                                       showHiddenFolders);
                 }
+                if (m_scrollRestorePending && !windowMinimized())
+                    m_scrollRestoreTimer.start();
                 emit pathChanged(m_dir);
                 if (!loadError.isEmpty())
                     emit status(loadError);
@@ -1304,7 +1320,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 if (m_entries[i].path == keepCurrent) {
                     m_selected = i; m_anchor = i;
                 }
-                if (m_entries[i].path == anchorPath) {
+                if (m_entries[i].path == anchorPath &&
+                    !m_scrollRestorePending) {
                     int row = m_grid && cols() > 0 ? i / cols() : i;
                     m_offset = qMax(0, row * cellH() + intra);
                     m_scrollAnchor = {i, m_offset -
@@ -2110,7 +2127,9 @@ void FileView::applyFilters() {
         m_preserveFilterScroll = -1;
         updateScroll();
         if (!active && m_savedScroll > 0) {
+            m_restoringScroll = true;
             m_scroll->setValue(qMin(m_savedScroll, m_scroll->maximum()));
+            m_restoringScroll = false;
             m_savedScroll = -1;
         }
         if (preservedScroll && m_scrollAnchorValid &&
