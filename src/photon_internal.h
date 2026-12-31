@@ -1462,6 +1462,7 @@ public:
     void restoreScrollAnchor(const ScrollAnchor &a);
     void freezeScroll(); // minimise: snapshot anchor
     void thawScroll();   // restore: reapply unless user scrolled
+    void applyScrollAnchor();
     qint64 entryDirCount(const QString &path) const;
     qint64 entrySize(const QString &path) const;
     qint64 entryMtime(const QString &path) const;
@@ -1530,7 +1531,7 @@ private:
     int m_frozenCellH = 0;
     bool m_frozenValid = false, m_frozenThawed = false;
     void captureScrollAnchor();
-    void applyScrollAnchor();
+    QString scrollAnchorKey() const;
     bool m_filterWasActive = false;
     QSet<int> m_selection;
     int m_dropTarget = -1;
@@ -1795,6 +1796,8 @@ class MultiFocusCanvas : public QWidget {
     double fadePos() const;
     double zoom() const;
     int playingCount() const { return m_playingCount; }
+    int decodeInFlightForTest() const { return m_decodeInFlight; }
+    int decodeRanForTest() const { return m_decodeRan->load(); }
     bool panCached() const { return m_cacheMode; }
     QRectF itemRect(int i) const;
     void setOverlap(bool on);
@@ -1862,6 +1865,9 @@ private:
     int m_startsInWindow = 0;
     bool m_startQueued = false;
     int m_decodeInFlight = 0;
+    QVector<QFutureWatcher<QImage> *> m_decodeWatchers;
+    std::shared_ptr<std::atomic<int>> m_decodeRan =
+        std::make_shared<std::atomic<int>>(0);
     bool m_decodeQueued = false;
     bool m_repackQueued = false;
     quint64 m_useSeq = 0;

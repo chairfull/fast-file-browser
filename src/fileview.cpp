@@ -291,7 +291,18 @@
     int FileView::embDone() const { return m_embDone; }
     int FileView::embTotal() const { return m_embTotal; }
     bool FileView::searchMode() const { return m_searchMode; }
-    void FileView::setGridMode(bool g) { m_grid = g; updateScroll(); captureScrollAnchor(); update(); requestVisibleThumbs(); }
+    void FileView::setGridMode(bool g) {
+        if (m_grid == g) { updateScroll(); update(); return; }
+        // Capture in the OLD geometry, reapply in the new:
+        // capturing after the flip read the same pixel offset
+        // in the new cell height and locked a wrong row in.
+        if (!m_scrollAnchorValid ||
+            m_scrollAnchorDir != scrollAnchorKey())
+            captureScrollAnchor();
+        m_grid = g;
+        applyScrollAnchor();
+        update(); requestVisibleThumbs();
+    }
     bool FileView::gridMode() const { return m_grid; }
     // Manual toggle (tab Show menu) = per-folder override, kept
     // across visits and Settings-default changes.
@@ -799,7 +810,28 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                             .value("folderScroll/" + folderKey(path), 0)
                             .toInt();
                 }
-                else if (resetScroll) m_offset = 0;
+                else if (resetScroll && wasSearch &&
+                         m_scrollByDir.contains(path)) {
+                    // Leaving search/pinboard/virtual for its
+                    // folder: back to the place saved on entry,
+                    // not the virtual listing's scroll.
+                    m_pendingAnchor = m_scrollByDir.value(path);
+                    m_hasPendingAnchor = true;
+                    m_offset = m_pendingAnchor.offset;
+                } else if (resetScroll) {
+                    // Explicit navigate to the folder already
+                    // shown = top. Without invalidating, the
+                    // exact anchor below resurrects the old
+                    // scroll over the reset.
+                    m_offset = 0;
+                    m_scrollAnchorValid = false;
+                } else if (wasSearch &&
+                           m_scrollByDir.contains(path)) {
+                    // Clear-search reload: same restore.
+                    m_pendingAnchor = m_scrollByDir.value(path);
+                    m_hasPendingAnchor = true;
+                    m_offset = m_pendingAnchor.offset;
+                }
                 if (m_hasPendingAnchor) {
                     m_hasPendingAnchor = false;
                     // Entries landed: restore exact now, not a
@@ -1278,7 +1310,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     m_scrollAnchor = {i, m_offset -
                         (barHeight() + 2 + row * cellH()), m_offset,
                         anchorPath};
-                    m_scrollAnchorDir = m_dir;
+                    m_scrollAnchorDir = scrollAnchorKey();
                     m_scrollAnchorCellH = cellH();
                     m_scrollAnchorValid = true;
                 }
@@ -1560,6 +1592,8 @@ void FileView::showSearchResults(const QString &query, const QVector<float> &sem
                                              selectedPath, savedOffset,
                                              elapsed, indexSize]() mutable {
                 if (gen != m_searchGen) return; // newer keystroke owns the view
+                if (!m_searchMode && !m_dir.isEmpty())
+                    m_scrollByDir[m_dir] = scrollAnchor();
                 m_searchMode = true;
                 ++m_generation;
                 m_entries = std::move(entries);
@@ -2080,7 +2114,7 @@ void FileView::applyFilters() {
             m_savedScroll = -1;
         }
         if (preservedScroll && m_scrollAnchorValid &&
-            m_scrollAnchorDir == m_dir)
+            m_scrollAnchorDir == scrollAnchorKey())
             applyScrollAnchor();
         else
             captureScrollAnchor();

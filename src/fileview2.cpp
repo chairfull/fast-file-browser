@@ -1054,7 +1054,7 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
         // intermediate row start (50 -> 48 -> 45) and scrolls
         // rearranged, esp. same-folder sibling children.
         int newCols = m_grid ? cols() : 1;
-        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir &&
+        if (m_scrollAnchorValid && m_scrollAnchorDir == scrollAnchorKey() &&
             !m_entries.isEmpty())
             applyScrollAnchor();
         else
@@ -1065,7 +1065,7 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
     }
     void FileView::showEvent(QShowEvent *e) {
         QWidget::showEvent(e);
-        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir &&
+        if (m_scrollAnchorValid && m_scrollAnchorDir == scrollAnchorKey() &&
             !m_entries.isEmpty())
             applyScrollAnchor();
         dbgBoot("view shown", m_dir);
@@ -2345,6 +2345,8 @@ void FileView::deepFaceScanVideos() {
         });
     }
     void FileView::setVirtualEntries(const QVector<Entry> &entries, const QString &label) {
+        if (!m_searchMode && !m_dir.isEmpty())
+            m_scrollByDir[m_dir] = scrollAnchor();
         m_displayLabel = label;
         m_entries = entries;
         m_baseEntries = entries;
@@ -2361,6 +2363,8 @@ void FileView::deepFaceScanVideos() {
         // Stat items on a worker: a stale path on a dead FUSE mount
         // must not freeze the GUI. Token bump stops the addTab(home)
         // listing from overwriting the board when it lands.
+        if (!m_searchMode && !m_dir.isEmpty())
+            m_scrollByDir[m_dir] = scrollAnchor();
         m_pinboardName = name;
         int token = ++m_loadToken;
         m_entries.clear();
@@ -2529,7 +2533,7 @@ bool FileView::selectPath(const QString &path) {
         return false;
     }
     FileView::ScrollAnchor FileView::scrollAnchor() const {
-        if (m_scrollAnchorValid && m_scrollAnchorDir == m_dir) {
+        if (m_scrollAnchorValid && m_scrollAnchorDir == scrollAnchorKey()) {
             ScrollAnchor a = m_scrollAnchor;
             if (m_scrollAnchorCellH > 0)
                 a.intra = a.intra * cellH() / m_scrollAnchorCellH;
@@ -2560,12 +2564,24 @@ bool FileView::selectPath(const QString &path) {
         if (m_scrollAnchor.index < m_entries.size())
             m_scrollAnchor.path =
                 m_entries[m_scrollAnchor.index].path;
-        m_scrollAnchorDir = m_dir;
+        m_scrollAnchorDir = scrollAnchorKey();
         m_scrollAnchorCellH = cellH();
         m_scrollAnchorValid = true;
     }
+    QString FileView::scrollAnchorKey() const {
+        // Virtual listings share m_dir with their folder; their
+        // indices must never apply to (or be saved as) the
+        // folder's scroll, and vice versa on resize.
+        if (!m_pinboardName.isEmpty())
+            return QStringLiteral("\x01pin:") + m_pinboardName;
+        if (m_searchMode)
+            return QStringLiteral("\x01virt:") + m_dir + '\x01' +
+                   m_searchQuery + '\x01' + m_displayLabel;
+        return m_dir;
+    }
     void FileView::applyScrollAnchor() {
-        if (!m_scrollAnchorValid || m_entries.isEmpty()) {
+        if (!m_scrollAnchorValid || m_entries.isEmpty() ||
+            m_scrollAnchorDir != scrollAnchorKey()) {
             updateScroll();
             return;
         }
@@ -2610,7 +2626,7 @@ bool FileView::selectPath(const QString &path) {
     void FileView::restoreScrollAnchor(const ScrollAnchor &a) {
         m_scrollAnchor = a;
         m_scrollAnchorDir = !m_loadingDir.isEmpty() ? m_loadingDir
-                                                    : m_dir;
+                                                    : scrollAnchorKey();
         m_scrollAnchorCellH = cellH();
         m_scrollAnchorValid = true;
         if (m_entries.isEmpty()) { // listing not landed yet
@@ -2623,23 +2639,23 @@ bool FileView::selectPath(const QString &path) {
         applyScrollAnchor();
     }
     void FileView::freezeScroll() {
-        if (!m_scrollAnchorValid || m_scrollAnchorDir != m_dir)
+        if (!m_scrollAnchorValid || m_scrollAnchorDir != scrollAnchorKey())
             captureScrollAnchor();
         m_frozenAnchor = m_scrollAnchor;
-        m_frozenDir = m_dir;
+        m_frozenDir = scrollAnchorKey();
         m_frozenCellH = m_scrollAnchorCellH;
         m_frozenValid = m_scrollAnchorValid;
         m_frozenThawed = false;
     }
     void FileView::thawScroll() {
-        if (!m_frozenValid || m_dir != m_frozenDir ||
+        if (!m_frozenValid || scrollAnchorKey() != m_frozenDir ||
             m_entries.isEmpty())
             return;
         // Repeat thaw (settled layout): user scrolled since
         // restore, their place wins. First thaw always wins
         // over any transient-geometry capture corruption.
         if (m_frozenThawed && m_scrollAnchorValid &&
-            m_scrollAnchorDir == m_dir &&
+            m_scrollAnchorDir == scrollAnchorKey() &&
             m_scrollAnchor.path != m_frozenAnchor.path &&
             !m_frozenAnchor.path.isEmpty() &&
             !m_scrollAnchor.path.isEmpty())

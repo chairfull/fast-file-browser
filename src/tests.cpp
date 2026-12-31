@@ -3928,16 +3928,20 @@ int runTransferTests() {
             QCoreApplication::processEvents();
             int top1 = v.scrollAnchor().index;
             v.navigate(sd + "/sub");
-            for (int i = 0; i < 300; ++i) {
+            // Must actually land in sub first: navigating back
+            // while still in sd is a same-dir reset to top.
+            for (int i = 0; i < 1000; ++i) {
                 QCoreApplication::processEvents(
                     QEventLoop::AllEvents, 10);
                 if (v.dir() == sd + "/sub") break;
             }
             v.navigate(sd);
-            for (int i = 0; i < 300; ++i) {
+            for (int i = 0; i < 1000; ++i) {
                 QCoreApplication::processEvents(
                     QEventLoop::AllEvents, 10);
-                if (v.dir() == sd && v.entryCount() >= 90) break;
+                if (v.dir() == sd && v.entryCount() >= 90 &&
+                    qAbs(v.scrollAnchor().index - top0) <= 6)
+                    break;
             }
             QCoreApplication::processEvents();
             int top2 = v.scrollAnchor().index;
@@ -4052,7 +4056,14 @@ int runTransferTests() {
             QSize wantWin;
             {
                 MainWindow win(sd);
-                win.resize(1800, 1000);
+                // Bigger than ctor default, but must fit the
+                // screen(s): restore clamps geometry to the
+                // union of screens (offscreen here is 800x800,
+                // so an 1800px window cannot come back exact).
+                QRect avail =
+                    QGuiApplication::primaryScreen()->availableGeometry();
+                win.resize(qMin(1800, avail.width()),
+                           qMin(1000, avail.height()));
                 win.show();
                 QCoreApplication::processEvents();
                 auto *pp = win.currentParent();
@@ -4571,6 +4582,235 @@ int runTransferTests() {
         }
         printf("[blodo] listed=%d\n", v.entryCount());
         check(listed, "raw listing keeps broken symlink");
+    }
+
+    {
+        // Evening audit regressions (b1870a2 + 712a825).
+        auto pump = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (pred()) return true;
+                QThread::msleep(5);
+            }
+            return pred();
+        };
+        QString pd = tmp.path() + "/probe200";
+        QDir().mkpath(pd);
+        for (int i = 0; i < 200; ++i)
+            write(pd + QString("/f%1.txt").arg(i, 3, 10, QChar('0')), "x");
+        FileView v; v.resize(760, 420); v.show(); v.navigate(pd);
+        pump([&] { return v.entryCount() >= 200; }, 5000);
+        auto *sb = v.findChild<QScrollBar *>();
+        // 1 grid->list->grid top item
+        sb->setValue(1200); QCoreApplication::processEvents();
+        int idx0 = v.scrollAnchor().index, off0 = v.scrollOffset();
+        v.setGridMode(false); QCoreApplication::processEvents();
+        printf("[audit-eve-grid] grid idx=%d off=%d list idx=%d off=%d\n",
+               idx0, off0, v.scrollAnchor().index, v.scrollOffset());
+        check(v.scrollAnchor().index == idx0, "audit-eve grid->list keeps top item");
+        v.setGridMode(true); QCoreApplication::processEvents();
+        printf("[audit-eve-grid] back idx=%d off=%d want idx=%d off=%d\n",
+               v.scrollAnchor().index, v.scrollOffset(), idx0, off0);
+        check(v.scrollAnchor().index == idx0 && v.scrollOffset() == off0,
+              "audit-eve list->grid restores exact");
+        // 2 navigate same dir = reset to top
+        sb->setValue(1200); QCoreApplication::processEvents();
+        v.navigate(pd);
+        pump([&] { return v.scrollOffset() == 0; }, 5000);
+        for (int i = 0; i < 20; ++i)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        printf("[audit-eve-samedir] off=%d idx=%d\n", v.scrollOffset(),
+               v.scrollAnchor().index);
+        check(v.scrollOffset() == 0, "audit-eve navigate same dir resets top");
+        // 3 filter + refresh keeps filtered scroll; clear restores
+        sb->setValue(1200); QCoreApplication::processEvents();
+        int preFilter = v.scrollOffset();
+        v.setFilter("f1");
+        pump([&] { return v.entryCount() == 100; }, 5000);
+        sb->setValue(600); QCoreApplication::processEvents();
+        int filtOff = v.scrollOffset();
+        v.refresh();
+        for (int i = 0; i < 100; ++i)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        printf("[audit-eve-filter] pre=%d filt=%d afterRefresh=%d entries=%d\n",
+               preFilter, filtOff, v.scrollOffset(), v.entryCount());
+        check(v.scrollOffset() == filtOff,
+              "audit-eve filter scroll survives refresh");
+        v.setFilter("");
+        pump([&] { return v.entryCount() >= 200; }, 5000);
+        printf("[audit-eve-filter] cleared off=%d want=%d\n",
+               v.scrollOffset(), preFilter);
+        check(v.scrollOffset() == preFilter,
+              "audit-eve clear filter restores pre-filter scroll");
+        // 4 virtual entries scroll must not leak into real dir
+        sb->setValue(0); QCoreApplication::processEvents();
+        QVector<Entry> fake;
+        for (int i = 0; i < 200; ++i) {
+            Entry e; e.path = pd + QString("/f%1.txt").arg(i, 3, 10, QChar('0'));
+            e.name = QFileInfo(e.path).fileName(); e.kind = Kind::Text;
+            fake.push_back(e);
+        }
+        v.setVirtualEntries(fake, "probe-virtual");
+        QCoreApplication::processEvents();
+        sb->setValue(1500); QCoreApplication::processEvents();
+        int virtOff = v.scrollOffset();
+        v.resize(460, 420); QCoreApplication::processEvents();
+        v.resize(760, 420); QCoreApplication::processEvents();
+        printf("[audit-eve-virtual] virt=%d afterResize=%d\n", virtOff,
+               v.scrollOffset());
+        check(v.scrollOffset() == virtOff,
+              "audit-eve virtual scroll exact through resize");
+        v.navigate(pd);
+        pump([&] { return v.entryCount() >= 200 && !v.searchMode(); }, 5000);
+        for (int i = 0; i < 20; ++i)
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        printf("[audit-eve-virtual] backInDir off=%d\n", v.scrollOffset());
+        check(v.scrollOffset() == 0,
+              "audit-eve virtual scroll does not leak into folder");
+        // 5 geometry corrupt / off-screen / huge
+        QSettings &st = appSettings();
+        auto oldGeo = st.value("session/geometry");
+        auto oldParents = st.value("session/parents");
+        st.remove("session/parents");
+        QRect avail = QGuiApplication::primaryScreen()->availableGeometry();
+        printf("[audit-eve-geo] avail=%d,%d %dx%d\n", avail.x(), avail.y(),
+               avail.width(), avail.height());
+        QWidget gw; gw.resize(900, 700); gw.move(10000, 10000);
+        st.setValue("session/geometry", gw.saveGeometry()); st.sync();
+        {
+            MainWindow win(pd); win.show();
+            QCoreApplication::processEvents();
+            printf("[audit-eve-geo] offscreen -> pos=%d,%d size=%dx%d\n",
+                   win.x(), win.y(), win.width(), win.height());
+            check(avail.intersects(win.geometry()) &&
+                  avail.contains(win.geometry().center()),
+                  "audit-eve off-screen geometry restored on-screen");
+            win.hide();
+        }
+        st.setValue("session/geometry", QByteArray("garbage!!")); st.sync();
+        {
+            MainWindow win(pd); win.show();
+            QCoreApplication::processEvents();
+            printf("[audit-eve-geo] corrupt -> pos=%d,%d size=%dx%d\n",
+                   win.x(), win.y(), win.width(), win.height());
+            check(win.width() >= 400 && win.height() >= 300 &&
+                  avail.intersects(win.geometry()),
+                  "audit-eve corrupt geometry falls back sane");
+            win.hide();
+        }
+        gw.resize(20000, 20000); gw.move(0, 0);
+        st.setValue("session/geometry", gw.saveGeometry()); st.sync();
+        {
+            MainWindow win(pd); win.show();
+            QCoreApplication::processEvents();
+            printf("[audit-eve-geo] huge -> pos=%d,%d size=%dx%d\n",
+                   win.x(), win.y(), win.width(), win.height());
+            check(win.width() <= avail.width() &&
+                  win.height() <= avail.height(),
+                  "audit-eve huge geometry clamped to screen");
+            win.hide();
+        }
+        if (oldGeo.isValid()) st.setValue("session/geometry", oldGeo);
+        else st.remove("session/geometry");
+        if (oldParents.isValid()) st.setValue("session/parents", oldParents);
+        st.sync();
+
+
+        // 7 filter + changed entries refresh; search exit place
+        {
+            FileView v2; v2.resize(760, 420); v2.show(); v2.navigate(pd);
+            pump([&] { return v2.entryCount() >= 200; }, 5000);
+            auto *sb2 = v2.findChild<QScrollBar *>();
+            sb2->setValue(1200); QCoreApplication::processEvents();
+            v2.setFilter("f1");
+            pump([&] { return v2.entryCount() > 50; }, 5000);
+            sb2->setValue(600); QCoreApplication::processEvents();
+            int filtOff = v2.scrollOffset();
+            write(pd + "/f150x.txt", "x"); // entries change under filter
+            v2.refresh();
+            for (int i = 0; i < 100; ++i)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            printf("[audit-eve-filter2] filt=%d after=%d entries=%d\n",
+                   filtOff, v2.scrollOffset(), v2.entryCount());
+            check(v2.scrollOffset() == filtOff,
+                  "audit-eve filter scroll survives changed refresh");
+            v2.setFilter("");
+            pump([&] { return v2.entryCount() >= 200; }, 5000);
+            printf("[audit-eve-filter2] cleared=%d want=1200\n", v2.scrollOffset());
+            check(v2.scrollOffset() == 1200,
+                  "audit-eve clear filter after refresh restores place");
+            QFile::remove(pd + "/f150x.txt");
+            // search: scroll folder, search, scroll results, clear
+            sb2->setValue(1200); QCoreApplication::processEvents();
+            v2.search("f1");
+            pump([&] { return v2.searchMode() && v2.entryCount() > 50; },
+                 8000);
+            sb2->setValue(900); QCoreApplication::processEvents();
+            printf("[audit-eve-search] results off=%d entries=%d\n",
+                   v2.scrollOffset(), v2.entryCount());
+            v2.search("");
+            pump([&] { return !v2.searchMode() && v2.entryCount() >= 200; },
+                 5000);
+            for (int i = 0; i < 20; ++i)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            printf("[audit-eve-search] cleared off=%d want=1200\n",
+                   v2.scrollOffset());
+            check(v2.scrollOffset() == 1200,
+                  "audit-eve clear search restores folder place");
+        }
+        // 6 decode churn: close/reopen mid-decode must not
+        // stack a second batch on the first, and queued
+        // decodes are cancelled, not run to completion.
+        {
+            QString md = tmp.path() + "/probe-decode";
+            QDir().mkpath(md);
+            QImage im(QSize(1600, 1200), QImage::Format_RGB32);
+            for (int y = 0; y < im.height(); ++y) {
+                auto *line = reinterpret_cast<quint32 *>(im.scanLine(y));
+                for (int x = 0; x < im.width(); ++x)
+                    line[x] = 0xff000000u | ((x * 255 / 1600) << 16) |
+                              ((y * 255 / 1200) << 8);
+            }
+            QString fp = md + "/noise.png";
+            im.save(fp);
+            QVector<Entry> many;
+            for (int i = 0; i < 600; ++i) {
+                Entry e; e.path = fp;
+                e.name = QString("n%1.png").arg(i);
+                e.kind = Kind::Image;
+                many.push_back(e);
+            }
+            QWidget host; host.resize(1200, 800); host.show();
+            FocusOverlay fo(&host);
+            fo.openMulti(many);
+            auto *canvas = fo.multiCanvas();
+            pump([&] { return canvas &&
+                              canvas->decodeInFlightForTest() >= 32; },
+                 5000);
+            int inFlight1 = canvas ? canvas->decodeInFlightForTest() : -1;
+            fo.closeFocus();
+            pump([&] { return canvas &&
+                              canvas->decodeInFlightForTest() == 0; },
+                 30000);
+            int ran1 = canvas ? canvas->decodeRanForTest() : -1;
+            fo.openMulti(many);
+            pump([&] { return canvas &&
+                              canvas->decodeInFlightForTest() >= 32; },
+                 5000);
+            int inFlight2 = canvas ? canvas->decodeInFlightForTest() : -1;
+            fo.closeFocus();
+            pump([&] { return canvas &&
+                              canvas->decodeInFlightForTest() == 0; },
+                 30000);
+            int ran2 = canvas ? canvas->decodeRanForTest() : -1;
+            printf("[audit-eve-decode] inFlight=%d/%d ran=%d/%d\n",
+                   inFlight1, inFlight2, ran1, ran2);
+            check(inFlight1 == 32 && inFlight2 == 32 &&
+                  ran1 >= 1 && ran1 <= 12 && ran2 <= ran1 + 12,
+                  "audit-eve decode cap holds across close/reopen, "
+                  "queued cancelled");
+        }
     }
 
     printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);

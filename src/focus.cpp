@@ -231,11 +231,20 @@ void PlacesPanel::queueRefresh() {
         const QString path = m_items[i].e.path;
         const Kind kind = m_items[i].e.kind;
         auto *w = new QFutureWatcher<QImage>(this);
-        connect(w, &QFutureWatcher<QImage>::finished, this,
-                [this, w, gen, i, maxDim] {
-            QImage img = w->result(); w->deleteLater();
+        m_decodeWatchers.push_back(w);
+        auto done = std::make_shared<std::atomic<bool>>(false);
+        auto finish = [this, w, gen, i, maxDim, done] {
+            if (done->exchange(true)) return; // finished + canceled
+            QImage img = w->isCanceled() ? QImage() : w->result();
+            m_decodeWatchers.removeAll(w);
+            w->deleteLater();
             --m_decodeInFlight;
-            if (gen != m_gen || i >= m_items.size()) return;
+            if (gen != m_gen || i >= m_items.size()) {
+                // Stale batch drained: refill the current set
+                // (its cap was held by these, see clearItems).
+                if (m_decodeInFlight < 16) queueDecodeCheck();
+                return;
+            }
             m_items[i].decodeReq = false;
             // Mark attempted dim even on failure: no retry loop.
             m_items[i].decodedDim = qMax(m_items[i].decodedDim,
@@ -270,8 +279,12 @@ void PlacesPanel::queueRefresh() {
             // completed decode is O(n^2 log n) on the GUI thread.
             if (m_decodeInFlight < 16)
                 queueDecodeCheck(); // next visible batch
-        });
-        w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim] {
+        };
+        connect(w, &QFutureWatcher<QImage>::finished, this, finish);
+        connect(w, &QFutureWatcher<QImage>::canceled, this, finish);
+        auto ran = m_decodeRan;
+        w->setFuture(QtConcurrent::run(loadPool(), [path, kind, maxDim, ran] {
+            ++(*ran);
             if (kind == Kind::Image) return decodeImage(path, maxDim);
             if (kind == Kind::Video || kind == Kind::Audio)
                 return makeVideoPoster(path);
@@ -381,8 +394,13 @@ void PlacesPanel::queueRefresh() {
         m_viewCache = QPixmap();
         m_settleTimer.stop();
         m_playingCount = 0;
-        m_decodeInFlight = 0;
         ++m_gen;
+        // Cancel queued decodes (running ones finish into the
+        // gen check). Never reset m_decodeInFlight: stale
+        // finishes decrement it, so resetting let a reopen
+        // start a second full batch on top of the first
+        // (32+32 probed) and drove the count negative.
+        for (auto *w : m_decodeWatchers) w->cancel();
         m_timer.stop();
         for (auto &it : m_items)
             if (it.mpv) { it.mpv->stop(); delete it.mpv; it.mpv = nullptr; }

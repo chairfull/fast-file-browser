@@ -221,9 +221,30 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         // widths decide cols/cellH, so reopening at the ctor
         // default readjusted every child's scroll row even
         // with exact per-child anchors + splitter sizes.
-        if (settings.contains("session/geometry"))
+        if (settings.contains("session/geometry")) {
             restoreGeometry(
                 settings.value("session/geometry").toByteArray());
+            // Corrupt/stale-monitor geometry can restore a
+            // window bigger than every screen (20000x20000
+            // probed): clamp to the union of screens, which
+            // still allows spanning monitors. Off-screen pos
+            // Qt already pulls back; huge size it does not.
+            QRect uni;
+            for (QScreen *sc : QGuiApplication::screens())
+                uni = uni.united(sc->geometry());
+            if (!uni.isEmpty() && !isMaximized() &&
+                !isFullScreen() &&
+                (width() > uni.width() ||
+                 height() > uni.height() ||
+                 !uni.intersects(geometry()))) {
+                resize(qMin(width(), uni.width()),
+                       qMin(height(), uni.height()));
+                move(qBound(uni.x(), x(),
+                            uni.x() + uni.width() - width()),
+                     qBound(uni.y(), y(),
+                            uni.y() + uni.height() - height()));
+            }
+        }
         g_sidecarEnabled = settings.value("sidecar", true).toBool();
         g_soundEnabled = settings.value("sound", false).toBool();
         g_iconsEnabled = settings.value("iconsEnabled", true).toBool();
@@ -396,7 +417,9 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         QVariantMap m;
         if (auto *leaf = dynamic_cast<ChildPane *>(node)) {
             m["dir"] = leaf->view ? leaf->view->dir() : QString();
-            if (leaf->view) { // per-child scroll, by index
+            if (leaf->view && !leaf->view->searchMode()) {
+                // per-child scroll, by index (virtual listing
+                // indices are not the folder's scroll)
                 auto a = leaf->view->scrollAnchor();
                 m["scrollIdx"] = a.index;
                 m["scrollIntra"] = a.intra;
@@ -745,7 +768,7 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
             connect(fill, &QAction::toggled, this, [this](bool on) {
                 g_fillWidth = on;
                 appSettings().setValue("fillWidth", on);
-                forEachView([](FileView *fv) { fv->updateScroll(); fv->update(); });
+                forEachView([](FileView *fv) { fv->applyScrollAnchor(); fv->update(); });
             });
             QAction *dim = showMenu->addAction("Fade preview");
             dim->setCheckable(true); dim->setChecked(g_previewDim);
@@ -959,7 +982,8 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
         ParentPage *pp = parentPageOf(target->view);
         if (!pp) return nullptr;
         FileView *src = target->view;
-        auto anchor = src->scrollAnchor();
+        auto anchor = src->searchMode()
+            ? FileView::ScrollAnchor{} : src->scrollAnchor();
         QString dir = src->dir().isEmpty() ? src->pendingDir()
                                            : src->dir();
         FileView *nv = makeView(dir);
