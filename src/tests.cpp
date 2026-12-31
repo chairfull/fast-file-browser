@@ -4981,6 +4981,221 @@ int runTransferTests() {
                saved.width(), saved.height());
     }
 
+
+    // Savant audit fixes: Home/End selection, similarity gen,
+    // colour-worker image fallthrough, filter re-apply on reload,
+    // names-first offset clamp, Go-to-Folder stale target.
+    {
+        auto pumpA = [](auto pred, int ms) {
+            QElapsedTimer t; t.start();
+            while (t.elapsed() < ms) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                if (pred()) return true;
+                QThread::msleep(5);
+            }
+            return pred();
+        };
+        auto key = [](QWidget *w, int k) {
+            QKeyEvent ev(QEvent::KeyPress, k, Qt::NoModifier);
+            QCoreApplication::sendEvent(w, &ev);
+        };
+        QString kd = tmp.path() + "/auditkeys";
+        QDir().mkpath(kd + "/empty");
+        write(kd + "/a.txt", "a"); write(kd + "/b.txt", "b");
+        write(kd + "/c.txt", "c");
+        {
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(kd);
+            pumpA([&] { return v.entryCount() == 4; }, 5000);
+            key(&v, Qt::Key_End);
+            bool endSel = v.selectedPathsForTest() ==
+                          QStringList{kd + "/c.txt"};
+            key(&v, Qt::Key_Home);
+            bool homeSel = v.selectedPathsForTest() ==
+                           QStringList{kd + "/empty"};
+            v.navigate(kd + "/empty");
+            pumpA([&] {
+                return v.dir() == kd + "/empty" && v.entryCount() == 0;
+            }, 5000);
+            key(&v, Qt::Key_Home); key(&v, Qt::Key_End);
+            key(&v, Qt::Key_Delete); key(&v, Qt::Key_Return);
+            check(endSel && homeSel &&
+                      v.selectedPathsForTest().isEmpty(),
+                  "Home/End move selection; empty folder safe");
+        }
+        // Similarity: clear before queued result lands stays cleared.
+        {
+            QString sd = tmp.path() + "/auditsim";
+            QDir().mkpath(sd);
+            QImage red(64, 64, QImage::Format_RGB32);
+            red.fill(QColor(220, 40, 40));
+            red.save(sd + "/red.png");
+            qputenv("PHOTON_MODELS", sd.toUtf8()); // no models there
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(sd);
+            pumpA([&] { return v.entryCount() == 1; }, 5000);
+            v.setSimilarityRef(sd + "/red.png");
+            v.clearSimilarity(); // callback queued behind this
+            pumpA([] { return false; }, 1500);
+            check(!v.similarityActive(),
+                  "cleared similarity does not resurrect");
+            qunsetenv("PHOTON_MODELS");
+        }
+        // Colour worker: histogram known, image requested, pack has it.
+        {
+            QString cd = tmp.path() + "/auditcolor";
+            QDir().mkpath(cd);
+            QImage red(32, 32, QImage::Format_RGB32);
+            red.fill(QColor(220, 40, 40));
+            QByteArray png;
+            QBuffer buf(&png); buf.open(QIODevice::WriteOnly);
+            red.save(&buf, "PNG"); buf.close();
+            PreviewPack pack; pack.load(cd);
+            pack.append("red.png", 100, 5, png);
+            Entry e; e.path = cd + "/red.png"; e.name = "red.png";
+            e.mtime = 100; e.size = 5; e.colorKnown = true;
+            e.colorHist = QVector<float>(16, 0.0f);
+            QHash<QString, PreviewPack> cache;
+            QImage out;
+            bool ok = FileView::ensureColorWorker(
+                e, {}, cache, &out, false, false);
+            check(ok && !out.isNull() &&
+                      out.pixelColor(16, 16).red() > 150,
+                  "colour worker returns pack image when hist cached");
+        }
+        // Colour filter survives same-folder reload (watcher/refresh).
+        {
+            QString fd = tmp.path() + "/auditfilter";
+            QDir().mkpath(fd);
+            for (auto [name, col] : {qMakePair("red1.png", QColor(220, 40, 40)),
+                                     qMakePair("red2.png", QColor(220, 40, 40)),
+                                     qMakePair("blue1.png", QColor(40, 40, 220)),
+                                     qMakePair("blue2.png", QColor(40, 40, 220))}) {
+                QImage img(64, 64, QImage::Format_RGB32);
+                img.fill(col); img.save(fd + "/" + name);
+            }
+            FileView v; v.resize(900, 600); v.show();
+            v.navigate(fd);
+            pumpA([&] { return v.entryCount() == 4; }, 5000);
+            pumpA([&] { return v.loadedThumbCount() >= 4; }, 10000);
+            v.setColorFilter(bucketForColor(QColor(220, 40, 40)),
+                             0.15f, "Red");
+            bool filtered = pumpA([&] { return v.entryCount() == 2; },
+                                  10000);
+            QImage blue(64, 64, QImage::Format_RGB32);
+            blue.fill(QColor(40, 40, 220));
+            blue.save(fd + "/blue3.png");
+            v.refresh();
+            pumpA([] { return false; }, 2000); // reload + re-filter land
+            check(filtered && v.entryCount() == 2,
+                  "colour filter re-applied after reload");
+            v.setColorFilter(-1, 0.15f, "");
+        }
+        // Names-first resort: anchor to last row, offset clamped.
+        {
+            QString nd = tmp.path() + "/auditnames";
+            QDir().mkpath(nd);
+            for (int i = 0; i < 300; ++i) {
+                QString f = nd + QString("/f%1.zzq")
+                                .arg(i, 3, 10, QChar('0'));
+                write(f, "x");
+                struct timespec ts[2];
+                ts[0].tv_sec = ts[1].tv_sec = 1700000000 + i * 60;
+                ts[0].tv_nsec = ts[1].tv_nsec = 0;
+                ::utimensat(AT_FDCWD,
+                            QFile::encodeName(f).constData(), ts, 0);
+            }
+            qputenv("PHOTON_NAMES_FIRST_MIN", "50");
+            FileView v; v.resize(400, 300); v.show();
+            v.setSortModeForTest(2, true); // ModifiedNew
+            v.navigate(nd);
+            bool done = pumpA([&] {
+                return v.dir() == nd && v.entryCount() == 300 &&
+                       !v.statPending();
+            }, 15000);
+            auto *bar = v.findChild<QScrollBar *>();
+            bool clamped = bar && v.scrollOffset() <= bar->maximum();
+            bool sorted = !v.entriesSnapshot().isEmpty() &&
+                          v.entriesSnapshot()[0].name == "f299.zzq";
+            printf("[audit-names] done=%d off=%d max=%d sorted=%d\n",
+                   int(done), v.scrollOffset(),
+                   bar ? bar->maximum() : -1, int(sorted));
+            check(done && clamped && sorted,
+                  "names-first resort offset within scrollbar range");
+            qputenv("PHOTON_NAMES_FIRST_MIN", "2000");
+        }
+
+        // Folder montage partial row: cells fill shrunk height.
+        {
+            QString md = tmp.path() + "/auditmontage";
+            QDir().mkpath(md);
+            QImage red(64, 64, QImage::Format_RGB32);
+            red.fill(QColor(220, 40, 40));
+            QByteArray png;
+            QBuffer buf(&png); buf.open(QIODevice::WriteOnly);
+            red.save(&buf, "PNG"); buf.close();
+            PreviewPack pack; pack.load(md);
+            for (int i = 0; i < 4; ++i) {
+                QString name = QString("p%1.png").arg(i);
+                red.save(md + "/" + name);
+                QFileInfo fi(md + "/" + name);
+                pack.append(name, fi.lastModified().toSecsSinceEpoch(),
+                            fi.size(), png);
+            }
+            QImage mont = makeFolderThumb(md, 4, QSize(200, 200));
+            check(mont.height() == 50 &&
+                      mont.pixelColor(25, 25).red() > 150,
+                  "folder montage partial row fills cell height");
+        }
+        // WebP decoder init raced from workers: concurrent calls safe.
+        {
+            std::atomic<int> nulls{0};
+            std::vector<std::thread> th;
+            for (int i = 0; i < 16; ++i)
+                th.emplace_back([&] {
+                    if (decodeWebpFast(tmp.path() + "/nope.webp",
+                                       QSize(64, 64)).isNull())
+                        ++nulls;
+                });
+            for (auto &x : th) x.join();
+            check(nulls == 16, "decodeWebpFast concurrent init safe");
+        }
+        // Go to Folder: target tab closed while dialog open.
+        {
+            QString gd = tmp.path() + "/auditgoto";
+            QDir().mkpath(gd + "/one"); QDir().mkpath(gd + "/two");
+            MainWindow win(gd + "/one");
+            win.show();
+            pumpA([&] {
+                return win.view() && win.view()->dir() == gd + "/one";
+            }, 5000);
+            FileView *second = win.addTab(gd + "/two");
+            QPointer<FileView> secondPtr = second;
+            win.showGoToFolder(second);
+            QCoreApplication::processEvents();
+            auto *dlg = win.findChild<QDialog *>("goToFolderDialog");
+            auto *edit = dlg ? dlg->findChild<QLineEdit *>(
+                                   "goToFolderEdit") : nullptr;
+            bool closed = false, landed = false;
+            if (dlg && edit) {
+                int idx = win.parentIndexOf(second);
+                auto *tabs = win.findChild<QTabWidget *>();
+                if (tabs && idx >= 0)
+                    emit tabs->tabCloseRequested(idx);
+                closed = pumpA([&] { return secondPtr.isNull(); },
+                               10000);
+                edit->setText(gd + "/two");
+                key(edit, Qt::Key_Return);
+                landed = pumpA([&] {
+                    return win.view() &&
+                           win.view()->dir() == gd + "/two";
+                }, 5000);
+            }
+            check(closed && landed,
+                  "go to folder survives target tab closing");
+        }
+    }
+
     printf(fails ? "TRANSFER TESTS FAILED: %d\n" : "ALL TRANSFER TESTS PASS\n", fails);
     return fails ? 1 : 0;
 }

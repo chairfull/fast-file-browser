@@ -167,14 +167,15 @@ QString MainWindow::resolveGoToFolder(QString input, QString *error) {
         lay->addWidget(edit);
         lay->addWidget(err);
         lay->addWidget(buttons);
-        auto tryGo = [this, dlg, edit, err, v] {
+        QPointer<FileView> targetView = v; // tab may close first
+        auto tryGo = [this, dlg, edit, err, targetView] {
             QString e;
             if (resolveGoToFolder(edit->text(), &e).isEmpty()) {
                 err->setText(e); err->show(); edit->setFocus(); edit->selectAll();
                 return;
             }
             dlg->accept();
-            goToFolderPath(edit->text(), v);
+            goToFolderPath(edit->text(), targetView.data());
         };
         connect(edit, &QLineEdit::returnPressed, dlg, tryGo);
         connect(buttons, &QDialogButtonBox::accepted, dlg, tryGo);

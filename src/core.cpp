@@ -695,7 +695,8 @@ bool packOverlayHas(const QString &path, const QByteArray &key, qint64 mtime, qi
         {
             QMutexLocker lock(&packOverlayMutex());
             const QString k = packOverlayKey(path, key);
-            if (pendingPackRecords().size() < 20000 || !k.contains(":thumb:"))
+            if (pendingPackRecords().size() < 20000 ||
+                !key.startsWith("thumb:")) // k is path\0thumb:name
                 pendingPackRecords().insert(k, PackPendingEntry{record.mid(header), mtime, size});
             committedPackRecords().remove(k);
         }
@@ -1280,22 +1281,26 @@ QImage decodeSvg(const QString &path, QSize box) {
 QImage decodeWebpFast(const QString &path, QSize box) {
     using GetInfoFn = int (*)(const uint8_t *, size_t, int *, int *);
     using DecodeFn = uint8_t *(*)(const uint8_t *, size_t, uint8_t *, int, int);
-    static GetInfoFn getInfo = nullptr;
-    static DecodeFn decodeBGRA = nullptr;
-    static bool tried = false;
-    if (!tried) {
-        tried = true;
+    // Function-local static: thread-safe init (workers race here;
+    // a bool flag let one call decodeBGRA while still null).
+    struct WebpFns { GetInfoFn getInfo; DecodeFn decodeBGRA; };
+    static const WebpFns fns = [] {
+        WebpFns r{nullptr, nullptr};
         for (const char *lib : {"libwebp.so.7", "libwebp.so"}) {
             void *h = dlopen(lib, RTLD_LAZY);
             if (!h) continue;
-            getInfo = reinterpret_cast<GetInfoFn>(dlsym(h, "WebPGetInfo"));
-            decodeBGRA = reinterpret_cast<DecodeFn>(
+            r.getInfo = reinterpret_cast<GetInfoFn>(
+                dlsym(h, "WebPGetInfo"));
+            r.decodeBGRA = reinterpret_cast<DecodeFn>(
                 dlsym(h, "WebPDecodeBGRAInto"));
-            if (getInfo && decodeBGRA) break;
-            getInfo = nullptr; decodeBGRA = nullptr;
+            if (r.getInfo && r.decodeBGRA) break;
+            r.getInfo = nullptr; r.decodeBGRA = nullptr;
         }
-    }
-    if (!getInfo) return {};
+        return r;
+    }();
+    const GetInfoFn getInfo = fns.getInfo;
+    const DecodeFn decodeBGRA = fns.decodeBGRA;
+    if (!getInfo || !decodeBGRA) return {};
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly) || f.size() > 64 * 1024 * 1024)
         return {};
@@ -1918,7 +1923,11 @@ QImage makeFolderThumb(const QString &path, int cells, QSize size, const std::at
     QImage out(size, QImage::Format_RGB32);
     out.fill(QColor(30, 30, 34));
     QPainter p(&out);
-    int cw = size.width() / cells, ch = size.height() / cells;
+    int cw = size.width() / cells;
+    // Height already shrunk to rowsUsed rows above: dividing by
+    // cells again squashed partial montages into a top strip.
+    int ch = size.height() / ((cells > 2 && rowsUsed < cells)
+                                  ? qMax(1, rowsUsed) : cells);
     for (int i = 0; i < thumbs.size(); ++i) {
         QRect cell((i % cells) * cw, (i / cells) * ch, cw, ch);
         QSize sz = thumbs[i].size().scaled(cell.size(), Qt::KeepAspectRatioByExpanding);

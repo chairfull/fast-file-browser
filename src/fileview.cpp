@@ -682,6 +682,14 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     m_embDone = m_embTotal = 0;
                     m_filterQuery.clear();
                     m_filterForceSem.clear();
+                    // Dup groups are path-keyed to the old folder;
+                    // colour/sim persist (UI still shows them) and
+                    // re-apply below. Pre-filter scroll is per-folder.
+                    m_dupGroup.clear();
+                    if (m_dupCancel) m_dupCancel->store(true);
+                    m_savedScroll = -1;
+                    m_filterWasActive = false;
+                    m_preserveFilterScroll = -1;
                     if (m_paneFilter) {
                         QSignalBlocker b(m_paneFilter); m_paneFilter->clear();
                     }
@@ -871,9 +879,9 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 // View may not have final geometry yet at load: retry once
                 // settled so visible thumbs/icons actually get requested.
                 QTimer::singleShot(120, this, [this] { requestVisibleThumbs(); update(); });
-                if (!m_filterQuery.isEmpty()) applyFilters();
+                if (filterActive()) applyFilters();
                 queueEmbeddings();
-                if (sameDir && !m_filterQuery.isEmpty()) {
+                if (sameDir && filterActive()) {
                     m_preserveFilterScroll = m_offset;
                     applyFilters(); // fresh listing arrived unfiltered
                 }
@@ -1308,8 +1316,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                                                        : vFirst;
             const int intra = m_offset - anchorRow * cellH();
             sortEntries(m_baseEntries, m_sortMode, m_dirsFirst);
-            if (m_filterQuery.isEmpty() && m_colorBucket < 0 &&
-                !m_simActive)
+            if (!filterActive())
                 m_entries = m_baseEntries;
             else
                 sortEntries(m_entries, m_sortMode, m_dirsFirst);
@@ -1323,7 +1330,10 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 if (m_entries[i].path == anchorPath &&
                     !m_scrollRestorePending) {
                     int row = m_grid && cols() > 0 ? i / cols() : i;
-                    m_offset = qMax(0, row * cellH() + intra);
+                    // Anchor may resort to last row: offset past
+                    // scrollbar max strands wheel-up (no valueChanged).
+                    m_offset = qBound(0, row * cellH() + intra,
+                        qMax(0, contentHeight() - height()));
                     m_scrollAnchor = {i, m_offset -
                         (barHeight() + 2 + row * cellH()), m_offset,
                         anchorPath};
@@ -1339,7 +1349,7 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
         }
         update();
         requestVisibleThumbs();
-        if (!m_filterQuery.isEmpty() || m_colorBucket >= 0 || m_simActive) {
+        if (filterActive()) {
             // Re-filter with exact stats, but the user may have
             // selected/scrolled during backfill: don't yank either.
             m_preserveFilterScroll = m_offset;
@@ -1615,7 +1625,7 @@ void FileView::showSearchResults(const QString &query, const QVector<float> &sem
                 ++m_generation;
                 m_entries = std::move(entries);
                 m_baseEntries = m_entries;
-                if (!m_filterQuery.isEmpty() || m_colorBucket >= 0) { applyFilters(); return; }
+                if (filterActive()) { applyFilters(); return; }
                 m_selected = m_entries.isEmpty() ? -1 : 0;
                 if (!selectedPath.isEmpty())
                     for (int i = 0; i < m_entries.size(); ++i)
@@ -1717,8 +1727,11 @@ void FileView::setFilter(const QString &query) {
     
 bool FileView::ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbImages, QHash<QString, PreviewPack> &packCache, QImage *imgOut, bool needStats, bool allowWrite) {
         if (e.colorKnown && (!needStats || e.stats.known)) {
-            if (imgOut) *imgOut = thumbImages.value(e.path);
-            return true;
+            if (!imgOut) return true;
+            QImage cached = thumbImages.value(e.path);
+            if (!cached.isNull()) { *imgOut = cached; return true; }
+            // Image requested but only histogram cached (precompute
+            // discarded it): fall through and read the pack thumb.
         }
         const QString dir = QFileInfo(e.path).absolutePath();
         const QString name = QFileInfo(e.path).fileName();
@@ -1757,10 +1770,13 @@ bool FileView::ensureColorWorker(Entry &e, const QHash<QString, QImage> &thumbIm
         if (img.isNull())
             img = packFor().readThumb(name, e.mtime, e.size);
         if (img.isNull()) return false;
-        if (!e.colorKnown) e.colorHist = colorHistogram(img);
-        if (needStats && !e.stats.known) e.stats = imageStats(img);
+        const bool histNew = !e.colorKnown;
+        const bool statsNew = needStats && !e.stats.known;
+        if (histNew) e.colorHist = colorHistogram(img);
+        if (statsNew) e.stats = imageStats(img);
         e.colorKnown = true;
-        if (allowWrite && !isInTrashPath(dir)) {
+        if (allowWrite && (histNew || statsNew) &&
+            !isInTrashPath(dir)) {
             QVector<float> rec = e.colorHist;
             if (e.stats.known)
                 rec += {e.stats.skin, e.stats.green, e.stats.sky,
@@ -1806,8 +1822,7 @@ void FileView::applyFilters() {
             if (e.clipEmb.isEmpty()) e.clipEmb = src.clipEmb;
             if (e.ocrText.isEmpty()) e.ocrText = src.ocrText;
         }
-        if (m_filterQuery.isEmpty() && m_colorBucket < 0 && !m_simActive &&
-            m_dupGroup.isEmpty()) {
+        if (!filterActive()) {
             ++m_filterGen; m_filterPending = false;
             m_filterSemWant.clear();
             m_entries = m_baseEntries;
@@ -2118,8 +2133,7 @@ void FileView::applyFilters() {
             m_filterKeepSelected.clear();
             m_filterKeepCurrent.clear();
         }
-        bool active = !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
-                      m_simActive;
+        bool active = filterActive();
         if (active && !m_filterWasActive) m_savedScroll = m_offset;
         m_filterWasActive = active;
         const bool preservedScroll = m_preserveFilterScroll >= 0;

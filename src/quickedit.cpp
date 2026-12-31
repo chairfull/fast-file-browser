@@ -570,8 +570,16 @@ void QuickEditOverlay::paintEvent(QPaintEvent *) {
     p.save();
     p.setClipRect(shown);
     const int cell = 12;
-    for (int y = int(shown.top()); y < shown.bottom(); y += cell)
-        for (int x = int(shown.left()); x < shown.right(); x += cell)
+    // Intersect with viewport: zoomed shown can be 20x the widget
+    // (millions of off-screen tiles). Align start to shown origin
+    // so the checker phase does not shift while panning.
+    const QRect vis = shown.toRect().intersected(rect());
+    const int x0 = int(shown.left()) +
+        qMax(0, (vis.left() - int(shown.left())) / cell) * cell;
+    const int y0 = int(shown.top()) +
+        qMax(0, (vis.top() - int(shown.top())) / cell) * cell;
+    for (int y = y0; y < vis.bottom() + 1; y += cell)
+        for (int x = x0; x < vis.right() + 1; x += cell)
             if (((x / cell) + (y / cell)) % 2 == 0)
                 p.fillRect(x, y, cell, cell, QColor(90, 90, 96));
             else

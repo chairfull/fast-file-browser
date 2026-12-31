@@ -1102,6 +1102,7 @@ void FileView::revalidate() {
             loadDir(m_dir, false, 2);
     }
     void FileView::openEntry(int i, bool newTab) {
+        if (i < 0 || i >= m_entries.size()) return;
         const Entry e = m_entries[i];
         closeOwnPreview();
         if (e.isDir) {
@@ -1210,10 +1211,17 @@ void FileView::revalidate() {
         case Qt::Key_Down: moveSel(colsN); break;
         case Qt::Key_PageDown: smoothPage(1); break;
         case Qt::Key_PageUp: smoothPage(-1); break;
-        case Qt::Key_Home: m_selected = 0; ensureVisible(0); update(); break;
-        case Qt::Key_End: m_selected = int(m_entries.size()) - 1; ensureVisible(m_selected); update(); break;
+        case Qt::Key_Home: case Qt::Key_End: {
+            if (m_entries.isEmpty()) break;
+            const int i = ev->key() == Qt::Key_Home
+                ? 0 : int(m_entries.size()) - 1;
+            setSingleSelection(i); // cursor-only left Delete on old file
+            ensureVisible(i); update(); requestVisibleThumbs();
+            break;
+        }
         case Qt::Key_Return: case Qt::Key_Enter:
-            if (m_selected >= 0) openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
+            if (m_selected >= 0 && m_selected < m_entries.size())
+                openEntry(m_selected, ev->modifiers() & Qt::ControlModifier);
             break;
         case Qt::Key_Backspace: goUp(); break;
         case Qt::Key_Space:
@@ -1500,7 +1508,7 @@ void FileView::pinTo(const Entry &e, const QString &board) {
         m_menuOpen = false;
     }
     void FileView::renameSelected() {
-        if (m_selected < 0) return;
+        if (m_selected < 0 || m_selected >= m_entries.size()) return;
         Entry e = m_entries[m_selected];
         bool ok = false;
         QString name = QInputDialog::getText(this, "Rename", "New name:", QLineEdit::Normal,
@@ -2042,14 +2050,15 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
         });
     }
     void FileView::setSimilarityRef(const QString &path) {
-        ++m_simGen; // supersede any in-flight region search
+        const quint64 gen = ++m_simGen; // supersede in-flight search
         ensureEmbedWarmup();
         emit status("Preparing similarity reference…");
-        m_queryPool.start([this, path] {
+        m_queryPool.start([this, path, gen] {
             QImage img = decodeImage(path, 512);
             if (img.isNull()) img = makeVideoPoster(path);
             if (img.isNull()) {
-                QMetaObject::invokeMethod(this, [this] {
+                QMetaObject::invokeMethod(this, [this, gen] {
+                    if (gen != m_simGen) return;
                     emit status("No preview for similarity reference");
                 }, Qt::QueuedConnection);
                 return;
@@ -2057,7 +2066,9 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
             SimDesc desc = simDescriptor(img, colorHistogram(img));
             QVector<float> dino = Embed::image(img, Embed::Model::Dino);
             QVector<float> clip = Embed::image(img, Embed::Model::Clip);
-            QMetaObject::invokeMethod(this, [this, path, img, desc, dino, clip] {
+            QMetaObject::invokeMethod(this,
+                [this, path, img, desc, dino, clip, gen] {
+                if (gen != m_simGen) return; // cleared/superseded
                 m_simRefPath = path;
                 m_simDesc = desc;
                 m_simDino = dino;
@@ -2868,7 +2879,9 @@ bool FileView::selectPath(const QString &path) {
         QVector<int> idx(m_selection.begin(), m_selection.end());
         std::sort(idx.begin(), idx.end());
         for (int i : idx) if (i >= 0 && i < m_entries.size()) out << m_entries[i].path;
-        if (out.isEmpty() && m_selected >= 0) out << m_entries[m_selected].path;
+        if (out.isEmpty() && m_selected >= 0 &&
+            m_selected < m_entries.size())
+            out << m_entries[m_selected].path;
         return out;
     }
     void FileView::setSingleSelection(int i) {

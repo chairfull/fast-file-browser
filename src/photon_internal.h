@@ -1226,6 +1226,10 @@ public:
                                       QImage *imgOut = nullptr,
                                       bool needStats = true,
                                       bool allowWrite = true);
+    bool filterActive() const {
+        return !m_filterQuery.isEmpty() || m_colorBucket >= 0 ||
+               m_simActive || !m_dupGroup.isEmpty();
+    }
     void applyFilters();
     void finishFilterApply(bool /*scored*/);
     static QVector<float> embFromBytes(const QByteArray &b);
