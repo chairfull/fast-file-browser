@@ -1336,9 +1336,13 @@ protected:
     qint64 m_folderDirMtime = -1;
     PreviewPack m_folderPack;
     QHash<QString, QPixmap> m_folderThumbs;
+    quint64 m_folderScanGen = 0;
+    bool m_folderScanPending = false;
+    int m_folderPendingDelta = 0;
+    QPoint m_stepCursor{-1, -1};
     void showPathPreview(const QString &path, Kind kind, const QPixmap &thumb);
     void saveFolderIdx();
-    void scanFolderFiles(const QString &dir);
+    void startFolderScan(const QString &dir, const QString &keepPath = {});
     void refreshFolderFiles();
     void showFolderFile();
     void showHover();

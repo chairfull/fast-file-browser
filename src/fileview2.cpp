@@ -566,45 +566,58 @@ void FileView::closeAnyPreview() {
             appSettings().setValue("folderPreviewIdx/" + folderKey(m_folderPreviewDir),
                                  m_folderIdx);
     }
-    void FileView::scanFolderFiles(const QString &dir) {
-        m_folderDirMtime =
-            QFileInfo(dir).lastModified().toMSecsSinceEpoch();
-        m_folderFiles.clear();
-        QDirIterator it(dir, QDir::Files | QDir::NoDotAndDotDot);
-        int scanned = 0;
-        while (it.hasNext() && scanned < 20000 &&
-               m_folderFiles.size() < 5000) {
-            ++scanned;
-            QString fp = it.next();
-            if (kindOf(QFileInfo(fp).fileName(), false) != Kind::Other)
-                m_folderFiles << fp;
-        }
-        std::sort(m_folderFiles.begin(), m_folderFiles.end(),
-                  [](const QString &a, const QString &b) {
-                      return QFileInfo(a).fileName().toLower() <
-                             QFileInfo(b).fileName().toLower();
-                  });
+    void FileView::startFolderScan(const QString &dir, const QString &keepPath) {
+        const quint64 gen = ++m_folderScanGen;
+        m_folderScanPending = true;
+        runGlobal([this, gen, dir, keepPath] {
+            qint64 mt = QFileInfo(dir).lastModified().toMSecsSinceEpoch();
+            QStringList files;
+            QDirIterator it(dir, QDir::Files | QDir::NoDotAndDotDot);
+            int scanned = 0;
+            while (it.hasNext() && scanned < 20000 && files.size() < 5000) {
+                ++scanned;
+                QString fp = it.next();
+                if (kindOf(QFileInfo(fp).fileName(), false) != Kind::Other)
+                    files << fp;
+            }
+            std::sort(files.begin(), files.end(),
+                      [](const QString &a, const QString &b) {
+                          return QFileInfo(a).fileName().toLower() <
+                                 QFileInfo(b).fileName().toLower();
+                      });
+            PreviewPack pack;
+            pack.load(dir);
+            QMetaObject::invokeMethod(this, [this, gen, dir, keepPath, mt,
+                                             files, pack]() mutable {
+                if (gen != m_folderScanGen || dir != m_folderPreviewDir) return;
+                m_folderScanPending = false;
+                m_folderDirMtime = mt;
+                m_folderFiles = files;
+                m_folderPack = pack;
+                int at = keepPath.isEmpty() ? -1 : m_folderFiles.indexOf(keepPath);
+                if (at >= 0) m_folderIdx = at;
+                else if (!m_folderFiles.isEmpty())
+                    m_folderIdx = qBound(0, m_folderIdx, int(m_folderFiles.size()) - 1);
+                int delta = m_folderPendingDelta;
+                m_folderPendingDelta = 0;
+                if (m_folderFiles.isEmpty() && delta != 0) {
+                    stepHover(delta); // empty folder: arrow to grid neighbour
+                    return;
+                }
+                m_folderIdx += delta;
+                if (preview()->isActive()) showFolderFile();
+            }, Qt::QueuedConnection);
+        });
     }
-    // Downloads since last preview: dir mtime moved, inner list
-    // (and remembered index) is stale. Rescan, keep current file.
-    
-void FileView::refreshFolderFiles() {
-        if (m_folderPreviewDir.isEmpty()) return;
+    void FileView::refreshFolderFiles() {
+        if (m_folderPreviewDir.isEmpty() || m_folderScanPending) return;
         qint64 mt = QFileInfo(m_folderPreviewDir)
                         .lastModified().toMSecsSinceEpoch();
-        // Empty list too: bypassing the mtime check rescanned up to
-        // 20k entries on the GUI thread per arrow press/hover in an
-        // empty or other-only folder. A new file moves dir mtime.
         if (mt == m_folderDirMtime) return;
         QString cur = m_folderFiles.isEmpty() ? QString()
             : m_folderFiles[(m_folderIdx % m_folderFiles.size() +
                              m_folderFiles.size()) % m_folderFiles.size()];
-        scanFolderFiles(m_folderPreviewDir);
-        int at = cur.isEmpty() ? -1 : m_folderFiles.indexOf(cur);
-        if (at >= 0) m_folderIdx = at;
-        else if (!m_folderFiles.isEmpty())
-            m_folderIdx = qBound(0, m_folderIdx,
-                                 int(m_folderFiles.size()) - 1);
+        startFolderScan(m_folderPreviewDir, cur);
     }
     void FileView::showFolderFile() {
         if (m_folderFiles.isEmpty()) {
@@ -622,17 +635,21 @@ void FileView::refreshFolderFiles() {
         // + stat + pread + thumb decode on the GUI thread.
         QElapsedTimer dbg; if (qEnvironmentVariableIsSet("PHOTON_DEBUG")) dbg.start();
         QPixmap ph = m_folderThumbs.value(p);
-        if (ph.isNull()) {
-            if (m_folderPack.dir != m_folderPreviewDir)
-                m_folderPack.load(m_folderPreviewDir);
-            QFileInfo fi(p);
-            QImage t = m_folderPack.readThumb(fi.fileName(),
-                fi.lastModified().toSecsSinceEpoch(), fi.size());
-            if (!t.isNull()) {
-                ph = QPixmap::fromImage(t);
-                if (m_folderThumbs.size() > 128) m_folderThumbs.clear();
-                m_folderThumbs[p] = ph;
-            }
+        if (ph.isNull() && m_folderPack.dir == m_folderPreviewDir) {
+            // Placeholder fetch off GUI: pack pread+decode.
+            PreviewPack pack = m_folderPack;
+            const QString dir = m_folderPreviewDir;
+            runGlobal([this, pack, p, dir] {
+                QFileInfo fi(p);
+                QImage t = pack.readThumb(fi.fileName(),
+                    fi.lastModified().toSecsSinceEpoch(), fi.size());
+                if (t.isNull()) return;
+                QMetaObject::invokeMethod(this, [this, p, dir, t] {
+                    if (dir != m_folderPreviewDir) return;
+                    if (m_folderThumbs.size() > 128) m_folderThumbs.clear();
+                    m_folderThumbs[p] = QPixmap::fromImage(t);
+                }, Qt::QueuedConnection);
+            });
         }
         if (dbg.isValid())
             fprintf(stderr, "[folder-cycle] %d/%d placeholder %lld ms\n",
@@ -722,9 +739,11 @@ void FileView::refreshFolderFiles() {
                 m_folderPack = PreviewPack();
                 m_folderIdx = appSettings().value(
                     "folderPreviewIdx/" + folderKey(e.path), 0).toInt();
-                // Bounded, name-only scan (see scanFolderFiles).
-                scanFolderFiles(e.path);
+                startFolderScan(e.path);
+                preview()->showGenerated(e.path, QCursor::pos(), 1);
+                return;
             } else refreshFolderFiles();
+            if (m_folderScanPending) return;
             showFolderFile();
         }
         else {
@@ -752,6 +771,7 @@ void FileView::refreshFolderFiles() {
         }
     }
     void FileView::closePreviewNow() {
+        ++m_folderScanGen; m_folderScanPending = false; m_folderPendingDelta = 0;
         saveFolderIdx();
         m_folderPreviewDir.clear(); m_folderFiles.clear();
         m_hoverTimer.stop();
@@ -781,6 +801,9 @@ void FileView::refreshFolderFiles() {
         }
         if (anyDragging()) return;
         if (m_stepClock.isValid() && m_stepClock.elapsed() < 400) return; // arrow-stepping
+        // Stationary cursor after arrow-step: refresh would revert
+        // preview to the cell under cursor (empty folder -> neighbour).
+        if (preview()->isActive() && QCursor::pos() == m_stepCursor) return;
         QPoint pos = mapFromGlobal(QCursor::pos());
         if (!rect().contains(pos)) return;
         int i = indexAt(pos);
@@ -808,6 +831,7 @@ void FileView::refreshFolderFiles() {
         }
     }
     void FileView::stepHover(int delta) {
+        m_stepCursor = QCursor::pos();
         // Left/Right while previewing: cycle previews (wrapping), never
         // move the grid selection/focus.
         m_stepClock.restart();
@@ -818,6 +842,7 @@ void FileView::refreshFolderFiles() {
         // entering the folder rebuilt the state.
         if (!m_folderPreviewDir.isEmpty()) {
             refreshFolderFiles();
+            if (m_folderScanPending) { m_folderPendingDelta += delta; return; }
             // Nothing to cycle: fall through to grid neighbours
             // instead of eating every arrow in an empty folder.
             if (!m_folderFiles.isEmpty()) {
@@ -923,6 +948,11 @@ void FileView::mouseMoveEvent(QMouseEvent *ev) {
             m_hoverTimer.stop(); showHover(); // same index, new pane
         }
         if (foreignPreview && i < 0) closeAnyPreview(); // empty area
+        if (i != m_hover && preview()->isActive() &&
+            QCursor::pos() == m_stepCursor) {
+            preview()->followCursor(QCursor::pos());
+            return; // stationary cursor after arrow-step
+        }
         if (i != m_hover) {
             m_hover = i;
             if (m_relatedHeld) computeRelated();

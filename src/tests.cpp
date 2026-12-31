@@ -1125,7 +1125,10 @@ int runTransferTests() {
         bool savedFillW = g_fillWidth; g_fillWidth = false;
         bool followed = false, badgeFixed = false;
         if (v.hoverPath(sub) && v.previewPtr()->isVisible()) {
-            QCoreApplication::processEvents();
+            for (int i = 0; i < 200 && v.previewPtr()->indexText() != "1/2"; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
             QPoint before = v.previewPtr()->pos();
             QPoint c = v.mapToGlobal(QPoint(75, 60));
             QCursor::setPos(c + QPoint(24, 12));
@@ -1161,9 +1164,14 @@ int runTransferTests() {
         df.setFileTime(QDateTime::currentDateTime().addSecs(5),
                        QFileDevice::FileModificationTime);
         df.close();
-        if (cycled && v.previewKey(Qt::Key_Right))
+        if (cycled && v.previewKey(Qt::Key_Right)) {
+            for (int i = 0; i < 200 && v.previewPtr()->path() != sub + "/three.png"; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
             cycled = v.previewPtr()->path() == sub + "/three.png" &&
                      v.previewPtr()->indexText() == "2/3";
+        }
         else cycled = false;
         printf("[folder-cycle] cycled=%d path=%s badge=%s\n", cycled,
                qPrintable(v.previewPtr()->path()),
@@ -1215,8 +1223,13 @@ int runTransferTests() {
         }
         bool stepped = false;
         if (v.hoverPath(ed + "/aaa-empty") &&
-            v.previewPtr()->isVisible() && v.previewKey(Qt::Key_Right))
+            v.previewPtr()->isVisible() && v.previewKey(Qt::Key_Right)) {
+            for (int i = 0; i < 200 && v.previewPtr()->path() != ed + "/zzz.png"; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                QThread::msleep(5);
+            }
             stepped = v.previewPtr()->path() == ed + "/zzz.png";
+        }
         printf("[empty-folder] stepped=%d path=%s\n", stepped,
                qPrintable(v.previewPtr()->path()));
         v.previewPtr()->closePreview();
