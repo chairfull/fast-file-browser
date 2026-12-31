@@ -1276,7 +1276,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     int row = m_grid && cols() > 0 ? i / cols() : i;
                     m_offset = qMax(0, row * cellH() + intra);
                     m_scrollAnchor = {i, m_offset -
-                        (barHeight() + 2 + row * cellH()), m_offset};
+                        (barHeight() + 2 + row * cellH()), m_offset,
+                        anchorPath};
                     m_scrollAnchorDir = m_dir;
                     m_scrollAnchorCellH = cellH();
                     m_scrollAnchorValid = true;

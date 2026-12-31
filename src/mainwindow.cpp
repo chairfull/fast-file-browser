@@ -401,6 +401,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
                 m["scrollIdx"] = a.index;
                 m["scrollIntra"] = a.intra;
                 m["scrollOff"] = a.offset;
+                m["scrollPath"] = a.path;
             }
             return m;
         }
@@ -455,6 +456,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
             a.index = m.value("scrollIdx").toInt();
             a.intra = m.value("scrollIntra").toInt();
             a.offset = m.value("scrollOff").toInt();
+            a.path = m.value("scrollPath").toString();
             v->restoreScrollAnchor(a); // pending until listing
         }
         return wrapLeaf(v);
@@ -878,7 +880,12 @@ void MainWindow::ensureCloseButtons(QTabWidget *tw) {
                     return;
                 }
             }
-            if (zone >= 0 && target == l) { syncChrome(); return; }
+            if (zone >= 0 && target == l) {
+                // Own side: copy split, like tab into itself.
+                // (Was a no-op: snap showed, release did nothing.)
+                splitCopy(l, zone);
+                return;
+            }
             promoteLeaf(l); // centre: back to top bar
         };
         return leaf;

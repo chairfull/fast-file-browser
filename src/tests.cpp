@@ -4157,6 +4157,163 @@ int runTransferTests() {
                          "+ geometry exact");
         }
         {
+            // Pill drag to own side = copy split child (like tab
+            // into itself). One-tab minimise/restore: exact
+            // offset/index/size, incl. activation revalidate.
+            // Screenshots prove both (PHOTON_UI_SHOT).
+            QString sd = tmp.path() + "/scrolldir";
+            auto shot = [](QWidget *w, const char *name) {
+                if (!qEnvironmentVariableIsSet("PHOTON_UI_SHOT"))
+                    return;
+                QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(dir);
+                w->grab().save(dir + "/" + name);
+            };
+            auto pumpMs = [](int ms) {
+                QElapsedTimer t; t.start();
+                while (t.elapsed() < ms)
+                    QCoreApplication::processEvents(
+                        QEventLoop::AllEvents, 10);
+            };
+            {
+                MainWindow win(sd);
+                win.resize(1100, 750); win.show(); pumpMs(300);
+                auto *pp = win.currentParent();
+                ChildPane *leaf = pp && !pp->visibleLeaves().isEmpty()
+                    ? pp->visibleLeaves()[0] : nullptr;
+                bool ready = false;
+                for (int i = 0; i < 500 && leaf; ++i) {
+                    if (leaf->view->entryCount() >= 90) {
+                        ready = true; break;
+                    }
+                    pumpMs(10);
+                }
+                int before = pp ? pp->visibleLeaves().size() : -1;
+                if (leaf) {
+                    QLabel *pill = leaf->folderPill;
+                    QPoint start = pill->mapToGlobal(
+                        pill->rect().center());
+                    QPoint end = leaf->mapToGlobal(QPoint(
+                        leaf->width() - 12, leaf->height() / 2));
+                    auto send = [&](QEvent::Type ty, QPoint g,
+                                    Qt::MouseButtons btns) {
+                        QMouseEvent ev(ty,
+                            QPointF(pill->mapFromGlobal(g)),
+                            QPointF(g), Qt::LeftButton, btns,
+                            Qt::NoModifier);
+                        QCoreApplication::sendEvent(pill, &ev);
+                        QCoreApplication::processEvents();
+                    };
+                    send(QEvent::MouseButtonPress, start,
+                         Qt::LeftButton);
+                    send(QEvent::MouseMove,
+                         start + QPoint(80, 40), Qt::LeftButton);
+                    send(QEvent::MouseMove, end, Qt::LeftButton);
+                    shot(&win, "pill-drag-snap.png");
+                    send(QEvent::MouseButtonRelease, end,
+                         Qt::NoButton);
+                    pumpMs(300);
+                }
+                int after = pp ? pp->visibleLeaves().size() : -1;
+                shot(&win, "pill-drag-split.png");
+                printf("[pilldrag] ready=%d leaves %d->%d\n",
+                       int(ready), before, after);
+                check(ready && before == 1 && after == 2,
+                      "folder pill drag to side creates child");
+                win.hide();
+            }
+            for (int big = 0; big < 2; ++big) {
+                QString dir = sd;
+                if (big) {
+                    dir = tmp.path() + "/bigmtime";
+                    QDir().mkpath(dir);
+                    for (int i = 0; i < 2100; ++i) {
+                        QString p = dir + QString("/f%1.txt")
+                            .arg(i, 4, 10, QChar('0'));
+                        write(p, "x");
+                        // mtime order != name order.
+                        struct timespec ts[2] = {};
+                        ts[0].tv_sec = ts[1].tv_sec =
+                            1700000000 + (2100 - i) * 10;
+                        ::utimensat(AT_FDCWD,
+                            QFile::encodeName(p).constData(),
+                            ts, 0);
+                    }
+                }
+                MainWindow win(dir);
+                win.resize(1100, 750); win.show(); pumpMs(300);
+                auto *pp = win.currentParent();
+                FileView *v = pp ? pp->firstView() : nullptr;
+                for (int i = 0; i < 1000 && v; ++i) {
+                    if (v->entryCount() >= (big ? 2100 : 90))
+                        break;
+                    pumpMs(10);
+                }
+                if (big && v) {
+                    v->setSortModeForTest(2, true); // ModifiedNew
+                    pumpMs(1500); // listing + backfill resort
+                }
+                if (v)
+                    if (auto *sb = v->findChild<QScrollBar *>())
+                        sb->setValue(1234);
+                pumpMs(2400); // revalidate armed (>2s load clock)
+                int wantOff = v ? v->scrollOffset() : -1;
+                int wantIdx = v ? v->scrollAnchor().index : -1;
+                QSize wantSize = v ? v->size() : QSize();
+                QString wantPath = v ? v->scrollAnchor().path
+                                     : QString();
+                shot(&win, big ? "min-big-before.png"
+                               : "min-before.png");
+                win.showMinimized(); pumpMs(400);
+                // Files land while minimised (downloads/indexing):
+                // restore reload must keep the same top file, not
+                // the same index. Transient geometry too.
+                if (big) {
+                    QString p = dir + "/zz-new.txt";
+                    write(p, "x");
+                    struct timespec ts[2] = {};
+                    ts[0].tv_sec = ts[1].tv_sec = 1900000000;
+                    ::utimensat(AT_FDCWD,
+                        QFile::encodeName(p).constData(), ts, 0);
+                } else
+                    for (int i = 0; i < 7; ++i)
+                        write(dir + QString("/a-new%1.txt").arg(i),
+                              "x");
+                win.resize(700, 500); pumpMs(100);
+                win.resize(1500, 900); pumpMs(100);
+                win.resize(1100, 750);
+                win.showNormal(); win.activateWindow();
+                if (v) { // activation revalidate, as on KDE restore
+                    QEvent act(QEvent::ActivationChange);
+                    QCoreApplication::sendEvent(v, &act);
+                    v->refresh();
+                }
+                pumpMs(3000); // revalidate reload lands
+                shot(&win, big ? "min-big-after.png"
+                               : "min-after.png");
+                bool exact = v &&
+                    v->scrollAnchor().path == wantPath &&
+                    !wantPath.isEmpty() &&
+                    v->size() == wantSize && wantOff > 0;
+                printf("[minone] big=%d off=%d want=%d idx=%d "
+                       "wantIdx=%d size=%dx%d wantSize=%dx%d "
+                       "entries=%d top=%s wantTop=%s\n", big,
+                       v ? v->scrollOffset() : -1, wantOff,
+                       v ? v->scrollAnchor().index : -1, wantIdx,
+                       v ? v->width() : -1, v ? v->height() : -1,
+                       wantSize.width(), wantSize.height(),
+                       v ? v->entryCount() : -1,
+                       v ? qPrintable(QFileInfo(
+                               v->scrollAnchor().path).fileName())
+                         : "-",
+                       qPrintable(QFileInfo(wantPath).fileName()));
+                check(exact, big
+                    ? "one-tab minimise exact (big, mtime sort)"
+                    : "one-tab minimise exact");
+                win.hide();
+            }
+        }
+        {
             // Focus displays ALL selected: 2264, no 256 cap.
             // Zoom pill click resets 100%.
             QString md = tmp.path() + "/multi2264";

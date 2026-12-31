@@ -1450,10 +1450,18 @@ public:
     static FileView *previewOwnerView();
     HoverPreview *previewPtr() const;
     bool selectPath(const QString &path);
-    struct ScrollAnchor { int index = 0; int intra = 0; int offset = 0; };
+    // Path is the truth: index alone shifts content when a
+    // reload inserts/resorts above the viewport (minimise
+    // restore revalidate, downloads landing, mtime resort).
+    struct ScrollAnchor {
+        int index = 0; int intra = 0; int offset = 0;
+        QString path;
+    };
     ScrollAnchor scrollAnchor() const;
     int scrollOffset() const;
     void restoreScrollAnchor(const ScrollAnchor &a);
+    void freezeScroll(); // minimise: snapshot anchor
+    void thawScroll();   // restore: reapply unless user scrolled
     qint64 entryDirCount(const QString &path) const;
     qint64 entrySize(const QString &path) const;
     qint64 entryMtime(const QString &path) const;
@@ -1517,6 +1525,10 @@ private:
     QString m_scrollAnchorDir;
     int m_scrollAnchorCellH = 0;
     bool m_scrollAnchorValid = false, m_restoringScroll = false;
+    ScrollAnchor m_frozenAnchor;
+    QString m_frozenDir;
+    int m_frozenCellH = 0;
+    bool m_frozenValid = false, m_frozenThawed = false;
     void captureScrollAnchor();
     void applyScrollAnchor();
     bool m_filterWasActive = false;
@@ -2470,6 +2482,26 @@ class MainWindow : public QMainWindow {
     protected:
         void changeEvent(QEvent *e) override {
             QMainWindow::changeEvent(e);
+            if (e->type() == QEvent::WindowStateChange) {
+                auto *wse = static_cast<QWindowStateChangeEvent *>(e);
+                bool wasMin = wse->oldState() & Qt::WindowMinimized;
+                bool isMin = windowState() & Qt::WindowMinimized;
+                if (isMin && !wasMin)
+                    forEachView([](FileView *fv) {
+                        fv->freezeScroll();
+                    });
+                else if (wasMin && !isMin) {
+                    // Reapply frozen anchor now and once layout /
+                    // revalidate settle; thaw no-ops if the user
+                    // has already scrolled since restore.
+                    forEachView([](FileView *fv) { fv->thawScroll(); });
+                    QTimer::singleShot(200, this, [this] {
+                        forEachView([](FileView *fv) {
+                            fv->thawScroll();
+                        });
+                    });
+                }
+            }
             if (e->type() == QEvent::ActivationChange)
                 forEachView([](FileView *fv) { fv->revalidate(); });
         }

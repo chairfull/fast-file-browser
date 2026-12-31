@@ -2542,6 +2542,8 @@ bool FileView::selectPath(const QString &path) {
         int row = qMax(0, (m_offset - barHeight() - 2) / cellH());
         a.index = row * colsN;
         a.intra = m_offset - (barHeight() + 2 + row * cellH());
+        if (a.index >= 0 && a.index < m_entries.size())
+            a.path = m_entries[a.index].path;
         return a;
     }
     void FileView::captureScrollAnchor() {
@@ -2554,7 +2556,10 @@ bool FileView::selectPath(const QString &path) {
         int row = qMax(0, (m_offset - barHeight() - 2) / cellH());
         m_scrollAnchor = {row * colsN,
                           m_offset - (barHeight() + 2 + row * cellH()),
-                          m_offset};
+                          m_offset, QString()};
+        if (m_scrollAnchor.index < m_entries.size())
+            m_scrollAnchor.path =
+                m_entries[m_scrollAnchor.index].path;
         m_scrollAnchorDir = m_dir;
         m_scrollAnchorCellH = cellH();
         m_scrollAnchorValid = true;
@@ -2565,6 +2570,19 @@ bool FileView::selectPath(const QString &path) {
             return;
         }
         int colsN = m_grid ? cols() : 1;
+        // Path wins over index: reloads insert/resort above
+        // the viewport and index-only anchors shift content.
+        if (!m_scrollAnchor.path.isEmpty() &&
+            !(m_scrollAnchor.index >= 0 &&
+              m_scrollAnchor.index < m_entries.size() &&
+              m_entries[m_scrollAnchor.index].path ==
+                  m_scrollAnchor.path)) {
+            for (int i = 0; i < m_entries.size(); ++i)
+                if (m_entries[i].path == m_scrollAnchor.path) {
+                    m_scrollAnchor.index = i;
+                    break;
+                }
+        }
         int row = qBound(0, m_scrollAnchor.index,
                          int(m_entries.size()) - 1) / colsN;
         int intra = m_scrollAnchorCellH > 0
@@ -2602,6 +2620,35 @@ bool FileView::selectPath(const QString &path) {
             m_offset = a.offset;
             return;
         }
+        applyScrollAnchor();
+    }
+    void FileView::freezeScroll() {
+        if (!m_scrollAnchorValid || m_scrollAnchorDir != m_dir)
+            captureScrollAnchor();
+        m_frozenAnchor = m_scrollAnchor;
+        m_frozenDir = m_dir;
+        m_frozenCellH = m_scrollAnchorCellH;
+        m_frozenValid = m_scrollAnchorValid;
+        m_frozenThawed = false;
+    }
+    void FileView::thawScroll() {
+        if (!m_frozenValid || m_dir != m_frozenDir ||
+            m_entries.isEmpty())
+            return;
+        // Repeat thaw (settled layout): user scrolled since
+        // restore, their place wins. First thaw always wins
+        // over any transient-geometry capture corruption.
+        if (m_frozenThawed && m_scrollAnchorValid &&
+            m_scrollAnchorDir == m_dir &&
+            m_scrollAnchor.path != m_frozenAnchor.path &&
+            !m_frozenAnchor.path.isEmpty() &&
+            !m_scrollAnchor.path.isEmpty())
+            return;
+        m_frozenThawed = true;
+        m_scrollAnchor = m_frozenAnchor;
+        m_scrollAnchorDir = m_frozenDir;
+        m_scrollAnchorCellH = m_frozenCellH;
+        m_scrollAnchorValid = true;
         applyScrollAnchor();
     }
     qint64 FileView::entryDirCount(const QString &path) const {
