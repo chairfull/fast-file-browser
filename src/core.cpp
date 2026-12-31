@@ -712,11 +712,15 @@ bool packOverlayHas(const QString &path, const QByteArray &key, qint64 mtime, qi
     }
     // Block until everything enqueued so far is on disk (compaction/exit).
     
-void PackWriter::flush() {
+void PackWriter::flush(int timeoutMs) {
         QMutexLocker lock(&m_mutex);
         m_flushRequested = true;
         m_cv.wakeAll();
-        while (m_flushRequested) m_idleCv.wait(&m_mutex);
+        QElapsedTimer t; t.start();
+        while (m_flushRequested) {
+            if (timeoutMs >= 0 && t.elapsed() >= timeoutMs) break;
+            m_idleCv.wait(&m_mutex, timeoutMs >= 0 ? 50 : ULONG_MAX);
+        }
     }
     void PackWriter::dropCommittedOverlay(const QString &path) {
         const QString prefix = path + QChar('\0');

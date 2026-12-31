@@ -618,6 +618,7 @@ QMenu *MainWindow::buildPathMenu(FileView *v, QTabWidget *tw, QWidget *parent) {
         hide(); // perceived close is instant; work below is invisible
         if (auto *pv = view()->previewPtr()) pv->hide();
         saveSession();
+        PackWriter::instance().flush(2000);
         // Kill helper subprocesses so nothing lingers in htop.
         killAllHelpers();
         for (QProcess *p : findChildren<QProcess *>()) p->kill();

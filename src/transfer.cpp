@@ -844,18 +844,22 @@ QString undoLastTransfer() {
                         else removePartial(hold);
                     }
                 }
-                if (restored) ++done;
+                if (restored) { pinboardMoved(op.trashed, op.dst); ++done; }
             } else {
                 // Move-replace undo: send the incoming item back to its
                 // original path first (never delete it), then restore the
                 // original destination from Trash.
                 if (movePathNoOverwrite(op.dst, op.src) &&
-                    movePathNoOverwrite(op.trashed, op.dst))
+                    movePathNoOverwrite(op.trashed, op.dst)) {
+                    pinboardMoved(op.dst, op.src);
+                    pinboardMoved(op.trashed, op.dst);
                     ++done;
+                }
             }
         } else if (op.wasCopy) {
             if (removePartial(op.dst)) ++done;
         } else if (movePathNoOverwrite(op.dst, op.src)) {
+            pinboardMoved(op.dst, op.src);
             // Undoing a cut out of Trash puts the item back: its
             // .trashinfo was removed on the way out, recreate it.
             if (QFileInfo(op.src).absolutePath() == photonTrashFilesDir()) {
@@ -1458,17 +1462,19 @@ QString pinboardAdd(const QString &path, const QString &board) {
 }
 void pinboardMoved(const QString &from, const QString &to) {
     QMutexLocker lock(&pinboardMutex());
-    QJsonArray items = loadPinboard();
-    bool changed = false;
-    for (int i = 0; i < items.size(); ++i) {
-        QJsonObject o = items[i].toObject();
-        if (o["path"].toString() == QDir::cleanPath(from)) {
-            o["path"] = QDir::cleanPath(to);
-            items[i] = o;
-            changed = true;
+    for (const QString &board : pinboardNames()) {
+        QJsonArray items = loadPinboard(board);
+        bool changed = false;
+        for (int i = 0; i < items.size(); ++i) {
+            QJsonObject o = items[i].toObject();
+            if (o["path"].toString() == QDir::cleanPath(from)) {
+                o["path"] = QDir::cleanPath(to);
+                items[i] = o;
+                changed = true;
+            }
         }
+        if (changed) savePinboard(items, board);
     }
-    if (changed) savePinboard(items);
 }
 QStringList normalizedLocalPaths(const QStringList &in) {
     QStringList out;

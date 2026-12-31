@@ -641,6 +641,8 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     // Carry cached per-entry data across the reload so
                     // dots/embeddings/thumbs survive a watcher refresh.
                     QHash<QString, const Entry *> oldByKey;
+                    for (const Entry &e : m_entries)
+                        if (!e.thumb.isNull()) oldByKey.insert(keyOf(e), &e);
                     for (const Entry &e : m_baseEntries) {
                         oldByKey.insert(keyOf(e), &e);
                         oldByKey.insert(e.name, &e); // names-first key
@@ -2219,7 +2221,8 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
                 QHash<QString, const Entry *> byPath;
                 for (const Entry &e : owner->m_baseEntries)
                     byPath.insert(e.path, &e);
-                for (Entry &e : m_baseEntries) {
+                for (auto *list : {&m_baseEntries, &m_entries})
+                for (Entry &e : *list) {
                     auto it = byPath.constFind(e.path);
                     if (it == byPath.constEnd()) continue;
                     const Entry &o = *it.value();
@@ -2229,6 +2232,7 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
                     if (e.ocrText.isEmpty()) e.ocrText = o.ocrText;
                     e.faceChecked = e.faceChecked || o.faceChecked;
                 }
+                update();
                 m_embLoadedDir = m_dir;
                 m_embScanComplete = true;
                 m_embDone = owner->m_embDone;

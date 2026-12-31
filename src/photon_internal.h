@@ -367,7 +367,7 @@ public:
     void enqueue(const QString &path, const QByteArray &key, const QByteArray &record,
                      int header, qint64 mtime, qint64 size);
     qint64 knownSize(const QString &path);
-    void flush();
+    void flush(int timeoutMs = -1);
     void dropCommittedOverlay(const QString &path);
 private:
     PackWriter();

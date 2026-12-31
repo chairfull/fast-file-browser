@@ -117,6 +117,10 @@ void FileView::evictOffscreenThumbs() {
             !isInTrashPath(v->m_dir))
             v->m_pack.appendAsync(w.name, w.mtime, w.size, jpeg);
         if (w.force && generated) v->m_forceRegen.remove(w.path);
+        for (auto &e : v->m_baseEntries)
+            if (e.path == w.path && e.mtime == w.mtime) {
+                e.thumb = pm; e.tintCached = false; break;
+            }
         for (int i = 0; i < v->m_entries.size(); ++i) {
             Entry &e = v->m_entries[i];
             if (e.path == w.path && e.mtime == w.mtime) {

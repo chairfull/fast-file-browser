@@ -3469,6 +3469,11 @@ int runTransferTests() {
             printf("[pinboard] opened=%d entries=%d\n",
                    int(pbOk), v.entryCount());
             check(pbOk, "pinboard opens with missing item, no hang");
+            savePinboard(QJsonArray{QJsonObject{{"path", tmp.path() + "/named-a.txt"}}}, "work");
+            pinboardMoved(tmp.path() + "/named-a.txt", tmp.path() + "/named-b.txt");
+            check(loadPinboard("work").first().toObject()["path"].toString() ==
+                      tmp.path() + "/named-b.txt",
+                  "named pinboard follows move");
             // refresh() reloads the board (was a no-op: searchMode
             // with empty query).
             QJsonObject extra; extra["path"] = xhf + "/b.zzq";
