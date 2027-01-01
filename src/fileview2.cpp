@@ -2065,7 +2065,8 @@ void FileView::dropPathsTo(const QStringList &paths, bool copy, const QString &d
             QMetaObject::invokeMethod(this, [this, dino, gen] {
                 if (gen != m_simGen || !m_simActive) return;
                 m_simDino = dino;
-                applyFilters(); // refined ranking
+                m_preserveFilterScroll = m_offset;
+                applyFilters(); // refined ranking, keep place
             }, Qt::QueuedConnection);
         });
     }

@@ -864,7 +864,19 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                     // show reapplies if geometry was transient.
                     restoreScrollAnchor(m_pendingAnchor);
                 }
-                if (m_scrollAnchorValid &&
+                // Same folder, filter active: fresh listing is
+                // unfiltered, anchor/offset are the filtered
+                // view's. Applying/capturing the anchor against
+                // the unfiltered list (then re-filtering) lost
+                // the place: first finishFilterApply zeroed the
+                // offset, second preserved the zero. Preserve
+                // first, re-filter once; finish path-corrects
+                // the anchor in the filtered list.
+                const bool keepFilterScroll =
+                    sameDir && !wasSearch && filterActive();
+                if (keepFilterScroll)
+                    m_preserveFilterScroll = m_offset;
+                else if (m_scrollAnchorValid &&
                     m_scrollAnchorDir == path &&
                     !m_hasPendingAnchor)
                     applyScrollAnchor();
@@ -883,10 +895,6 @@ void FileView::loadDir(const QString &path, bool resetScroll, int freshMode) {
                 QTimer::singleShot(120, this, [this] { requestVisibleThumbs(); update(); });
                 if (filterActive()) applyFilters();
                 queueEmbeddings();
-                if (sameDir && filterActive()) {
-                    m_preserveFilterScroll = m_offset;
-                    applyFilters(); // fresh listing arrived unfiltered
-                }
                 if (qEnvironmentVariableIsSet("PHOTON_DEBUG"))
                     qWarning() << "[load] handler" << t.elapsed() << "ms" << path;
                 if (lr.namesOnly) {
@@ -1397,8 +1405,12 @@ bool FileView::textEmbeddingCached(const QString &query, QVector<float> *out) {
                     rerankSearch();
                 } else if (!m_filterQuery.isEmpty()) {
                     FilterSpec spec = parseFilterQuery();
-                    if (!spec.semQuery.isEmpty() && m_textCache.contains(spec.semQuery))
+                    if (!spec.semQuery.isEmpty() && m_textCache.contains(spec.semQuery)) {
+                        // Semantic ranking landing is background
+                        // refinement, not a new query: keep place.
+                        m_preserveFilterScroll = m_offset;
                         applyFilters();
+                    }
                 }
                 pumpTextEmbedding();
             }, Qt::QueuedConnection);
@@ -2552,8 +2564,10 @@ QHash<QString, QPointer<FileView>> &FileView::embOwners() {
                             if (!dirty.isEmpty()) update(dirty);
                             emit embedProgress(m_embDone, m_embTotal);
                             if ((m_simActive || m_filterQuery.contains("sem:")) &&
-                                (m_embDone == m_embTotal || m_embDone % 20 == 0))
+                                (m_embDone == m_embTotal || m_embDone % 20 == 0)) {
+                                m_preserveFilterScroll = m_offset;
                                 applyFilters();
+                            }
                         }, Qt::QueuedConnection);
                     });
                 }

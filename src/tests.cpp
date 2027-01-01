@@ -4816,16 +4816,32 @@ int runTransferTests() {
             auto *sb2 = v2.findChild<QScrollBar *>();
             sb2->setValue(1200); QCoreApplication::processEvents();
             v2.setFilter("f1");
-            pump([&] { return v2.entryCount() > 50; }, 5000);
+            pump([&] { return v2.entryCount() > 50 &&
+                               v2.entryCount() < 200; }, 5000);
             sb2->setValue(600); QCoreApplication::processEvents();
             int filtOff = v2.scrollOffset();
+            int filtCount = v2.entryCount();
+            QString filtTop = v2.scrollAnchor().path;
             write(pd + "/f150x.txt", "x"); // entries change under filter
             v2.refresh();
-            for (int i = 0; i < 100; ++i)
+            // Wait until the changed listing actually lands in
+            // the filtered view (fixed pump passed vacuously
+            // when the reload had not arrived yet -- the
+            // "rotating flake": landed = scroll clobbered to 0).
+            bool landed = pump([&] {
+                return v2.entryCount() == filtCount + 1;
+            }, 8000);
+            for (int i = 0; i < 50; ++i) // watcher reload too
                 QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-            printf("[audit-eve-filter2] filt=%d after=%d entries=%d\n",
-                   filtOff, v2.scrollOffset(), v2.entryCount());
-            check(v2.scrollOffset() == filtOff,
+            printf("[audit-eve-filter2] filt=%d after=%d entries=%d "
+                   "landed=%d top=%s wantTop=%s\n",
+                   filtOff, v2.scrollOffset(), v2.entryCount(),
+                   int(landed),
+                   qPrintable(QFileInfo(v2.scrollAnchor().path)
+                                  .fileName()),
+                   qPrintable(QFileInfo(filtTop).fileName()));
+            check(landed && v2.scrollOffset() == filtOff &&
+                      v2.scrollAnchor().path == filtTop,
                   "audit-eve filter scroll survives changed refresh");
             v2.setFilter("");
             pump([&] { return v2.entryCount() >= 200; }, 5000);
@@ -4836,7 +4852,11 @@ int runTransferTests() {
             // search: scroll folder, search, scroll results, clear
             sb2->setValue(1200); QCoreApplication::processEvents();
             v2.search("f1");
-            pump([&] { return v2.searchMode() && v2.entryCount() > 50; },
+            // Results landed, not just searchMode: count drops
+            // below the folder's 200 (fixed pump raced this).
+            pump([&] { return v2.searchMode() &&
+                               v2.entryCount() > 50 &&
+                               v2.entryCount() < 200; },
                  8000);
             sb2->setValue(900); QCoreApplication::processEvents();
             printf("[audit-eve-search] results off=%d entries=%d\n",
@@ -4850,6 +4870,66 @@ int runTransferTests() {
                    v2.scrollOffset());
             check(v2.scrollOffset() == 1200,
                   "audit-eve clear search restores folder place");
+            // Delete above the anchor while filtered + refresh:
+            // same top file/intra, offset shifts with content.
+            v2.setFilter("f1");
+            pump([&] { return v2.entryCount() > 50 &&
+                               v2.entryCount() < 200; }, 5000);
+            sb2->setValue(900); QCoreApplication::processEvents();
+            QString delTop = v2.scrollAnchor().path;
+            int delIntra = v2.scrollAnchor().intra;
+            int delCount = v2.entryCount();
+            QFile::remove(pd + "/f100.txt");
+            v2.refresh();
+            bool delLanded = pump([&] {
+                return v2.entryCount() == delCount - 1;
+            }, 8000);
+            for (int i = 0; i < 50; ++i)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            printf("[audit-jan1-filter-del] off=%d top=%s wantTop=%s "
+                   "intra=%d wantIntra=%d landed=%d\n",
+                   v2.scrollOffset(),
+                   qPrintable(QFileInfo(v2.scrollAnchor().path)
+                                  .fileName()),
+                   qPrintable(QFileInfo(delTop).fileName()),
+                   v2.scrollAnchor().intra, delIntra, int(delLanded));
+            check(delLanded && v2.scrollAnchor().path == delTop &&
+                      v2.scrollAnchor().intra == delIntra &&
+                      v2.scrollOffset() > 0,
+                  "jan1 filter delete-above refresh keeps top file");
+            write(pd + "/f100.txt", "x");
+            // Minimise with filter active + changed refresh
+            // landing while frozen: exact offset on restore.
+            v2.refresh();
+            pump([&] { return v2.entryCount() == delCount; }, 8000);
+            sb2->setValue(900); QCoreApplication::processEvents();
+            int frozenOff = v2.scrollOffset();
+            QString frozenTop = v2.scrollAnchor().path;
+            v2.freezeScroll();
+            v2.resize(300, 200);
+            QCoreApplication::processEvents();
+            write(pd + "/f199x.txt", "x");
+            v2.refresh();
+            for (int i = 0; i < 80; ++i)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            v2.resize(760, 420);
+            QCoreApplication::processEvents();
+            v2.thawScroll();
+            for (int i = 0; i < 80; ++i)
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            printf("[audit-jan1-min-filter] off=%d want=%d top=%s "
+                   "wantTop=%s entries=%d\n",
+                   v2.scrollOffset(), frozenOff,
+                   qPrintable(QFileInfo(v2.scrollAnchor().path)
+                                  .fileName()),
+                   qPrintable(QFileInfo(frozenTop).fileName()),
+                   v2.entryCount());
+            check(v2.scrollOffset() == frozenOff &&
+                      v2.scrollAnchor().path == frozenTop,
+                  "jan1 minimise+filter changed refresh exact");
+            QFile::remove(pd + "/f199x.txt");
+            v2.setFilter("");
+            pump([&] { return v2.entryCount() >= 200; }, 5000);
         }
         // 6 decode churn: close/reopen mid-decode must not
         // stack a second batch on the first, and queued
@@ -5068,6 +5148,84 @@ int runTransferTests() {
         printf("[quickedit-audit] gdup=%s dupA=%s dupB=%s "
                "tdup=%s\n", qPrintable(gdup), qPrintable(dupA),
                qPrintable(dupB), qPrintable(tdup));
+        // Jan1 matrix: jpg/webp same-format, real animated
+        // gif -> png first frame, huge image, read-only folder.
+        auto editDone = [&](const QString &path) {
+            Entry en; en.path = path;
+            en.name = QFileInfo(path).fileName();
+            en.kind = Kind::Image;
+            QByteArray before;
+            { QFile f(path); f.open(QIODevice::ReadOnly);
+              before = f.readAll(); }
+            qe.openEdit(en);
+            pumpQ([&] { return qe.loadedForTest(); }, 15000);
+            QString d = qe.dupPathForTest();
+            qe.flipForTest(true); qe.applyForTest();
+            qe.doneForTest();
+            QByteArray after;
+            { QFile f(path); f.open(QIODevice::ReadOnly);
+              after = f.readAll(); }
+            return qMakePair(d, before == after && !qe.isOpen() &&
+                                     !QImage(d).isNull());
+        };
+        src.save(qd + "/photo.jpg", "JPG", 90);
+        auto jpgR = editDone(qd + "/photo.jpg");
+        check(jpgR.second && jpgR.first == qd + "/photo (2).jpg",
+              "jan1 quickedit jpg duplicate, original untouched");
+        src.save(qd + "/photo.webp", "WEBP", 90);
+        if (QFile::exists(qd + "/photo.webp")) {
+            auto webpR = editDone(qd + "/photo.webp");
+            check(webpR.second,
+                  "jan1 quickedit webp duplicate saves");
+            printf("[quickedit-jan1] webpDup=%s\n",
+                   qPrintable(webpR.first));
+        }
+        {   // 2-frame GIF89a, 64x48 red->blue
+            QFile f(qd + "/anim2.gif");
+            f.open(QIODevice::WriteOnly);
+            f.write(QByteArray::fromBase64(
+                "R0lGODlhQAAwAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4w"
+                "AwEAAAAh+QQAFAAAACwAAAAAQAAwAAAIWgABCBxIsKDBgwgTKlzI"
+                "sKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJkyhTqlzJsqX"
+                "LlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iTKl3KtGnRgA"
+                "Ah+QQBFAABACwAAAAAQAAwAIEAAP8AAAAAAAAAAAAIWgABCBxIsK"
+                "DBgwgTKlzIsKHDhxAjSpxIsaLFixgzatzIsaPHjyBDihxJsqTJk"
+                "yhTqlzJsqXLlzBjypxJs6bNmzhz6tzJs6fPn0CDCh1KtKjRo0iT"
+                "Kl3KtGnRgAA7"));
+        }
+        auto gifR = editDone(qd + "/anim2.gif");
+        check(gifR.second && gifR.first == qd + "/anim2 (2).png" &&
+                  QImage(gifR.first).size() == QSize(64, 48),
+              "jan1 quickedit animated gif -> png duplicate");
+        {
+            QImage big(4000, 3000, QImage::Format_RGB32);
+            big.fill(QColor(40, 120, 60));
+            big.save(qd + "/big.png");
+            auto bigR = editDone(qd + "/big.png");
+            check(bigR.second &&
+                      QImage(bigR.first).size() == QSize(4000, 3000),
+                  "jan1 quickedit 12MP duplicate saves");
+        }
+        if (::geteuid() != 0) { // root ignores mode bits
+            QString ro = qd + "/ro";
+            QDir().mkpath(ro);
+            src.save(ro + "/pic.png");
+            ::chmod(QFile::encodeName(ro).constData(), 0555);
+            Entry re; re.path = ro + "/pic.png"; re.name = "pic.png";
+            re.kind = Kind::Image;
+            qe.openEdit(re);
+            pumpQ([&] { return qe.loadedForTest(); }, 5000);
+            qe.flipForTest(true); qe.applyForTest();
+            qe.doneForTest();
+            bool stayed = qe.isOpen();
+            qe.discardForTest();
+            ::chmod(QFile::encodeName(ro).constData(), 0755);
+            check(stayed && !qe.isOpen() &&
+                      QDir(ro).entryList(QDir::Files).size() == 1,
+                  "jan1 quickedit read-only folder: Done warns, "
+                  "no orphan");
+        } else
+            printf("[quickedit-jan1] read-only leg skipped (root)\n");
     }
 
 
