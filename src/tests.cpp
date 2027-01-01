@@ -4370,6 +4370,14 @@ int runTransferTests() {
             int wantOff = v ? v->scrollOffset() : -1;
             QString wantPath = v ? v->scrollAnchor().path : QString();
             int wantIntra = v ? v->scrollAnchor().intra : -1;
+            auto kdeShot = [](QWidget *w, const char *name) {
+                if (!qEnvironmentVariableIsSet("PHOTON_UI_SHOT"))
+                    return;
+                QString dir = qEnvironmentVariable("PHOTON_UI_SHOT");
+                QDir().mkpath(dir);
+                w->grab().save(dir + "/" + name);
+            };
+            kdeShot(&win, "kde-min-before.png");
             if (v) v->freezeScroll();
             win.resize(300, 200); pumpMs(50);
             win.resize(1100, 20000); pumpMs(50); // transient clamp
@@ -4382,6 +4390,7 @@ int runTransferTests() {
             QCoreApplication::sendEvent(&win, &act);
             if (v) QCoreApplication::sendEvent(v, &act);
             pumpMs(1500); // debounce commit + deferred revalidate
+            kdeShot(&win, "kde-min-after.png");
             // User takeover: small scroll same top entry must
             // not snap back (old path-guard bug).
             int restoredOff = v ? v->scrollOffset() : -1;
@@ -4997,6 +5006,68 @@ int runTransferTests() {
               "quickedit pixelise/blur flatten checkerboard");
         printf("[quickedit] dup=%s saved=%dx%d\n", qPrintable(dup),
                saved.width(), saved.height());
+        // Audit: converted duplicate name is reserved, so a
+        // file already at the first candidate is never
+        // overwritten by Done.
+        { QFile f(qd + "/anim.gif"); f.open(QIODevice::WriteOnly);
+          f.write(srcBytes); }
+        write(qd + "/anim (2).png", "keep-me");
+        Entry ge; ge.path = qd + "/anim.gif"; ge.name = "anim.gif";
+        ge.kind = Kind::Image;
+        qe.openEdit(ge);
+        pumpQ([&] { return qe.loadedForTest(); }, 5000);
+        QString gdup = qe.dupPathForTest();
+        qe.flipForTest(true); qe.applyForTest();
+        qe.doneForTest();
+        QByteArray sentinel;
+        { QFile f(qd + "/anim (2).png");
+          f.open(QIODevice::ReadOnly); sentinel = f.readAll(); }
+        check(gdup == qd + "/anim (3).png" &&
+                  sentinel == "keep-me" &&
+                  !QImage(gdup).isNull(),
+              "quickedit converted dup reserved, no overwrite");
+        // Audit: re-open during load orphans nothing.
+        qe.openEdit(e);
+        QString dupA = qe.dupPathForTest();
+        qe.openEdit(e);
+        QString dupB = qe.dupPathForTest();
+        bool settled = pumpQ([&] {
+            return qe.loadedForTest() && !QFile::exists(dupA);
+        }, 5000);
+        check(settled && dupA != dupB && QFile::exists(dupB),
+              "quickedit re-open during load, no orphan");
+        qe.discardForTest();
+        // Audit: save failure keeps the editor (and edit) open.
+        qe.openEdit(e);
+        pumpQ([&] { return qe.loadedForTest(); }, 5000);
+        QString fdup = qe.dupPathForTest();
+        qe.flipForTest(true); qe.applyForTest();
+        QFile::remove(fdup);
+        QDir().mkpath(fdup); // QSaveFile cannot open a directory
+        qe.doneForTest();
+        bool stayedOpen = qe.isOpen();
+        QDir().rmdir(fdup);
+        qe.doneForTest();
+        check(stayedOpen && !qe.isOpen() &&
+                  !QImage(fdup).isNull(),
+              "quickedit save failure stays open, retry saves");
+        // Audit: .tif edits save (tiff format, or png duplicate
+        // where the plugin is absent) instead of always failing.
+        { QFile f(qd + "/scan.tif"); f.open(QIODevice::WriteOnly);
+          f.write(srcBytes); }
+        Entry te; te.path = qd + "/scan.tif"; te.name = "scan.tif";
+        te.kind = Kind::Image;
+        qe.openEdit(te);
+        pumpQ([&] { return qe.loadedForTest(); }, 5000);
+        QString tdup = qe.dupPathForTest();
+        qe.flipForTest(true); qe.applyForTest();
+        qe.doneForTest();
+        check(!qe.isOpen() && QFile::exists(tdup) &&
+                  !QImage(tdup).isNull(),
+              "quickedit tif Done saves");
+        printf("[quickedit-audit] gdup=%s dupA=%s dupB=%s "
+               "tdup=%s\n", qPrintable(gdup), qPrintable(dupA),
+               qPrintable(dupB), qPrintable(tdup));
     }
 
 

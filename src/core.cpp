@@ -9,8 +9,13 @@ void refreshWorkerConfig() {
     g_thumbFormat.store(fmt == "JPEG" ? 1 : fmt == "PNG" ? 2 : 0);
     QString mode = st.value("textPreviewTheme", "Auto").toString();
     QString theme = st.value("theme", "System").toString();
-    g_textDark.store(mode == "Dark" || (mode != "Light" && theme == "Dark") ? 1
-                     : mode == "Light" || theme == "Light" ? 0 : -1);
+    // Resolve Auto/System here (GUI thread): workers must not
+    // read the palette, and leaving -1 made them render light
+    // text thumbs on dark system themes.
+    bool dark = mode == "Dark" || (mode != "Light" && theme == "Dark") ||
+                (mode != "Light" && theme != "Light" && qApp &&
+                 qApp->palette().color(QPalette::Window).lightness() < 128);
+    g_textDark.store(dark ? 1 : 0);
     g_indexThreads.store(st.value("indexThreads", 3).toInt());
 }
 QSettings &appSettings() {

@@ -749,6 +749,12 @@ void FileView::closeAnyPreview() {
         else {
             if (!m_folderPreviewDir.isEmpty()) {
                 saveFolderIdx();
+                // Cancel any in-flight folder scan, else its
+                // completion returns on dir mismatch leaving
+                // m_folderScanPending stuck true.
+                ++m_folderScanGen;
+                m_folderScanPending = false;
+                m_folderPendingDelta = 0;
                 m_folderPreviewDir.clear(); m_folderFiles.clear();
             }
             preview()->setIndex(m_hover + 1, int(m_entries.size()));

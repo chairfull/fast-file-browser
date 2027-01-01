@@ -2222,7 +2222,10 @@ private:
     QPushButton *m_doneBtn = nullptr, *m_discardBtn = nullptr;
     QPushButton *m_pixelBtn = nullptr, *m_blurBtn = nullptr;
     QString m_srcPath, m_dupPath;
-    bool m_copied = false; // dup file exists on disk already
+    bool m_copied = false; // dup holds a byte copy of the source
+    bool m_reserved = false; // dup name is our O_EXCL placeholder
+    bool m_active = false;   // a session owns m_dupPath
+    QMessageBox *m_warnBox = nullptr;
     QImage m_img;
     QVector<QImage> m_history;
     int m_pos = 0, m_dropped = 0;

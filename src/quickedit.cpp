@@ -1,4 +1,5 @@
 #include "photon_internal.h"
+#include <QImageWriter>
 
 // Ctrl+D quick editor: duplicate + crop/flip/annotate/box.
 // See QuickEditOverlay in photon_internal.h.
@@ -18,10 +19,23 @@ QPushButton *barBtn(const QString &text, QWidget *parent) {
 // Formats we can write back in place. Anything else (gif/svg/
 // avif/heic/jxl) edits into a .png duplicate instead of
 // destroying animation/vector data under the same name.
-bool writableExt(const QString &ext) {
+// Qt format name for an extension ("" = not writable here).
+// "tif" is not a Qt format -- the plugin registers "tiff" --
+// and webp/tiff need plugins that may be absent; those edit
+// into .png instead of failing on Done.
+QString formatForExt(const QString &ext) {
+    QString e = ext.toLower();
+    QString fmt = e == "tif" ? "tiff" : e;
     static const QStringList ok = {"png", "jpg", "jpeg", "webp",
-                                   "bmp", "tif", "tiff"};
-    return ok.contains(ext.toLower());
+                                   "bmp", "tiff"};
+    if (!ok.contains(fmt)) return {};
+    for (const QByteArray &f : QImageWriter::supportedImageFormats())
+        if (f.compare(fmt.toLatin1(), Qt::CaseInsensitive) == 0)
+            return fmt;
+    return {};
+}
+bool writableExt(const QString &ext) {
+    return !formatForExt(ext).isEmpty();
 }
 QImage decodeFull(const QString &path) {
     QImageReader r(path);
@@ -52,9 +66,41 @@ bool saveImage(const QImage &img, const QString &path) {
     } else if (ext == "webp") {
         quality = 90;
     }
-    if (!out.save(&f, ext.toUpper().toLatin1().constData(), quality))
+    QString fmt = formatForExt(ext);
+    if (fmt.isEmpty()) return false;
+    if (!out.save(&f, fmt.toLatin1().constData(), quality))
         return false;
     return f.commit();
+}
+// Reserve the duplicate name atomically (O_EXCL placeholder):
+// a file created at that name while editing can then never be
+// overwritten by Done, same-format or converted. Returns the
+// reserved path, or "" if the folder is not writable.
+QString reserveDuplicate(const QString &src) {
+    QFileInfo fi(src);
+    QString ext = fi.suffix();
+    if (!writableExt(ext)) ext = "png";
+    for (int n = 2;; ++n) {
+        QString cand = QDir(fi.absolutePath())
+                           .filePath(fi.completeBaseName() + " (" +
+                                     QString::number(n) + ")." + ext);
+        int fd = ::open(QFile::encodeName(cand).constData(),
+                        O_CREAT | O_EXCL | O_WRONLY, 0644);
+        if (fd >= 0) { ::close(fd); return cand; }
+        if (errno != EEXIST) return {};
+    }
+}
+// Byte copy into our reserved placeholder.
+bool copyInto(const QString &src, const QString &dup) {
+    QFile in(src), out(dup);
+    if (!in.open(QIODevice::ReadOnly) ||
+        !out.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return false;
+    char buf[1 << 20];
+    qint64 r;
+    while ((r = in.read(buf, sizeof buf)) > 0)
+        if (out.write(buf, r) != r) return false;
+    return r == 0 && out.flush();
 }
 } // namespace
 
@@ -254,9 +300,18 @@ QuickEditOverlay::QuickEditOverlay(QWidget *p) : QWidget(p) {
 }
 
 void QuickEditOverlay::openEdit(const Entry &e) {
+    // Re-open while a session is live: the old duplicate must
+    // not orphan. Loaded: discard it now. Still loading: its
+    // watcher removes it on the generation mismatch below.
+    if (m_active && !m_loading && (m_reserved || m_copied))
+        QFile::remove(m_dupPath);
     const quint64 gen = ++m_loadGen;
     m_srcPath = e.path;
-    m_dupPath = duplicatePathFor(e.path);
+    m_dupPath = reserveDuplicate(e.path);
+    m_reserved = !m_dupPath.isEmpty();
+    if (!m_reserved) // unwritable folder: name only, Done warns
+        m_dupPath = duplicatePathFor(e.path);
+    m_active = true;
     m_copied = false;
     m_img = QImage();
     m_history.clear();
@@ -286,20 +341,27 @@ void QuickEditOverlay::openEdit(const Entry &e) {
     // Same-format: byte copy first (Done with no edits keeps an
     // exact duplicate). Converted format: decode only, the .png
     // is written on Done.
-    const bool copyBytes =
+    const bool reserved = m_reserved;
+    const bool copyBytes = reserved &&
         QFileInfo(src).suffix().compare(QFileInfo(dup).suffix(),
                                         Qt::CaseInsensitive) == 0;
     auto *watcher = new QFutureWatcher<QPair<bool, QImage>>(this);
     connect(watcher, &QFutureWatcher<QPair<bool, QImage>>::finished,
-            this, [this, watcher, gen, copyBytes] {
+            this, [this, watcher, gen, copyBytes, dup, reserved] {
                 auto res = watcher->result();
                 watcher->deleteLater();
-                if (gen != m_loadGen) return;
+                if (gen != m_loadGen) {
+                    // Superseded by a re-open: remove our
+                    // reserved duplicate, never orphan it.
+                    if (reserved) QFile::remove(dup);
+                    return;
+                }
                 m_loading = false;
                 m_copied = copyBytes && res.first;
                 if (m_discardOnLoad || res.second.isNull()) {
-                    if (m_copied) QFile::remove(m_dupPath);
-                    m_copied = false;
+                    if (m_reserved || m_copied)
+                        QFile::remove(m_dupPath);
+                    m_copied = m_reserved = m_active = false;
                     hide();
                     g_focusOpen = false;
                     emit closed(m_dupPath, false);
@@ -315,7 +377,7 @@ void QuickEditOverlay::openEdit(const Entry &e) {
             });
     watcher->setFuture(QtConcurrent::run([src, dup, copyBytes] {
         bool copied = false;
-        if (copyBytes) copied = QFile::copy(src, dup);
+        if (copyBytes) copied = copyInto(src, dup);
         QImage img = decodeFull(copied ? dup : src);
         return qMakePair(copied, img);
     }));
@@ -541,15 +603,40 @@ void QuickEditOverlay::finish(bool keep) {
     cancelPending();
     bool kept = false;
     if (keep) {
+        // No reservation (folder was unwritable at open): claim
+        // a fresh name now rather than overwrite whatever may
+        // have appeared at the unreserved one.
+        if (!m_reserved && !m_copied) {
+            QString fresh = reserveDuplicate(m_srcPath);
+            if (!fresh.isEmpty()) {
+                m_dupPath = fresh;
+                m_reserved = true;
+                m_title->setText(QFileInfo(m_dupPath).fileName());
+            }
+        }
         bool dirty = (m_pos + m_dropped) != 0;
-        kept = !dirty ? m_copied || saveImage(m_img, m_dupPath)
-                      : saveImage(m_img, m_dupPath);
-        if (!kept)
-            QMessageBox::warning(this, "Photon",
-                                 "Could not save " + m_dupPath);
-    } else if (m_copied) {
+        kept = m_copied && !dirty
+                   ? true
+                   : (m_reserved && saveImage(m_img, m_dupPath));
+        if (!kept) {
+            // Stay open: closing here would lose the edit with
+            // no retry. Non-modal so the editor stays usable.
+            if (!m_warnBox) {
+                m_warnBox = new QMessageBox(
+                    QMessageBox::Warning, "Photon", QString(),
+                    QMessageBox::Ok, this);
+                m_warnBox->setModal(false);
+            }
+            m_warnBox->setText("Could not save " + m_dupPath);
+            m_warnBox->show();
+            m_warnBox->raise();
+            return;
+        }
+    } else if (m_reserved || m_copied) {
         QFile::remove(m_dupPath);
     }
+    if (m_warnBox) m_warnBox->hide();
+    m_active = m_reserved = m_copied = false;
     hide();
     g_focusOpen = false;
     emit closed(m_dupPath, kept);
